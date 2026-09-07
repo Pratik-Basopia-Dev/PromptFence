@@ -58,7 +58,6 @@ func TestNormalize_UnknownTargetIsOpaque(t *testing.T) {
 }
 
 func TestNormalize_MalformedKnownBodyErrors(t *testing.T) {
-	t.Skip("un-skip in Task 4") // stub parser does not reject bad JSON
 	_, err := Normalize("id2", model.SourceProxy, model.TargetOpenAI, "api.openai.com", "/v1/chat/completions", []byte(`{not json`))
 	if err == nil {
 		t.Fatalf("expected error for malformed OpenAI body")
@@ -66,7 +65,6 @@ func TestNormalize_MalformedKnownBodyErrors(t *testing.T) {
 }
 
 func TestNormalize_ExplicitTargetOverridesHost(t *testing.T) {
-	t.Skip("implemented in Task 4") // stub parser does not produce spans
 	// Local gateway forces the OpenAI parser even on a localhost host.
 	ir, err := Normalize("id3", model.SourceLocalGateway, model.TargetOpenAI, "127.0.0.1:1234", "/v1/chat/completions",
 		[]byte(`{"model":"local","messages":[{"role":"user","content":"hi"}]}`))

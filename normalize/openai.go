@@ -1,0 +1,87 @@
+package normalize
+
+import (
+	"bytes"
+
+	"github.com/buger/jsonparser"
+	"github.com/promptfence/s0/model"
+)
+
+// parseOpenAI walks an OpenAI chat/completions body. Shape:
+//
+//	{"model":"...","messages":[
+//	   {"role":"user","content":"text"} | {"role":"user","content":[ parts... ]}
+//	]}
+//
+// A "part" is {"type":"text","text":"..."} or {"type":"image_url","image_url":{"url":"..."}}.
+func parseOpenAI(c *spanCollector) error {
+	body := c.ir.Body
+	// If "messages" is missing or the body is not valid JSON, that's a parse failure.
+	if _, dt, _, err := jsonparser.Get(body, "messages"); err != nil || dt != jsonparser.Array {
+		return errBadBody("openai", "missing messages array")
+	}
+	var walkErr error
+	_, _ = jsonparser.ArrayEach(body, func(msg []byte, dt jsonparser.ValueType, _ int, _ error) {
+		if walkErr != nil || dt != jsonparser.Object {
+			return
+		}
+		content, cdt, _, err := jsonparser.Get(msg, "content")
+		if err != nil {
+			return // message without content; skip
+		}
+		switch cdt {
+		case jsonparser.String:
+			c.addText(content) // raw inner bytes, aliased to body
+		case jsonparser.Array:
+			_, _ = jsonparser.ArrayEach(content, func(part []byte, pdt jsonparser.ValueType, _ int, _ error) {
+				if pdt != jsonparser.Object {
+					return
+				}
+				openAIPart(c, part)
+			})
+		}
+	}, "messages")
+	return walkErr
+}
+
+// openAIPart handles one content part.
+func openAIPart(c *spanCollector, part []byte) {
+	typ, _ := jsonparser.GetString(part, "type")
+	switch typ {
+	case "text":
+		if val, dt, _, err := jsonparser.Get(part, "text"); err == nil && dt == jsonparser.String {
+			c.addText(val)
+		}
+	case "image_url":
+		// Get the raw url value (aliased to body) so we can span the base64 payload.
+		urlVal, dt, _, err := jsonparser.Get(part, "image_url", "url")
+		if err != nil || dt != jsonparser.String {
+			return
+		}
+		c.addAttachment(classifyURL(c, urlVal))
+	}
+}
+
+// classifyURL turns a url value into an AttachmentRef. urlVal is aliased to Body.
+func classifyURL(c *spanCollector, urlVal []byte) model.AttachmentRef {
+	const dataPrefix = "data:"
+	const b64Sep = ";base64,"
+	switch {
+	case bytes.HasPrefix(urlVal, []byte(dataPrefix)):
+		// data:<mime>;base64,<payload>
+		sep := bytes.Index(urlVal, []byte(b64Sep))
+		if sep < 0 {
+			// data: URI but not base64 -> attachment-shaped but unrecognized.
+			return model.AttachmentRef{Kind: model.AttachUnknown, Span: c.spanOf(urlVal)}
+		}
+		mime := string(urlVal[len(dataPrefix):sep])
+		payload := urlVal[sep+len(b64Sep):]
+		return model.AttachmentRef{Kind: model.AttachInlineBase64, MIME: mime, Span: c.spanOf(payload)}
+	case bytes.HasPrefix(urlVal, []byte("file://")):
+		return model.AttachmentRef{Kind: model.AttachPath, Path: string(urlVal[len("file://"):])}
+	case bytes.HasPrefix(urlVal, []byte("http://")), bytes.HasPrefix(urlVal, []byte("https://")):
+		return model.AttachmentRef{Kind: model.AttachExternalURL, URL: string(urlVal)}
+	default:
+		return model.AttachmentRef{Kind: model.AttachUnknown, Span: c.spanOf(urlVal)}
+	}
+}

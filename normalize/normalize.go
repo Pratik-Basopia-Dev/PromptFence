@@ -4,6 +4,7 @@
 package normalize
 
 import (
+	"fmt"
 	"strings"
 	"unsafe"
 
@@ -117,6 +118,10 @@ func Normalize(id string, src model.Source, target model.Target, host, path stri
 	return ir, nil
 }
 
+// errBadBody is the single error type parsers return for unparseable input.
+func errBadBody(provider, why string) error {
+	return fmt.Errorf("normalize: %s: %s", provider, why)
+}
+
 // --- temporary stubs, replaced in later tasks ---
 func parseAnthropic(c *spanCollector) error { return nil } // replaced in Task 5
-func parseOpenAI(c *spanCollector) error    { return nil } // replaced in Task 4
