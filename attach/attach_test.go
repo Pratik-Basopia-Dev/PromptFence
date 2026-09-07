@@ -86,9 +86,24 @@ func TestOpen_UnknownInBody(t *testing.T) {
 	}
 }
 
+func TestOpen_UnknownInBody_BadSpan(t *testing.T) {
+	_, err := Open(model.AttachmentRef{Kind: model.AttachUnknown, Span: model.Span{Offset: 10, Len: 100}}, []byte("short"))
+	if err == nil {
+		t.Fatalf("expected out-of-bounds span error for AttachUnknown")
+	}
+}
+
 func TestOpen_BadSpan(t *testing.T) {
 	_, err := Open(model.AttachmentRef{Kind: model.AttachInlineBase64, Span: model.Span{Offset: 5, Len: 100}}, []byte("abc"))
 	if err == nil {
 		t.Fatalf("expected out-of-bounds span error")
+	}
+}
+
+func TestOpen_UnsupportedKind(t *testing.T) {
+	// Test with an invalid AttachmentKind value.
+	_, err := Open(model.AttachmentRef{Kind: "unsupported_kind"}, nil)
+	if err == nil {
+		t.Fatalf("expected error for unsupported attachment kind")
 	}
 }

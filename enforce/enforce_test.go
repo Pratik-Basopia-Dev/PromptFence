@@ -163,16 +163,20 @@ func TestBlockResponse_Shapes(t *testing.T) {
 }
 
 func TestNotice(t *testing.T) {
-	if got := Notice(model.Verdict{Action: model.ActionAllow}); got != "" {
-		t.Fatalf("allow notice = %q, want empty", got)
+	tests := []struct {
+		v    model.Verdict
+		want string
+	}{
+		{model.Verdict{Action: model.ActionAllow}, ""},
+		{model.Verdict{Action: model.ActionBlock}, ""},
+		{model.Verdict{Action: model.ActionWarn, Reason: "PII"}, "PromptFence warning: PII"},
+		{model.Verdict{Action: model.ActionWarn}, "PromptFence warning: this request may contain sensitive data."},
+		{model.Verdict{Action: model.ActionRedact, Reason: "SSN"}, "PromptFence redacted sensitive data: SSN"},
+		{model.Verdict{Action: model.ActionRedact}, "PromptFence redacted sensitive data before sending."},
 	}
-	if got := Notice(model.Verdict{Action: model.ActionBlock}); got != "" {
-		t.Fatalf("block notice = %q, want empty", got)
-	}
-	if got := Notice(model.Verdict{Action: model.ActionWarn, Reason: "PII"}); got == "" {
-		t.Fatalf("warn notice should be non-empty")
-	}
-	if got := Notice(model.Verdict{Action: model.ActionRedact}); got == "" {
-		t.Fatalf("redact notice should be non-empty")
+	for _, tt := range tests {
+		if got := Notice(tt.v); got != tt.want {
+			t.Fatalf("Notice(%+v) = %q, want %q", tt.v, got, tt.want)
+		}
 	}
 }

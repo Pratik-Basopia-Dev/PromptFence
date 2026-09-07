@@ -88,3 +88,76 @@ func TestOpenAI_UnrecognizedImageURLIsUnknown(t *testing.T) {
 		t.Fatalf("want 1 unknown attachment, got %+v", ir.Attachments)
 	}
 }
+
+func TestOpenAI_MissingMessages(t *testing.T) {
+	_, err := Normalize("id", model.SourceProxy, model.TargetOpenAI, "api.openai.com", "/v1/chat/completions", []byte(`{"model":"gpt-4o"}`))
+	if err == nil {
+		t.Fatalf("expected error for OpenAI body with no messages array")
+	}
+}
+
+func TestOpenAI_EmptyContent(t *testing.T) {
+	// Message with empty content string should produce no spans.
+	body := `{"messages":[{"role":"user","content":""}]}`
+	ir := normOpenAI(t, body)
+	if len(ir.PromptSpans) != 0 {
+		t.Fatalf("want 0 spans for empty content, got %+v", ir.PromptSpans)
+	}
+}
+
+func TestOpenAI_UnrecognizedPartTypeSkipped(t *testing.T) {
+	// A part with an unrecognized type should be skipped, not crash.
+	body := `{"messages":[{"role":"user","content":[
+		{"type":"unknown_part","data":"foo"},
+		{"type":"text","text":"visible"}
+	]}]}`
+	ir := normOpenAI(t, body)
+	if len(ir.PromptSpans) != 1 || spanText(ir, ir.PromptSpans[0]) != "visible" {
+		t.Fatalf("want 1 span 'visible', got %+v", ir.PromptSpans)
+	}
+}
+
+func TestOpenAI_MalformedContent(t *testing.T) {
+	// Content array with non-object element should be skipped.
+	body := `{"messages":[{"role":"user","content":[123,{"type":"text","text":"ok"}]}]}`
+	ir := normOpenAI(t, body)
+	if len(ir.PromptSpans) != 1 || spanText(ir, ir.PromptSpans[0]) != "ok" {
+		t.Fatalf("want 1 span 'ok', got %+v", ir.PromptSpans)
+	}
+}
+
+func TestOpenAI_NonObjectMessage(t *testing.T) {
+	// Messages array with non-object element should be skipped.
+	body := `{"messages":[123,{"role":"user","content":"ok"}]}`
+	ir := normOpenAI(t, body)
+	if len(ir.PromptSpans) != 1 || spanText(ir, ir.PromptSpans[0]) != "ok" {
+		t.Fatalf("want 1 span 'ok', got %+v", ir.PromptSpans)
+	}
+}
+
+func TestOpenAI_MessageWithoutContent(t *testing.T) {
+	// Message without content field should be skipped.
+	body := `{"messages":[{"role":"system"},{"role":"user","content":"hi"}]}`
+	ir := normOpenAI(t, body)
+	if len(ir.PromptSpans) != 1 || spanText(ir, ir.PromptSpans[0]) != "hi" {
+		t.Fatalf("want 1 span 'hi', got %+v", ir.PromptSpans)
+	}
+}
+
+func TestOpenAI_ImageURLMissingURL(t *testing.T) {
+	// image_url part without url field should be skipped.
+	body := `{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{}},{"type":"text","text":"x"}]}]}`
+	ir := normOpenAI(t, body)
+	if len(ir.PromptSpans) != 1 || spanText(ir, ir.PromptSpans[0]) != "x" {
+		t.Fatalf("want 1 span 'x', got %+v", ir.PromptSpans)
+	}
+}
+
+func TestOpenAI_UnrecognizedURLScheme(t *testing.T) {
+	// URL with unrecognized scheme should be classified as AttachUnknown.
+	body := `{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"ftp://ex.com/file"}}]}]}`
+	ir := normOpenAI(t, body)
+	if len(ir.Attachments) != 1 || ir.Attachments[0].Kind != model.AttachUnknown {
+		t.Fatalf("want 1 unknown attachment, got %+v", ir.Attachments)
+	}
+}

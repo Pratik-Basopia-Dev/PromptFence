@@ -78,3 +78,69 @@ func TestAnthropic_MissingMessages(t *testing.T) {
 		t.Fatalf("expected error for Anthropic body with no messages array")
 	}
 }
+
+func TestAnthropic_EmptyContent(t *testing.T) {
+	// Message with empty content string should produce no spans.
+	body := `{"messages":[{"role":"user","content":""}]}`
+	ir := normAnthropic(t, body)
+	if len(ir.PromptSpans) != 0 {
+		t.Fatalf("want 0 spans for empty content, got %+v", ir.PromptSpans)
+	}
+}
+
+func TestAnthropic_SystemBlocksNonText(t *testing.T) {
+	// System block with non-text type should be skipped.
+	body := `{"system":[{"type":"other","data":"x"}],"messages":[{"role":"user","content":"hi"}]}`
+	ir := normAnthropic(t, body)
+	if len(ir.PromptSpans) != 1 || spanText(ir, ir.PromptSpans[0]) != "hi" {
+		t.Fatalf("want 1 span 'hi', got %+v", ir.PromptSpans)
+	}
+}
+
+func TestAnthropic_UnrecognizedBlockTypeSkipped(t *testing.T) {
+	// Block with unrecognized type should be skipped.
+	body := `{"messages":[{"role":"user","content":[
+		{"type":"weird_block","data":"foo"},
+		{"type":"text","text":"visible"}
+	]}]}`
+	ir := normAnthropic(t, body)
+	if len(ir.PromptSpans) != 1 || spanText(ir, ir.PromptSpans[0]) != "visible" {
+		t.Fatalf("want 1 span 'visible', got %+v", ir.PromptSpans)
+	}
+}
+
+func TestAnthropic_NonObjectMessage(t *testing.T) {
+	// Messages array with non-object element should be skipped.
+	body := `{"messages":[123,{"role":"user","content":"ok"}]}`
+	ir := normAnthropic(t, body)
+	if len(ir.PromptSpans) != 1 || spanText(ir, ir.PromptSpans[0]) != "ok" {
+		t.Fatalf("want 1 span 'ok', got %+v", ir.PromptSpans)
+	}
+}
+
+func TestAnthropic_MessageWithoutContent(t *testing.T) {
+	// Message without content field should be skipped.
+	body := `{"messages":[{"role":"assistant"},{"role":"user","content":"hi"}]}`
+	ir := normAnthropic(t, body)
+	if len(ir.PromptSpans) != 1 || spanText(ir, ir.PromptSpans[0]) != "hi" {
+		t.Fatalf("want 1 span 'hi', got %+v", ir.PromptSpans)
+	}
+}
+
+func TestAnthropic_Base64AttachmentMissingData(t *testing.T) {
+	// Base64 attachment without data field should be classified as AttachUnknown.
+	body := `{"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png"}}]}]}`
+	ir := normAnthropic(t, body)
+	if len(ir.Attachments) != 1 || ir.Attachments[0].Kind != model.AttachUnknown {
+		t.Fatalf("want 1 unknown attachment, got %+v", ir.Attachments)
+	}
+}
+
+func TestAnthropic_URLAttachmentMissingURL(t *testing.T) {
+	// URL attachment without url field should be classified as AttachUnknown.
+	body := `{"messages":[{"role":"user","content":[{"type":"document","source":{"type":"url"}}]}]}`
+	ir := normAnthropic(t, body)
+	if len(ir.Attachments) != 1 || ir.Attachments[0].Kind != model.AttachUnknown {
+		t.Fatalf("want 1 unknown attachment, got %+v", ir.Attachments)
+	}
+}
