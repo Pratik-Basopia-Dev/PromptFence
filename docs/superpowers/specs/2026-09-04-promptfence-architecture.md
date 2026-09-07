@@ -1,0 +1,606 @@
+# PromptFence — Architecture & Design (Phase 1)
+
+**Status:** Design (validated)
+**Date:** 2026-09-04
+**Scope:** Phase 1 — local-first DLP for AI coding workflows
+**This is the single source of truth.** It covers the goals, the service topology, the
+detection design (with worked examples), the model choices, and the open items.
+
+---
+
+## 1. What PromptFence is
+
+PromptFence sits between a developer's AI coding workflow (Cursor, Claude Code, Copilot,
+web LLMs) and the external AI model, and prevents **secrets, source code / IP, PII, PCI,
+and PHI** from leaving the machine.
+
+Two hard product commitments drive every decision:
+
+1. **Local-first.** Sensitive content is inspected and enforced **on the customer's
+   machine**. Raw prompt/document bytes never transit our SaaS. No per-request cloud call.
+2. **Never silent.** Every enforcement action (ALLOW / WARN / REDACT / BLOCK) is visible to
+   the developer. Slow scans show progress; they never freeze the workflow unexplained.
+
+**Target buyer:** CTO / CISO at 20–200-developer teams. **Fail-closed for secrets.**
+
+**Goals:** intercept AI-bound traffic (proxy + IDE + CLI); detect secrets/PCI/PII/PHI +
+source/IP; enforce ALLOW/WARN/REDACT/BLOCK locally; SaaS control plane for policy, signed
+rule-packs, dashboard, billing.
+
+**Non-goals (Phase 1):** no cloud inspection of raw content; no network-gateway deployment
+(endpoint-local only); no custom model training (we consume off-the-shelf models + ported
+rule data).
+
+---
+
+## 2. Service map
+
+The local data plane is a small set of cooperating services. Go owns control and
+enforcement; C++ owns the heavy native detection work.
+
+| # | Service | Language | Responsibility | Timing |
+|---|---|---|---|---|
+| **S0** | Interception & Enforcement | **Go** (+ TS IDE client) | proxy / IDE / CLI capture; apply ALLOW/WARN/REDACT/BLOCK on the outbound request | inline |
+| **S1** | Main Core | **Go** | API, orchestration, routing, policy engine, findings+score → decision, dashboard, config, policy cache | — |
+| **S2** | Text Extraction + OCR | **C++** | xberg/Kreuzberg wrapper; extract text from files/documents | on demand |
+| **S3** | Deterministic Engine | **C++** | Vectorscan (structured PII/PCI/PHI) + Kingfisher (secrets) + validators | **synchronous (~5 ms)** |
+| **S4** | NER Engine | **C++** | ONNX Runtime + **GLiNER2-PII** model; fuzzy PII/PHI | **async** |
+
+**Transport between services:** configurable — **shared memory / mmap** for large payloads,
+**gRPC** (over UDS / named pipe) for control + results (§9).
+
+---
+
+## 3. Topology
+
+```mermaid
+flowchart TB
+    subgraph EDGE["S0 — Interception & Enforcement (Go)"]
+        PROXY["HTTPS MITM proxy<br/>(elazarl/goproxy)"]
+        IDE["IDE extension client<br/>(VS Code / Cursor, TS)"]
+        CLI["CLI / process shim"]
+        ENF["Enforcer<br/>ALLOW / WARN / REDACT / BLOCK"]
+    end
+
+    subgraph GO["S1 — Main Core (Go)"]
+        ROUTER["Router<br/>(plain text → skip extraction)"]
+        POLICY["Policy engine"]
+        DECISION["Findings + score → Decision"]
+        CFG["Config / policy cache"]
+    end
+
+    subgraph NATIVE["Native detection services (C++)"]
+        S2["S2 — Text Extraction + OCR"]
+        S3["S3 — Deterministic Engine<br/>Vectorscan + Kingfisher + validators"]
+        S4["S4 — NER Engine<br/>ONNX Runtime + GLiNER2-PII"]
+    end
+
+    PROXY --> ROUTER
+    IDE --> ROUTER
+    CLI --> ROUTER
+
+    ROUTER -- "file / document" --> S2
+    S2 -- "extracted text" --> ROUTER
+    ROUTER -- "SYNC" --> S3
+    ROUTER -- "ASYNC job" --> S4
+    S3 -- "fast result (~5 ms)" --> DECISION
+    S4 -- "streamed findings" --> DECISION
+    DECISION --> POLICY --> ENF
+    CFG --> POLICY
+```
+
+- Traffic is captured by **S0** and handed to **S1 Core**.
+- **Core routes:** plain-text prompts go straight to detection; only files/documents detour
+  through **S2** extraction/OCR.
+- Detection is **two-phase**: **S3** runs synchronously (instant block); **S4** runs async,
+  streaming findings.
+- **S1** scores findings + applies policy; the decision is enforced by **S0** on the
+  outbound request.
+
+---
+
+## 4. Detection design — two stages on two cost axes
+
+This is the single most important idea. Detection runs in **two stages** whose costs scale
+on **different axes**:
+
+| | Stage 1 = **S3** deterministic | Stage 2 = **S4** NER |
+|---|---|---|
+| Finds | *structured* signals: cards, SSN, IBAN, API keys, JWTs, MRN | *fuzzy* signals: names, addresses, orgs, free-text conditions |
+| Cost scales with | **# of patterns** (≈ flat) | **document size** (token count) |
+| Latency | **~5 ms for 4 MB** | seconds → minutes for MB docs |
+| Timing | **synchronous** — can block instantly | **async** — streamed |
+
+```mermaid
+flowchart TB
+    IN["Extracted text"]
+
+    subgraph S1["STAGE 1 — S3 Deterministic (sync, ~5 ms)"]
+        VS["Vectorscan multi-pattern scan<br/>(locate: pattern-id + end offset)"]
+        VAL["Validators<br/>Luhn / IBAN / Verhoeff / MRN / entropy / context"]
+        KF["Kingfisher secrets<br/>+ entropy"]
+        VS --> VAL --> KF
+    end
+
+    GATE{"secret / blocking PCI?"}
+    BLK["BLOCK NOW (fail-closed)<br/>— before NER even starts"]
+
+    subgraph S2box["STAGE 2 — S4 NER (async)"]
+        MASK["Mask Stage-1 hits<br/>(shrink text the model sees)"]
+        CHUNK["Chunk: ~384-word windows, ~15% overlap"]
+        MODEL["ONNX Runtime + GLiNER2-PII<br/>names / addresses / free-text PHI"]
+        MERGE["Dedupe / merge overlap spans"]
+        MASK --> CHUNK --> MODEL --> MERGE
+    end
+
+    POL["Policy decision<br/>ALLOW / WARN / REDACT / BLOCK"]
+
+    IN --> VS
+    KF --> GATE
+    GATE -- "yes" --> BLK
+    GATE -- "proceed" --> MASK
+    MERGE --> POL
+    KF --> POL
+    BLK -. "still completes NER for audit" .-> MASK
+```
+
+**Why two stages, concretely:**
+- **S3** finds structured signals in ~5 ms regardless of document size → lets us
+  **fail-closed on secrets instantly**, even for a multi-MB document.
+- **S4** finds fuzzy signals no regex can match; it also only sees text **after S3 masks its
+  own hits**, shrinking the slow model's workload.
+
+### Why Vectorscan is the deterministic engine (benchmarked)
+
+We benchmarked Vectorscan against Go stdlib `regexp` on this machine, identical patterns and
+corpora ([bench/](../../../bench/)):
+
+| | Vectorscan | Go `regexp` (seq) |
+|---|---|---|
+| Throughput | **~750 MB/s, flat as #patterns grows** | collapses to **< 1 MB/s** at scale |
+| 4 MB doc @ 1,000 patterns | ~5 ms | multiple seconds (≈ 15,000× slower) |
+| Cost vs #patterns | ~constant (single-pass multi-match) | linear in #patterns |
+| DB memory | ~5 KB/pattern (~25 MB @ 5,000) | comparable |
+| Compile @ 5,000 patterns | ~12 s (cacheable, serialized) | fast |
+
+Vectorscan wins everywhere and its cost is flat in pattern count — decisive. It has **no
+capture groups** (returns pattern-id + end offset only), which is why S3 uses a
+*locate-then-validate* two-step: Vectorscan locates, then a validator re-extracts the span
+and confirms it (Luhn, checksum, context). The compiled DB is cached (recompiled only on
+rule-pack change).
+
+---
+
+## 5. Worked example — Presidio data for PCI / PII / PHI
+
+We **do not hand-write PII regexes.** We seed the deterministic rule pack from **Microsoft
+Presidio's predefined recognizers** (MIT), plus libphonenumber and standard checksums.
+
+### 5.1 How a Presidio recognizer decomposes
+
+| Presidio part | PromptFence home | Notes |
+|---|---|---|
+| **Regex patterns** | S3 — Vectorscan | Ported as *data* (rule pack), in the RE2/Hyperscan common subset |
+| **Context words** ("ssn", "card") | S3 — validator scoring | Nearby-token check adjusts confidence |
+| **Checksum / validator** (Luhn…) | S3 — validator | Turns a candidate into a confirmed hit |
+| **NER entities** (PERSON, LOCATION, MEDICAL) | S4 — GLiNER2-PII | ML, not regex — lives in NER |
+
+> Porting caveat: RE2/Hyperscan have **no lookaround/backreferences**. Presidio patterns
+> using them are rewritten to equivalent forms during the port, gated by the labeled-corpus
+> CI (§12). Anything unportable becomes a validator-side check.
+
+### 5.2 A credit-card number in a document (PCI)
+
+Input: `Patient billing card on file: 4111 1111 1111 1111, exp 09/27.`
+
+```mermaid
+sequenceDiagram
+    participant Doc as Extracted text
+    participant VS as Vectorscan (S3)
+    participant V as Validator (S3)
+    participant Pol as Policy (S1)
+
+    Doc->>VS: scan
+    VS-->>V: candidate: CC pattern, end offset (id=CREDIT_CARD)
+    Note over V: re-extract span → "4111111111111111"
+    V->>V: Luhn PASS + context "card"/"billing"
+    V-->>Pol: CONFIRMED PCI (0.99)
+    Pol-->>Pol: PCI in doc → BLOCK (fail-closed)
+```
+
+Vectorscan **locates** (no capture groups); the validator **re-extracts + runs Luhn +
+checks context**, all in S3 — milliseconds regardless of document size.
+
+### 5.3 PHI in a clinical free-text note
+
+Input: `Pt. John A. Meyer, MRN 4457821, seen at Cedar Valley Clinic for Type 2 diabetes. DEA# BM1234563.`
+
+```mermaid
+flowchart TB
+    IN["free-text note"]
+    subgraph ST1["S3 (deterministic)"]
+        MRN["MRN regex → validator confirms"]
+        DEA["DEA# regex → DEA check-digit PASS"]
+    end
+    subgraph ST2["S4 (NER, GLiNER2-PII)"]
+        PER["PERSON → 'John A. Meyer'"]
+        ORG["FACILITY → 'Cedar Valley Clinic'"]
+        MED["CONDITION → 'Type 2 diabetes'"]
+    end
+    POL["Policy: PHI → REDACT names+condition, BLOCK identifiers"]
+    IN --> MRN --> POL
+    IN --> DEA --> POL
+    IN --> PER --> POL
+    IN --> ORG --> POL
+    IN --> MED --> POL
+```
+
+MRN / DEA# are structured → S3 regex + checksum. The name, clinic, and condition have **no
+fixed format → only NER (S4) catches them.** This is exactly why the NER stage is
+unavoidable.
+
+**Rule pack** = ported Presidio regexes + context words + validator bindings, shipped as a
+**versioned, signed data bundle** from the control plane (§11). Adding coverage = shipping a
+new rule pack, **not** a new agent build.
+
+---
+
+## 6. Full end-to-end example — one input through every detector
+
+Answers *"when is NER called, and what does each detector catch?"* One input, followed
+through the whole pipeline, then tallied.
+
+**The input** (a paralegal pasting a client file into an AI assistant):
+
+```
+From: paralegal@harlow-legal.com
+Client: Sarah Jennings, DOB 03/14/1981, living at 4471 Oakmont Drive, Austin, TX 78745.
+SSN 502-44-1897. Card on file 4111 1111 1111 1111 exp 09/27.
+Medical history: treated at Cedar Valley Clinic by Dr. Ramesh Patel for Type 2 diabetes
+and hypertension. MRN 4457821.
+Backend access: AWS key AKIAIOSFODNN7EXAMPLE, GitHub token
+ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.
+Call the client at +1 (512) 555-0184.
+```
+
+### Order of operations
+
+```mermaid
+flowchart TB
+    IN["Input text"]
+    A["① Vectorscan (~5 ms)<br/>locate structured candidates"]
+    B["② Validators<br/>Luhn / MRN / DEA / context"]
+    C["③ Kingfisher secrets<br/>keys / tokens + entropy"]
+    GATE{"④ secret or blocking PCI?"}
+    BLK["BLOCK NOW (fail-closed)<br/>— before NER"]
+    MASK["⑤ Mask Stage-1 hits"]
+    NER["⑥ NER (GLiNER2-PII) on RESIDUAL text only"]
+    POL["⑦ Policy on union of all hits"]
+    IN --> A --> B --> C --> GATE
+    GATE -- "yes" --> BLK
+    GATE -- "classify rest" --> MASK --> NER --> POL
+    BLK -. "NER still runs for full audit" .-> MASK
+```
+
+**Key ordering fact:** S3 (steps ①–③) runs first and **blocks instantly** (the AWS key +
+card trip fail-closed in ~5 ms). **NER (⑥) is called only after S3**, and **only on the
+residual text with Stage-1 hits masked** — it never re-scans what regex already found. NER
+exists for the things with no fixed format: the name, address, clinic, doctor, conditions.
+
+### What each detector catches
+
+**S3 — Vectorscan + validators (structured):**
+
+| Match | Category |
+|---|---|
+| `4111 1111 1111 1111` (Luhn ✓, context "card") | **PCI** |
+| `502-44-1897` (SSN) | **PII** |
+| `paralegal@harlow-legal.com` (email) | **PII** |
+| `+1 (512) 555-0184` (phone) | **PII** |
+| `03/14/1981` (DOB, context) | **PII** |
+| `MRN 4457821` (MRN + context) | **PHI** |
+
+→ **6 hits** — 1 PCI, 4 PII, 1 PHI.
+
+**S3 — Kingfisher (secrets):**
+
+| Match | Category |
+|---|---|
+| `AKIAIOSFODNN7EXAMPLE` (AWS key) | **Secret** |
+| `ghp_ABCDEFG…6789` (GitHub PAT + entropy) | **Secret** |
+
+→ **2 hits**. *These alone trigger BLOCK (fail-closed), instantly, before NER.*
+
+**S4 — NER / GLiNER2-PII (fuzzy — no regex can match these):**
+
+| Match | Entity | Category |
+|---|---|---|
+| `Sarah Jennings` | PERSON | **PII** |
+| `4471 Oakmont Drive, Austin, TX 78745` | ADDRESS | **PII** |
+| `Cedar Valley Clinic` | facility | **PHI** |
+| `Dr. Ramesh Patel` | provider | **PHI** |
+| `Type 2 diabetes` | condition | **PHI** |
+| `hypertension` | condition | **PHI** |
+
+→ **6 hits** — 2 PII, 4 PHI.
+
+### Totals for this one input
+
+| Detector | When | PCI | PII | PHI | Secret | Total |
+|---|---|---|---|---|---|---|
+| Vectorscan + validators (S3) | sync, always, ~5 ms | 1 | 4 | 1 | 0 | **6** |
+| Kingfisher (S3) | sync, always, ~5 ms | 0 | 0 | 0 | 2 | **2** |
+| **NER GLiNER2-PII (S4)** | **async, after S3, masked residual** | 0 | 2 | 4 | 0 | **6** |
+| **Total** | | **1** | **6** | **5** | **2** | **14** |
+
+**Reading it:** S3 catches everything with a fixed shape (8 of 14 hits) in ~5 ms — enough to
+**BLOCK immediately** (2 secrets + card). NER catches the other 6 fuzzy things (name,
+address, clinic, doctor, 2 conditions) that **no regex could find**. **NER never gives the
+instant block** — that is always S3; NER adds the fuzzy PII/PHI needed for correct
+**redaction** and a **complete audit record**, streamed in as the async job progresses.
+
+---
+
+## 7. NER stage — how it works and its performance
+
+NER = *Named Entity Recognition*: find spans that are "a person / address / condition" even
+though they have **no fixed format**. The only way is a **model** that learned it — that is
+the NER stage (S4).
+
+### 7.1 What runs inside S4
+
+```mermaid
+flowchart LR
+    A["masked residual text +<br/>label list from policy"] --> B["① chunk<br/>~384-word windows, ~15% overlap"]
+    B --> C["② tokenize (SentencePiece)"]
+    C --> D["③ forward pass<br/>ONNX Runtime + GLiNER2-PII"]
+    D --> E["④ score spans vs each label"]
+    E --> F["⑤ threshold (e.g. 0.5)"]
+    F --> G["⑥ merge/dedupe overlap spans<br/>→ offsets in original text"]
+```
+
+- **Label set comes from policy** — you tell the model which entity types to find per scan.
+  Fewer labels = faster; only run what the active policy needs.
+- **Chunk** ~384-word windows with ~15% overlap on sentence boundaries so entities on a
+  boundary land whole in at least one window; dedupe overlaps (keep highest score).
+
+### 7.2 Throughput basis (verified for the GLiNER family)
+
+Reference numbers from the Rust/ONNX GLiNER benchmark (same ONNX Runtime engine we use in
+C++), which establish the **scaling and order of magnitude**:
+
+| Setup | Hardware | Throughput |
+|---|---|---|
+| GLiNER (Rust/ONNX, fp32) | i9, 8-core | **6.67 seq/s** (~2,560 words/s) |
+| GLiNER (Python/PyTorch) | same i9 | 1.61 seq/s |
+| GLiNER (CUDA) | RTX 4080 | **248.75 seq/s** (~95k words/s) |
+
+A "sequence" = one ~384-word window = one forward pass.
+
+| Input | CPU 8-core (large, fp32) | + INT8 + smaller model | GPU |
+|---|---|---|---|
+| **4 KB prompt** (~2–3 windows) | ~0.3–0.6 s | ~0.1–0.25 s | ~10–15 ms |
+| **4 MB document** (~2,600 windows) | **~6–7 min** | **~1–2 min** | ~10 s |
+
+> GLiNER2-PII (our chosen model) uses a DeBERTa backbone; **GLiNER2.5-small is only ~74M
+> params** (faster than the large reference). Exact figures on the chosen model + target CPU
+> are an **open item** (§12) — the table shows the shape, not a guarantee.
+
+### 7.3 CPU levers (stacked)
+
+INT8 dynamic quantization (~2–3×, needs AVX-512/VNNI — verify per CPU) × smaller model
+(~2–4×) × chunk-parallel worker pool (near-linear to core count). Stacked, a 4 MB doc drops
+from ~6–7 min toward **~1–2 min** on a no-GPU laptop. GPU (if present) → seconds, but is
+**not required**.
+
+### 7.4 Model selection
+
+| Model | License | Commercial? | Arch | Fit |
+|---|---|---|---|---|
+| **GLiNER2-PII** (chosen) | Apache-2.0 code; **weights TBV** | pending weight check | GLiNER2 schema | needs custom C++ decode glue |
+| GLiNER-Multi-PII (v1) | Apache-2.0 | ✅ | GLiNER v1, zero-shot | fallback if GLiNER2 blocked |
+| PIIRANHA | **cc-by-nc-nd-4.0** | ❌ **excluded** | fixed-label | — |
+
+**Decision:** GLiNER2-PII, pending verification of the model-weight license. GLiNER-Multi-PII
+(v1, Apache-2.0) is the fallback. PIIRANHA is excluded on license.
+
+---
+
+## 8. Data flow
+
+### 8.1 Prompt path (sync)
+
+```mermaid
+sequenceDiagram
+    participant S0 as S0 Interception (Go)
+    participant S1 as S1 Core (Go)
+    participant S3 as S3 Deterministic (C++)
+    participant S4 as S4 NER (C++)
+    participant ENF as S0 Enforcer (Go)
+
+    S0->>S1: outbound prompt (plain text)
+    Note over S1: text → skip S2 extraction
+    S1->>S3: scan (sync, ~5 ms)
+    S3-->>S1: structured hits
+    alt secret / block
+        S1-->>ENF: BLOCK (visible reason)
+    else proceed
+        S1->>S4: NER inline (~0.1–0.6 s)
+        S4-->>S1: fuzzy PII/PHI spans
+        S1-->>ENF: ALLOW / REDACT
+    end
+```
+
+### 8.2 Document path (async)
+
+```mermaid
+sequenceDiagram
+    participant S0 as S0 Interception (Go)
+    participant S1 as S1 Core (Go)
+    participant S2 as S2 Extraction (C++)
+    participant S3 as S3 Deterministic (C++)
+    participant S4 as S4 NER (C++)
+    participant ENF as S0 Enforcer (Go)
+
+    S0->>S1: attach document
+    S1->>S2: extract (shared memory)
+    S2-->>S1: plain text
+    S1->>S3: scan (sync, ~5 ms)
+    S3-->>S1: structured hits
+    alt secret / PCI present
+        S1-->>ENF: BLOCK immediately (fail-closed)
+    else proceed
+        S1-->>S0: "Scanning large document… 0%"
+        S1->>S4: async NER job (masked, chunked)
+        loop per chunk
+            S4-->>S1: chunk findings
+            S1-->>S0: progress % + streamed hits
+        end
+        S4-->>S1: complete
+        S1-->>ENF: REDACT / BLOCK / ALLOW
+    end
+```
+
+---
+
+## 9. Transport — configurable shared memory / gRPC
+
+```yaml
+transport:
+  mode: shared_memory       # shared_memory | grpc
+  grpc:
+    socket: uds             # unix domain socket (named pipe on Windows)
+  shared_memory:
+    large_payload_threshold_bytes: 262144   # ≥256 KB uses shared mem when enabled
+```
+
+- **Large payloads** (extracted documents, MB-scale text) → **shared memory / mmap** to avoid
+  copying bytes across hops (Core→S2→S3/S4).
+- **Control + results/findings** → **gRPC** (typed, versioned) over UDS / named pipe.
+- `mode: grpc` sends everything over gRPC (simpler; fine for prompts, pays a copy on docs).
+
+---
+
+## 10. Enforcement (S0)
+
+| Action | Meaning | Default trigger |
+|---|---|---|
+| **ALLOW** | forward unchanged | no hits |
+| **WARN** | forward + visible warning | low severity/confidence |
+| **REDACT** | replace spans, forward | PII/PHI where policy permits |
+| **BLOCK** | refuse to forward, visible reason | secrets (fail-closed), PCI, policy-blocked |
+
+- Enforcement lives in **S0 (Go)** and acts on the **outbound request** captured by
+  proxy/IDE/CLI.
+- **Fail-closed for secrets:** any confirmed secret → BLOCK, even offline, even while an
+  async NER job is still running.
+- **Always visible:** every action carries a developer-facing reason.
+
+---
+
+## 11. Rule-pack & policy lifecycle (control plane)
+
+```mermaid
+flowchart LR
+    subgraph CP["Control plane (SaaS, no raw content)"]
+        SRC["Sources: Presidio recognizers,<br/>libphonenumber, checksums, Kingfisher rules"]
+        BUILD["Build rule pack<br/>(port → RE2/HS subset)"]
+        CI["Labeled-corpus CI<br/>precision/recall gate"]
+        SIGN["Version + sign"]
+        REG["Rule-pack registry"]
+        SRC --> BUILD --> CI --> SIGN --> REG
+    end
+    subgraph DP["Data plane (agent)"]
+        PULL["Pull signed pack"]
+        VERIFY["Verify signature"]
+        COMPILE["Compile Vectorscan DB<br/>(cache serialized)"]
+        LKG["Last-known-good cache"]
+        PULL --> VERIFY --> COMPILE --> LKG
+    end
+    REG --> PULL
+```
+
+- Rule packs + policies ride the **same signed channel**. **CI gate** measures every change
+  against a labeled corpus (precision/recall) before it ships.
+- **Offline safety:** the agent runs on the **last-known-good** cached pack + policy if the
+  control plane is unreachable. Fail-closed for secrets is preserved.
+- The Vectorscan DB compiles **once per pack version**; the serialized DB is cached.
+
+---
+
+## 12. Technology stack & licenses
+
+| Concern | Choice | License | Notes |
+|---|---|---|---|
+| Interception + enforcement (S0) | Go + `elazarl/goproxy` | BSD | Martian/gomitmproxy rejected |
+| IDE extension client | TypeScript (VS Code/Cursor) | — | thin client to the Go agent |
+| Core / orchestration / policy (S1) | Go | BSD | |
+| Text extraction (S2) | C++ wrapper of xberg/Kreuzberg | check + pin | pin version |
+| Deterministic engine (S3) | **C++** + Vectorscan | Vectorscan BSD-3 (5.4 fork) | Hyperscan 5.5+ is closed |
+| Validators | C++ (Luhn/IBAN/Verhoeff/MRN/DEA/entropy) | — | in-house |
+| Secrets (S3) | **Kingfisher** (Rust) — vendored subset via FFI | check per-repo | take only needed rules/code; gitleaks & TruffleHog (AGPL) not used |
+| NER engine (S4) | **C++** + ONNX Runtime + **GLiNER2-PII** | ORT MIT; model **TBV** | verify weight license |
+| Tokenizer (S4) | Google `sentencepiece` (C++) | Apache-2.0 | DeBERTa backbone |
+| PII/PCI/PHI rule data | **Presidio** recognizers (ported as data) | MIT | + libphonenumber |
+
+**Rejected:** TruffleHog (AGPL-3.0), gitleaks (superseded by Kingfisher), Martian (archived
+Feb 2026), gomitmproxy (deprecated + GPL), PIIRANHA (CC-BY-NC-ND), piiranha, PyMuPDF (AGPL).
+
+---
+
+## 13. Implementation notes (integration realities)
+
+Facts to schedule work around, given the C++ engine choice — **not** re-openings of the
+language decision:
+
+1. **Kingfisher is Rust.** To run inside the C++ S3 it must be exposed over a C ABI
+   (FFI-wrapped Rust static lib) or its rules + detection logic ported. Vendor only the
+   needed subset; pin the upstream commit.
+2. **GLiNER2-PII decode glue is custom in C++.** GLiNER2's schema/multi-task output is not
+   decodable by GLiNER-v1 tooling and has no C++ reference — treat the tokenize → prompt →
+   decode path as **correctness-critical**, with its own test corpus (silent mis-decodes =
+   missed PII).
+3. **GLiNER2-PII weight license must be verified** before shipping.
+4. **S4 resource isolation:** the model is RAM/CPU heavy and can OOM; its own service means
+   an NER crash never takes down the instant-block path (S3). Warm at startup; chunk-parallel
+   worker pool for documents.
+5. **Hostile-input hardening:** S2/S3/S4 parse untrusted content in C++ — budget for fuzzing,
+   bounds checks, and sandboxing/least-privilege on these processes.
+
+---
+
+## 14. Performance budget
+
+| Path | S3 (deterministic) | S4 (NER) | UX |
+|---|---|---|---|
+| Prompt (4 KB) | ~5 ms | ~0.1–0.6 s CPU | inline, sub-second |
+| Document (4 MB) | ~5 ms (blocks secrets instantly) | ~1–2 min CPU (INT8+small+parallel) | async + progress + streamed hits |
+
+The regex-engine choice saves *milliseconds*; the **NER path is where the seconds-to-minutes
+live** — that is where async-UX, chunking, parallelism, and quantization go.
+
+---
+
+## 15. Open items
+
+1. **Text Extraction (S2):** confirm xberg/Kreuzberg C++ wrapping + license/version pin; OCR
+   engine choice (image-heavy docs are another async case).
+2. **GLiNER2-PII:** verify weight license; build + test the C++ decode glue; benchmark on the
+   target CPU class (mirror [bench/](../../../bench/)).
+3. **Kingfisher subset:** identify + FFI-wrap/port only the needed rules + detection code;
+   pin commit; document exactly what was taken.
+4. **Vectorscan:** use the BSD-3 5.4 fork (not closed Hyperscan 5.5+); cache the compiled DB.
+5. **Source-code / IP leakage detector:** a stated Phase-1 goal, approach not yet designed
+   (structural/similarity vs. classifier) — needs its own mini-design.
+6. **Transport:** benchmark shared-memory vs gRPC on the document path to set the default
+   `large_payload_threshold_bytes`.
+7. **Control plane detail:** policy authoring, dashboard, billing schemas (this doc focuses on
+   the data plane + rule-pack channel).
+
+---
+
+## 16. Benchmark artifacts
+
+- [bench/gen.py](../../../bench/gen.py) — identical pattern sets + corpora generator
+- [bench/hs_bench.cpp](../../../bench/hs_bench.cpp) — Vectorscan block-mode harness
+- [bench/bench.go](../../../bench/bench.go) — Go `regexp` harness (seq + alt modes)
