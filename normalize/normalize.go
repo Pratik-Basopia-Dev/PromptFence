@@ -122,6 +122,3 @@ func Normalize(id string, src model.Source, target model.Target, host, path stri
 func errBadBody(provider, why string) error {
 	return fmt.Errorf("normalize: %s: %s", provider, why)
 }
-
-// --- temporary stubs, replaced in later tasks ---
-func parseAnthropic(c *spanCollector) error { return nil } // replaced in Task 5
