@@ -180,3 +180,50 @@ func TestNotice(t *testing.T) {
 		}
 	}
 }
+
+// failWriter is an io.Writer that fails on the Nth write, used to prove
+// RewriteBody surfaces writer errors instead of swallowing them.
+// (The maintainer is from C++, where fwrite can return 0 but people ignore it.)
+type failWriter struct {
+	failAfter int // fail when callCount reaches this threshold
+	callCount int // how many Write calls we've seen so far
+}
+
+func (fw *failWriter) Write(p []byte) (int, error) {
+	fw.callCount++
+	if fw.callCount > fw.failAfter {
+		// Simulate a writer error (disk full, broken pipe, etc).
+		return 0, bytes.ErrTooLarge
+	}
+	return len(p), nil
+}
+
+func TestRewriteBody_WriterError_BeforeRedaction(t *testing.T) {
+	// If the writer fails when emitting the gap *before* a redaction span,
+	// RewriteBody must surface that error (line 45-46 in enforce.go).
+	body := []byte(`{"m":"SECRET"}`)
+	rs := []model.Redaction{{Span: model.Span{Offset: 6, Len: 6}}}
+	w := &failWriter{failAfter: 0} // fail on first Write (the gap before the span)
+	err := RewriteBody(w, body, rs)
+	if err == nil {
+		t.Fatalf("expected error when writer fails before redaction, got nil")
+	}
+	if err != bytes.ErrTooLarge {
+		t.Fatalf("got error %v, want ErrTooLarge", err)
+	}
+}
+
+func TestRewriteBody_WriterError_DuringRedaction(t *testing.T) {
+	// If the writer fails when emitting the *replacement* bytes at a redaction
+	// span, RewriteBody must surface that error (line 52-53 in enforce.go).
+	body := []byte(`{"m":"SECRET"}`)
+	rs := []model.Redaction{{Span: model.Span{Offset: 6, Len: 6}}}
+	w := &failWriter{failAfter: 1} // succeed on first Write (the gap), fail on second (replacement)
+	err := RewriteBody(w, body, rs)
+	if err == nil {
+		t.Fatalf("expected error when writer fails during redaction, got nil")
+	}
+	if err != bytes.ErrTooLarge {
+		t.Fatalf("got error %v, want ErrTooLarge", err)
+	}
+}
