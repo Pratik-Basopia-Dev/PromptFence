@@ -21,6 +21,10 @@ var defaultMarker = []byte("[REDACTED]")
 // Redactions may arrive unsorted; they must be in-bounds and non-overlapping.
 // We validate everything BEFORE writing so a bad verdict never emits a
 // half-rewritten (invalid) payload onto the wire.
+//
+// Replacement bytes are JSON-string-escaped, but overall JSON validity also
+// requires each span to align to a JSON string-value boundary (as normalize's
+// spans do); a span bisecting an escape sequence would break JSON.
 func RewriteBody(w io.Writer, body []byte, redactions []model.Redaction) error {
 	// Copy the slice before sorting so we do not mutate the caller's data.
 	rs := make([]model.Redaction, len(redactions))
@@ -42,6 +46,10 @@ func RewriteBody(w io.Writer, body []byte, redactions []model.Redaction) error {
 	// Single forward pass: copy the gaps, emit the (escaped) replacement at each span.
 	cursor := 0
 	for _, r := range rs {
+		// Zero-length span is a no-op (don't inject markers into valid content).
+		if r.Span.Len == 0 {
+			continue
+		}
 		if _, err := w.Write(body[cursor:r.Span.Offset]); err != nil {
 			return err
 		}

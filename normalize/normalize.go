@@ -72,7 +72,12 @@ func (c *spanCollector) addText(val []byte) {
 }
 
 // addAttachment records one attachment ref (already fully built by the parser).
+// Empty inline payloads are skipped (mirrors how addText skips empty text).
 func (c *spanCollector) addAttachment(ref model.AttachmentRef) {
+	// Skip inline attachments with empty payloads (Span.Len == 0 would misleadingly point at Body start).
+	if ref.Kind == model.AttachInlineBase64 && ref.Span.Len == 0 {
+		return
+	}
 	c.ir.Attachments = append(c.ir.Attachments, ref)
 }
 

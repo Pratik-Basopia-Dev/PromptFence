@@ -107,6 +107,18 @@ func TestRewriteBody_Overlap(t *testing.T) {
 	}
 }
 
+func TestRewriteBody_ZeroLengthSpanIsNoOp(t *testing.T) {
+	// A redaction with Len==0 should be a no-op (not inject [REDACTED]).
+	body := []byte(`{"m":"ABC"}`)
+	rs := []model.Redaction{
+		{Span: model.Span{Offset: 6, Len: 0}}, // zero-length at position 6
+	}
+	got := rewrite(t, body, rs)
+	if !bytes.Equal(got, body) {
+		t.Fatalf("zero-length span changed body: got %q, want %q", got, body)
+	}
+}
+
 func TestBlockResponse_Shapes(t *testing.T) {
 	tests := []struct {
 		target model.Target
