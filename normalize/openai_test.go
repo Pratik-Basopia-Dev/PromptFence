@@ -106,7 +106,7 @@ func TestOpenAI_EmptyContent(t *testing.T) {
 }
 
 func TestOpenAI_UnrecognizedPartTypeSkipped(t *testing.T) {
-	// A part with an unrecognized type should be skipped, not crash.
+	// A part with truly unknown type and no attachment keys should be skipped.
 	body := `{"messages":[{"role":"user","content":[
 		{"type":"unknown_part","data":"foo"},
 		{"type":"text","text":"visible"}
@@ -114,6 +114,51 @@ func TestOpenAI_UnrecognizedPartTypeSkipped(t *testing.T) {
 	ir := normOpenAI(t, body)
 	if len(ir.PromptSpans) != 1 || spanText(ir, ir.PromptSpans[0]) != "visible" {
 		t.Fatalf("want 1 span 'visible', got %+v", ir.PromptSpans)
+	}
+	// No attachments since "data" is not an attachment key (not image_url/file).
+	if len(ir.Attachments) != 0 {
+		t.Fatalf("want 0 attachments, got %+v", ir.Attachments)
+	}
+}
+
+func TestOpenAI_UnrecognizedPartWithAttachmentKey(t *testing.T) {
+	// Unrecognized part type but with an attachment key (image_url) -> AttachUnknown.
+	body := `{"messages":[{"role":"user","content":[
+		{"type":"weird_type","image_url":{"url":"data:image/png;base64,YWJj"}},
+		{"type":"text","text":"visible"}
+	]}]}`
+	ir := normOpenAI(t, body)
+	if len(ir.Attachments) != 1 || ir.Attachments[0].Kind != model.AttachUnknown {
+		t.Fatalf("want 1 unknown attachment, got %+v", ir.Attachments)
+	}
+	// Span should be in-bounds (the whole part).
+	a := ir.Attachments[0]
+	if a.Span.Offset < 0 || a.Span.End() > len(ir.Body) {
+		t.Fatalf("span out of bounds: %+v", a.Span)
+	}
+}
+
+func TestOpenAI_PartMissingTypeWithAttachmentKey(t *testing.T) {
+	// Part with no type field but with image_url key -> AttachUnknown (evasion).
+	body := `{"messages":[{"role":"user","content":[
+		{"image_url":{"url":"http://ex.com/a.png"}},
+		{"type":"text","text":"ok"}
+	]}]}`
+	ir := normOpenAI(t, body)
+	if len(ir.Attachments) != 1 || ir.Attachments[0].Kind != model.AttachUnknown {
+		t.Fatalf("want 1 unknown attachment, got %+v", ir.Attachments)
+	}
+}
+
+func TestOpenAI_UnrecognizedPartWithFileKey(t *testing.T) {
+	// Unrecognized part type but with file key -> AttachUnknown.
+	body := `{"messages":[{"role":"user","content":[
+		{"type":"weird_file_type","file":{"file_data":"data:text/plain;base64,YWJj"}},
+		{"type":"text","text":"ok"}
+	]}]}`
+	ir := normOpenAI(t, body)
+	if len(ir.Attachments) != 1 || ir.Attachments[0].Kind != model.AttachUnknown {
+		t.Fatalf("want 1 unknown attachment, got %+v", ir.Attachments)
 	}
 }
 
@@ -159,5 +204,37 @@ func TestOpenAI_UnrecognizedURLScheme(t *testing.T) {
 	ir := normOpenAI(t, body)
 	if len(ir.Attachments) != 1 || ir.Attachments[0].Kind != model.AttachUnknown {
 		t.Fatalf("want 1 unknown attachment, got %+v", ir.Attachments)
+	}
+}
+
+func TestOpenAI_FilePartInlineBase64(t *testing.T) {
+	// OpenAI file part with inline base64 data URI.
+	body := `{"messages":[{"role":"user","content":[
+		{"type":"file","file":{"file_data":"data:application/pdf;base64,aGVsbG8=","filename":"doc.pdf"}}
+	]}]}`
+	ir := normOpenAI(t, body)
+	if len(ir.Attachments) != 1 {
+		t.Fatalf("want 1 attachment, got %+v", ir.Attachments)
+	}
+	a := ir.Attachments[0]
+	if a.Kind != model.AttachInlineBase64 || a.MIME != "application/pdf" || a.Name != "doc.pdf" {
+		t.Fatalf("attachment meta wrong: %+v", a)
+	}
+	if got := string(ir.Body[a.Span.Offset:a.Span.End()]); got != "aGVsbG8=" {
+		t.Fatalf("attachment span bytes = %q, want %q", got, "aGVsbG8=")
+	}
+}
+
+func TestOpenAI_FilePartMissingData(t *testing.T) {
+	// File part without file_data should be AttachUnknown.
+	body := `{"messages":[{"role":"user","content":[{"type":"file","file":{"filename":"doc.pdf"}}]}]}`
+	ir := normOpenAI(t, body)
+	if len(ir.Attachments) != 1 || ir.Attachments[0].Kind != model.AttachUnknown {
+		t.Fatalf("want 1 unknown attachment, got %+v", ir.Attachments)
+	}
+	// Span should be the whole file object (in-bounds).
+	a := ir.Attachments[0]
+	if a.Span.Offset < 0 || a.Span.End() > len(ir.Body) {
+		t.Fatalf("span out of bounds: %+v", a.Span)
 	}
 }

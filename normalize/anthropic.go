@@ -71,6 +71,14 @@ func anthropicBlock(c *spanCollector, block []byte) {
 		anthropicTextBlock(c, block)
 	case "image", "document":
 		c.addAttachment(anthropicAttachment(c, block))
+	default:
+		// Unrecognized/absent type: record as AttachUnknown if attachment-shaped.
+		// Attachment-shaped = has "source" key (payload indicator).
+		if _, _, _, err := jsonparser.Get(block, "source"); err == nil {
+			// Attachment-shaped but unrecognized -> never dropped.
+			c.addAttachment(model.AttachmentRef{Kind: model.AttachUnknown, Span: c.spanOf(block)})
+		}
+		// Otherwise, not attachment-shaped (e.g., plain unknown text block) -> skip.
 	}
 }
 
@@ -84,6 +92,7 @@ func anthropicAttachment(c *spanCollector, block []byte) model.AttachmentRef {
 		if err != nil || dt != jsonparser.String {
 			return model.AttachmentRef{Kind: model.AttachUnknown, Span: c.spanOf(block)}
 		}
+		// Empty payloads are filtered by addAttachment (FIX 4).
 		return model.AttachmentRef{Kind: model.AttachInlineBase64, MIME: mime, Span: c.spanOf(data)}
 	case "url":
 		urlVal, dt, _, err := jsonparser.Get(block, "source", "url")

@@ -98,7 +98,7 @@ func TestAnthropic_SystemBlocksNonText(t *testing.T) {
 }
 
 func TestAnthropic_UnrecognizedBlockTypeSkipped(t *testing.T) {
-	// Block with unrecognized type should be skipped.
+	// Block with unrecognized type and no source key should be skipped.
 	body := `{"messages":[{"role":"user","content":[
 		{"type":"weird_block","data":"foo"},
 		{"type":"text","text":"visible"}
@@ -106,6 +106,52 @@ func TestAnthropic_UnrecognizedBlockTypeSkipped(t *testing.T) {
 	ir := normAnthropic(t, body)
 	if len(ir.PromptSpans) != 1 || spanText(ir, ir.PromptSpans[0]) != "visible" {
 		t.Fatalf("want 1 span 'visible', got %+v", ir.PromptSpans)
+	}
+	// No attachments since "data" is not an attachment key (not "source").
+	if len(ir.Attachments) != 0 {
+		t.Fatalf("want 0 attachments, got %+v", ir.Attachments)
+	}
+}
+
+func TestAnthropic_UnrecognizedBlockWithSource(t *testing.T) {
+	// Unrecognized block type but with a source key -> AttachUnknown.
+	body := `{"messages":[{"role":"user","content":[
+		{"type":"weird_block","source":{"type":"url","url":"https://ex.com/x.png"}},
+		{"type":"text","text":"visible"}
+	]}]}`
+	ir := normAnthropic(t, body)
+	if len(ir.Attachments) != 1 || ir.Attachments[0].Kind != model.AttachUnknown {
+		t.Fatalf("want 1 unknown attachment, got %+v", ir.Attachments)
+	}
+	// Span should be in-bounds (the whole block).
+	a := ir.Attachments[0]
+	if a.Span.Offset < 0 || a.Span.End() > len(ir.Body) {
+		t.Fatalf("span out of bounds: %+v", a.Span)
+	}
+}
+
+func TestAnthropic_BlockMissingTypeWithSource(t *testing.T) {
+	// Block with no type field but with source key -> AttachUnknown (evasion).
+	body := `{"messages":[{"role":"user","content":[
+		{"source":{"type":"base64","media_type":"image/png","data":"YWJj"}},
+		{"type":"text","text":"ok"}
+	]}]}`
+	ir := normAnthropic(t, body)
+	if len(ir.Attachments) != 1 || ir.Attachments[0].Kind != model.AttachUnknown {
+		t.Fatalf("want 1 unknown attachment, got %+v", ir.Attachments)
+	}
+}
+
+func TestAnthropic_EmptyBase64DataSkipped(t *testing.T) {
+	// Empty base64 data payload should not produce an attachment (or a zeroed span).
+	body := `{"messages":[{"role":"user","content":[
+		{"type":"image","source":{"type":"base64","media_type":"image/png","data":""}},
+		{"type":"text","text":"ok"}
+	]}]}`
+	ir := normAnthropic(t, body)
+	// No attachments recorded for empty payload.
+	if len(ir.Attachments) != 0 {
+		t.Fatalf("want 0 attachments for empty data, got %+v", ir.Attachments)
 	}
 }
 

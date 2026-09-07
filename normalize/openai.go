@@ -20,9 +20,8 @@ func parseOpenAI(c *spanCollector) error {
 	if _, dt, _, err := jsonparser.Get(body, "messages"); err != nil || dt != jsonparser.Array {
 		return errBadBody("openai", "missing messages array")
 	}
-	var walkErr error
 	_, _ = jsonparser.ArrayEach(body, func(msg []byte, dt jsonparser.ValueType, _ int, _ error) {
-		if walkErr != nil || dt != jsonparser.Object {
+		if dt != jsonparser.Object {
 			return
 		}
 		content, cdt, _, err := jsonparser.Get(msg, "content")
@@ -41,7 +40,7 @@ func parseOpenAI(c *spanCollector) error {
 			})
 		}
 	}, "messages")
-	return walkErr
+	return nil
 }
 
 // openAIPart handles one content part.
@@ -59,6 +58,36 @@ func openAIPart(c *spanCollector, part []byte) {
 			return
 		}
 		c.addAttachment(classifyURL(c, urlVal))
+	case "file":
+		// OpenAI file parts: file.file_data is a data URI, optional file.filename.
+		fileData, dt, _, err := jsonparser.Get(part, "file", "file_data")
+		if err != nil || dt != jsonparser.String {
+			// Missing file_data -> attachment-shaped but unrecognized.
+			c.addAttachment(model.AttachmentRef{Kind: model.AttachUnknown, Span: c.spanOf(part)})
+			return
+		}
+		ref := classifyURL(c, fileData)
+		// Set Name from filename if present.
+		if filename, err := jsonparser.GetString(part, "file", "filename"); err == nil {
+			ref.Name = filename
+		}
+		c.addAttachment(ref)
+	default:
+		// Unrecognized/absent type: record as AttachUnknown if attachment-shaped.
+		// Attachment-shaped = has "image_url" or "file" keys (payload indicators).
+		hasImageURL := false
+		hasFile := false
+		if _, _, _, err := jsonparser.Get(part, "image_url"); err == nil {
+			hasImageURL = true
+		}
+		if _, _, _, err := jsonparser.Get(part, "file"); err == nil {
+			hasFile = true
+		}
+		if hasImageURL || hasFile {
+			// Attachment-shaped but unrecognized -> never dropped.
+			c.addAttachment(model.AttachmentRef{Kind: model.AttachUnknown, Span: c.spanOf(part)})
+		}
+		// Otherwise, not attachment-shaped (e.g., plain unknown text part) -> skip.
 	}
 }
 
