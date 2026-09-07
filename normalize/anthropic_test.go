@@ -71,3 +71,10 @@ func TestAnthropic_URLSourceAndUnknownSource(t *testing.T) {
 		t.Fatalf("want unknown, got %+v", ir.Attachments[1])
 	}
 }
+
+func TestAnthropic_MissingMessages(t *testing.T) {
+	_, err := Normalize("id", model.SourceProxy, model.TargetAnthropic, "api.anthropic.com", "/v1/messages", []byte(`{"model":"claude","system":"test"}`))
+	if err == nil {
+		t.Fatalf("expected error for Anthropic body with no messages array")
+	}
+}
