@@ -1,0 +1,178 @@
+package enforce
+
+import (
+	"bytes"
+	"encoding/json"
+	"testing"
+
+	"github.com/promptfence/s0/model"
+)
+
+// rewrite is a tiny helper: runs RewriteBody into a buffer and returns the bytes.
+func rewrite(t *testing.T, body []byte, rs []model.Redaction) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := RewriteBody(&buf, body, rs); err != nil {
+		t.Fatalf("RewriteBody returned error: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestRewriteBody_NoRedactions_CopiesVerbatim(t *testing.T) {
+	body := []byte(`{"a":"b"}`)
+	if got := rewrite(t, body, nil); !bytes.Equal(got, body) {
+		t.Fatalf("got %q, want %q", got, body)
+	}
+}
+
+func TestRewriteBody_SingleSpan_DefaultMarker(t *testing.T) {
+	body := []byte(`{"m":"SECRET"}`)
+	// "SECRET" starts at index 6, length 6.
+	rs := []model.Redaction{{Span: model.Span{Offset: 6, Len: 6}}}
+	got := rewrite(t, body, rs)
+	want := []byte(`{"m":"[REDACTED]"}`)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestRewriteBody_SuppliedReplacement(t *testing.T) {
+	body := []byte(`{"m":"SECRET"}`)
+	rs := []model.Redaction{{Span: model.Span{Offset: 6, Len: 6}, Replacement: []byte("XX")}}
+	if got := rewrite(t, body, rs); !bytes.Equal(got, []byte(`{"m":"XX"}`)) {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestRewriteBody_MultipleAdjacentAndEdges(t *testing.T) {
+	// spans at the very start, adjacent, and at the very end.
+	body := []byte("ABCDEFGH")
+	rs := []model.Redaction{
+		{Span: model.Span{Offset: 0, Len: 1}, Replacement: []byte("1")}, // A -> 1
+		{Span: model.Span{Offset: 1, Len: 1}, Replacement: []byte("2")}, // B -> 2 (adjacent)
+		{Span: model.Span{Offset: 7, Len: 1}, Replacement: []byte("9")}, // H -> 9 (end)
+	}
+	if got := rewrite(t, body, rs); !bytes.Equal(got, []byte("12CDEFG9")) {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestRewriteBody_UnsortedInputIsSorted(t *testing.T) {
+	body := []byte("ABCDEFGH")
+	rs := []model.Redaction{
+		{Span: model.Span{Offset: 7, Len: 1}, Replacement: []byte("9")},
+		{Span: model.Span{Offset: 0, Len: 1}, Replacement: []byte("1")},
+	}
+	if got := rewrite(t, body, rs); !bytes.Equal(got, []byte("1BCDEFG9")) {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestRewriteBody_ReplacementIsJSONEscaped(t *testing.T) {
+	// A replacement containing a quote/backslash/newline must be escaped so the
+	// rewritten body is still valid JSON.
+	body := []byte(`{"m":"x"}`)
+	rs := []model.Redaction{{Span: model.Span{Offset: 6, Len: 1}, Replacement: []byte("a\"b\\c\n")}}
+	got := rewrite(t, body, rs)
+	var v map[string]string
+	if err := json.Unmarshal(got, &v); err != nil {
+		t.Fatalf("rewritten body is not valid JSON: %v (%q)", err, got)
+	}
+	if v["m"] != "a\"b\\c\n" {
+		t.Fatalf("decoded value = %q", v["m"])
+	}
+}
+
+func TestRewriteBody_OutOfBounds(t *testing.T) {
+	body := []byte("ABC")
+	for _, r := range []model.Redaction{
+		{Span: model.Span{Offset: -1, Len: 1}},
+		{Span: model.Span{Offset: 0, Len: -1}},
+		{Span: model.Span{Offset: 2, Len: 5}},
+	} {
+		if err := RewriteBody(&bytes.Buffer{}, body, []model.Redaction{r}); err == nil {
+			t.Fatalf("expected out-of-bounds error for %v", r.Span)
+		}
+	}
+}
+
+func TestRewriteBody_Overlap(t *testing.T) {
+	body := []byte("ABCDEF")
+	rs := []model.Redaction{
+		{Span: model.Span{Offset: 0, Len: 3}},
+		{Span: model.Span{Offset: 2, Len: 2}},
+	}
+	if err := RewriteBody(&bytes.Buffer{}, body, rs); err == nil {
+		t.Fatalf("expected overlap error")
+	}
+}
+
+func TestBlockResponse_Shapes(t *testing.T) {
+	tests := []struct {
+		target model.Target
+		check  func(t *testing.T, body []byte)
+	}{
+		{model.TargetAnthropic, func(t *testing.T, b []byte) {
+			var v struct {
+				Type  string `json:"type"`
+				Error struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(b, &v); err != nil {
+				t.Fatal(err)
+			}
+			if v.Type != "error" || v.Error.Message != "nope \"quote\"" {
+				t.Fatalf("anthropic shape wrong: %q", b)
+			}
+		}},
+		{model.TargetOpenAI, func(t *testing.T, b []byte) {
+			var v struct {
+				Error struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(b, &v); err != nil {
+				t.Fatal(err)
+			}
+			if v.Error.Message != "nope \"quote\"" {
+				t.Fatalf("openai shape wrong: %q", b)
+			}
+		}},
+		{model.TargetUnknown, func(t *testing.T, b []byte) {
+			var v struct {
+				Error struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(b, &v); err != nil {
+				t.Fatal(err)
+			}
+			if v.Error.Message != "nope \"quote\"" {
+				t.Fatalf("unknown shape wrong: %q", b)
+			}
+		}},
+	}
+	for _, tt := range tests {
+		status, body := BlockResponse(tt.target, `nope "quote"`)
+		if status != 403 {
+			t.Fatalf("status = %d, want 403", status)
+		}
+		tt.check(t, body)
+	}
+}
+
+func TestNotice(t *testing.T) {
+	if got := Notice(model.Verdict{Action: model.ActionAllow}); got != "" {
+		t.Fatalf("allow notice = %q, want empty", got)
+	}
+	if got := Notice(model.Verdict{Action: model.ActionBlock}); got != "" {
+		t.Fatalf("block notice = %q, want empty", got)
+	}
+	if got := Notice(model.Verdict{Action: model.ActionWarn, Reason: "PII"}); got == "" {
+		t.Fatalf("warn notice should be non-empty")
+	}
+	if got := Notice(model.Verdict{Action: model.ActionRedact}); got == "" {
+		t.Fatalf("redact notice should be non-empty")
+	}
+}
