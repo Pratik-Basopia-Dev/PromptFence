@@ -28,6 +28,7 @@ type Gateway struct {
 	v        Verdicter
 	upstream *url.URL
 	client   *http.Client
+	target   model.Target
 }
 
 func New(cfg config.GatewayConfig, v Verdicter) (*Gateway, error) {
@@ -38,7 +39,11 @@ func New(cfg config.GatewayConfig, v Verdicter) (*Gateway, error) {
 	if err != nil {
 		return nil, fmt.Errorf("gateway: bad upstream %q: %w", cfg.Upstream, err)
 	}
-	return &Gateway{cfg: cfg, v: v, upstream: u, client: &http.Client{}}, nil
+	target := normalize.DetectTarget(u.Hostname())
+	if target == model.TargetUnknown {
+		target = model.TargetOpenAI // local model servers speak OpenAI-compatible
+	}
+	return &Gateway{cfg: cfg, v: v, upstream: u, client: &http.Client{}, target: target}, nil
 }
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -51,7 +56,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 2. Normalize. Known-target parse failure => fail closed.
-	ir, err := normalize.Normalize(uuid.NewString(), model.SourceLocalGateway, model.TargetUnknown, r.Host, r.URL.Path, body)
+	ir, err := normalize.Normalize(uuid.NewString(), model.SourceLocalGateway, g.target, r.Host, r.URL.Path, body)
 	if err != nil {
 		refuse(w, http.StatusBadRequest, "request could not be inspected: "+err.Error())
 		return

@@ -143,3 +143,24 @@ func TestUnparseableKnownTargetFailsClosed(t *testing.T) {
 		t.Error("unparseable body must not reach upstream")
 	}
 }
+
+type redactBadSpanVerdicter struct{}
+
+func (redactBadSpanVerdicter) Evaluate(context.Context, model.InterceptRequest) (model.Verdict, error) {
+	return model.Verdict{
+		Action:     model.ActionRedact,
+		Redactions: []model.Redaction{{Span: model.Span{Offset: 1 << 30, Len: 8}}},
+	}, nil
+}
+
+func TestRedactInvalidSpanFailsClosed(t *testing.T) {
+	up, rec := upstreamSpy(t)
+	g := newGW(t, up.URL, 1<<20, redactBadSpanVerdicter{})
+	rr := do(t, g, "api.openai.com", `{"messages":[{"role":"user","content":"hi"}]}`)
+	if rr.Code == http.StatusOK {
+		t.Fatalf("invalid redaction span should fail closed, got %d", rr.Code)
+	}
+	if rec.hit {
+		t.Error("upstream must not be contacted when redaction fails")
+	}
+}

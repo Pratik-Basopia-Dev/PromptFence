@@ -5,6 +5,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"os"
 
 	"gopkg.in/yaml.v3"
@@ -94,6 +95,16 @@ func (c Config) Validate() error {
 	}
 	if c.Gateway.MaxBodyBytes < 0 {
 		return fmt.Errorf("config: gateway.max_body_bytes must be >= 0")
+	}
+	host, _, err := net.SplitHostPort(c.Gateway.Listen)
+	if err != nil {
+		return fmt.Errorf("config: gateway.listen %q is not host:port: %w", c.Gateway.Listen, err)
+	}
+	if host != "localhost" {
+		ip := net.ParseIP(host)
+		if ip == nil || !ip.IsLoopback() {
+			return fmt.Errorf("config: gateway.listen host %q must be loopback (127.0.0.1, ::1, or localhost)", host)
+		}
 	}
 	return nil
 }

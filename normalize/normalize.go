@@ -39,6 +39,10 @@ func detectTarget(host string) model.Target {
 	}
 }
 
+// DetectTarget maps a host to a known provider, or TargetUnknown. Exported so
+// callers (e.g. the gateway) can resolve a target from an upstream URL host.
+func DetectTarget(host string) model.Target { return detectTarget(host) }
+
 // classifyEndpoint picks the latency tier. Simple explicit rule for this slice;
 // real per-target mapping is a later open item.
 func classifyEndpoint(_ model.Target, path string) model.EndpointClass {

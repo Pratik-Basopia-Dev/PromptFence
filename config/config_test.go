@@ -79,3 +79,16 @@ transport:
 		t.Fatal("expected error for missing upstream")
 	}
 }
+
+func TestValidateRejectsNonLoopbackListen(t *testing.T) {
+	p := writeTemp(t, `
+gateway:
+  listen: "0.0.0.0:8787"
+  upstream: "http://127.0.0.1:11434"
+transport:
+  mode: "local"
+`)
+	if _, err := Load(p); err == nil {
+		t.Fatal("expected error for non-loopback listen address")
+	}
+}
