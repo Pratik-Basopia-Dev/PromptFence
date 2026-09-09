@@ -60,3 +60,32 @@ func TestStubRedactSpansSecret(t *testing.T) {
 		t.Errorf("redacted span = %q", got)
 	}
 }
+
+func TestStubRedactSpansAWSKey(t *testing.T) {
+	ir := irWith("aws key AKIAIOSFODNN7EXAMPLE here")
+	v, _ := NewStub().Evaluate(context.Background(), ir)
+	if v.Action != model.ActionRedact {
+		t.Fatalf("action = %q, want redact", v.Action)
+	}
+	if len(v.Redactions) != 1 {
+		t.Fatalf("redactions = %d, want 1", len(v.Redactions))
+	}
+	got := string(ir.Body[v.Redactions[0].Span.Offset:v.Redactions[0].Span.End()])
+	if got != "AKIAIOSFODNN7EXAMPLE" {
+		t.Errorf("redacted span = %q", got)
+	}
+}
+
+func TestStubRedactBeatsWarn(t *testing.T) {
+	v, _ := NewStub().Evaluate(context.Background(), irWith("internal note sk-ABCDEFGHIJKLMNOPQRSTUV"))
+	if v.Action != model.ActionRedact {
+		t.Errorf("action = %q, want redact (redact outranks warn)", v.Action)
+	}
+}
+
+func TestStubBlockBeatsRedact(t *testing.T) {
+	v, _ := NewStub().Evaluate(context.Background(), irWith("CONFIDENTIAL sk-ABCDEFGHIJKLMNOPQRSTUV"))
+	if v.Action != model.ActionBlock {
+		t.Errorf("action = %q, want block (block outranks redact)", v.Action)
+	}
+}
