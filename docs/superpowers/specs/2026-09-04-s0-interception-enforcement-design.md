@@ -395,6 +395,12 @@ flowchart TB
 
 ## 8. Interface to S1 Core
 
+> **Implemented:** the S0↔S1 interface ships as a `transport.Verdicter` seam over a
+> custom wire codec — see [2026-09-10-s0-gateway-transport.md](2026-09-10-s0-gateway-transport.md).
+> The protobuf/gRPC sketch below is retained as illustrative of the message shape
+> (which maps 1:1 to package `model`); the wire encoding and modes as built are
+> described in that document.
+
 Transport per parent §9 (configurable shared-mem / gRPC over UDS / named pipe). Sketch:
 
 ```proto

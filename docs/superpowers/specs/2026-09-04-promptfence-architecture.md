@@ -463,7 +463,14 @@ sequenceDiagram
 
 ---
 
-## 9. Transport — configurable shared memory / gRPC
+## 9. Transport — configurable
+
+> **Implemented (S0↔S1):** the S0-side transport is built and is authoritative in
+> [2026-09-10-s0-gateway-transport.md](2026-09-10-s0-gateway-transport.md). It uses a
+> lean custom wire codec (no gRPC/protobuf dependency) with modes
+> `inprocess | local | remote` (`remote` = TLS/mTLS WAN). The gRPC / shared-memory
+> sketch below remains the forward design for the heavier S1↔S2/S3 document path and
+> is not what S0↔S1 ships today.
 
 ```yaml
 transport:
