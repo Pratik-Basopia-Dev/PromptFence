@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func writeTemp(t *testing.T, body string) string {
@@ -15,128 +16,339 @@ func writeTemp(t *testing.T, body string) string {
 	return p
 }
 
-func TestLoadValidLocal(t *testing.T) {
-	p := writeTemp(t, `
+func TestLoadValidInprocess(t *testing.T) {
+	c, err := Load(writeTemp(t, `
 gateway:
-  listen: "127.0.0.1:9000"
   upstream: "http://127.0.0.1:11434"
-  max_body_bytes: 1048576
 transport:
-  mode: "local"
-`)
-	c, err := Load(p)
+  mode: "inprocess"
+`))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if c.Gateway.Listen != "127.0.0.1:9000" {
-		t.Errorf("listen = %q", c.Gateway.Listen)
-	}
-	if c.Gateway.MaxBodyBytes != 1048576 {
-		t.Errorf("max_body_bytes = %d", c.Gateway.MaxBodyBytes)
-	}
-	if c.Transport.Mode != ModeLocal {
+	if c.Transport.Mode != ModeInprocess {
 		t.Errorf("mode = %q", c.Transport.Mode)
 	}
 }
 
-func TestLoadAppliesDefaults(t *testing.T) {
-	p := writeTemp(t, `
+func TestLoadValidLocal(t *testing.T) {
+	c, err := Load(writeTemp(t, `
 gateway:
+  listen: "127.0.0.1:9000"
   upstream: "http://127.0.0.1:11434"
 transport:
   mode: "local"
-`)
-	c, err := Load(p)
+  local:
+    address: "unix:///run/s1.sock"
+    pool_size: 4
+`))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if c.Gateway.Listen != "127.0.0.1:8787" {
-		t.Errorf("default listen = %q", c.Gateway.Listen)
+	if c.Gateway.Listen != "127.0.0.1:9000" || c.Transport.Local.Address != "unix:///run/s1.sock" {
+		t.Errorf("unexpected: %+v", c)
 	}
-	if c.Gateway.MaxBodyBytes != 8<<20 {
-		t.Errorf("default max_body_bytes = %d", c.Gateway.MaxBodyBytes)
+	if c.Transport.Local.PoolSize != 4 {
+		t.Errorf("pool_size = %d", c.Transport.Local.PoolSize)
 	}
 }
 
-func TestValidateRejectsUnknownMode(t *testing.T) {
-	p := writeTemp(t, `
+func TestLoadValidRemote(t *testing.T) {
+	c, err := Load(writeTemp(t, `
+gateway:
+  upstream: "https://api.openai.com"
+transport:
+  mode: "remote"
+  remote:
+    address: "tcp://s1.example.com:8443"
+    auth_token_env: "PF_S1_TOKEN"
+    tls:
+      enabled: true
+      server_name: "s1.example.com"
+`))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !c.Transport.Remote.TLS.Enabled {
+		t.Error("tls should be enabled")
+	}
+}
+
+func TestLoadAppliesDefaults(t *testing.T) {
+	c, err := Load(writeTemp(t, `
 gateway:
   upstream: "http://127.0.0.1:11434"
 transport:
-  mode: "carrier-pigeon"
-`)
-	if _, err := Load(p); err == nil {
-		t.Fatal("expected error for unknown mode")
+  mode: "inprocess"
+`))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
 	}
-}
-
-func TestValidateRequiresUpstream(t *testing.T) {
-	p := writeTemp(t, `
-transport:
-  mode: "local"
-`)
-	if _, err := Load(p); err == nil {
-		t.Fatal("expected error for missing upstream")
+	if c.Gateway.Listen != defaultListen {
+		t.Errorf("listen default = %q", c.Gateway.Listen)
 	}
-}
-
-func TestValidateRejectsNonLoopbackListen(t *testing.T) {
-	p := writeTemp(t, `
-gateway:
-  listen: "0.0.0.0:8787"
-  upstream: "http://127.0.0.1:11434"
-transport:
-  mode: "local"
-`)
-	if _, err := Load(p); err == nil {
-		t.Fatal("expected error for non-loopback listen address")
+	if c.Gateway.MaxBodyBytes != defaultMaxBodyBytes {
+		t.Errorf("max_body_bytes default = %d", c.Gateway.MaxBodyBytes)
+	}
+	if c.Transport.Local.MaxFrameBytes != defaultMaxFrameBytes {
+		t.Errorf("frame default = %d", c.Transport.Local.MaxFrameBytes)
+	}
+	if c.Transport.Local.PoolSize != defaultPoolSize {
+		t.Errorf("pool default = %d", c.Transport.Local.PoolSize)
+	}
+	if c.Gateway.ReadHeaderTimeoutMS != defaultReadHeaderTimeoutMS {
+		t.Errorf("read header default = %d", c.Gateway.ReadHeaderTimeoutMS)
 	}
 }
 
 func TestLoadMissingFile(t *testing.T) {
-	if _, err := Load(filepath.Join(t.TempDir(), "does-not-exist.yaml")); err == nil {
+	if _, err := Load(filepath.Join(t.TempDir(), "nope.yaml")); err == nil {
 		t.Fatal("expected error for missing file")
 	}
 }
 
 func TestLoadMalformedYAML(t *testing.T) {
-	p := writeTemp(t, "gateway: [unterminated")
-	if _, err := Load(p); err == nil {
+	if _, err := Load(writeTemp(t, "gateway: [unterminated")); err == nil {
 		t.Fatal("expected error for malformed YAML")
 	}
 }
 
+func TestValidateRejectsUnknownMode(t *testing.T) {
+	if _, err := Load(writeTemp(t, `
+gateway:
+  upstream: "http://127.0.0.1:11434"
+transport:
+  mode: "carrier-pigeon"
+`)); err == nil {
+		t.Fatal("expected error for unknown mode")
+	}
+}
+
+func TestValidateRequiresUpstream(t *testing.T) {
+	if _, err := Load(writeTemp(t, `
+transport:
+  mode: "inprocess"
+`)); err == nil {
+		t.Fatal("expected error for missing upstream")
+	}
+}
+
+func TestValidateRejectsBadUpstreamScheme(t *testing.T) {
+	if _, err := Load(writeTemp(t, `
+gateway:
+  upstream: "ftp://example.com"
+transport:
+  mode: "inprocess"
+`)); err == nil {
+		t.Fatal("expected error for non-http(s) upstream")
+	}
+}
+
 func TestValidateRejectsNegativeMaxBody(t *testing.T) {
-	p := writeTemp(t, `
+	if _, err := Load(writeTemp(t, `
 gateway:
   upstream: "http://127.0.0.1:11434"
   max_body_bytes: -1
 transport:
-  mode: "local"
-`)
-	if _, err := Load(p); err == nil {
+  mode: "inprocess"
+`)); err == nil {
 		t.Fatal("expected error for negative max_body_bytes")
 	}
 }
 
+func TestValidateRejectsNonLoopbackListen(t *testing.T) {
+	if _, err := Load(writeTemp(t, `
+gateway:
+  listen: "0.0.0.0:8787"
+  upstream: "http://127.0.0.1:11434"
+transport:
+  mode: "inprocess"
+`)); err == nil {
+		t.Fatal("expected error for non-loopback listen")
+	}
+}
+
 func TestValidateRejectsListenWithoutPort(t *testing.T) {
-	p := writeTemp(t, `
+	if _, err := Load(writeTemp(t, `
 gateway:
   listen: "127.0.0.1"
   upstream: "http://127.0.0.1:11434"
 transport:
-  mode: "local"
-`)
-	if _, err := Load(p); err == nil {
+  mode: "inprocess"
+`)); err == nil {
 		t.Fatal("expected error for listen without port")
 	}
 }
 
 func TestLoadAcceptsLoopbackVariants(t *testing.T) {
 	for _, listen := range []string{"[::1]:9000", "localhost:9000", "127.0.0.5:9000"} {
-		p := writeTemp(t, "gateway:\n  listen: \""+listen+"\"\n  upstream: \"http://127.0.0.1:11434\"\ntransport:\n  mode: \"local\"\n")
-		if _, err := Load(p); err != nil {
+		_, err := Load(writeTemp(t, "gateway:\n  listen: \""+listen+"\"\n  upstream: \"http://127.0.0.1:11434\"\ntransport:\n  mode: \"inprocess\"\n"))
+		if err != nil {
 			t.Errorf("Load(listen=%q) unexpected error: %v", listen, err)
 		}
+	}
+}
+
+func TestValidateLocalRequiresAddress(t *testing.T) {
+	if _, err := Load(writeTemp(t, `
+gateway:
+  upstream: "http://127.0.0.1:11434"
+transport:
+  mode: "local"
+`)); err == nil {
+		t.Fatal("expected error: local mode requires address")
+	}
+}
+
+func TestValidateRemoteRequiresTLS(t *testing.T) {
+	if _, err := Load(writeTemp(t, `
+gateway:
+  upstream: "https://api.openai.com"
+transport:
+  mode: "remote"
+  remote:
+    address: "tcp://s1.example.com:8443"
+    tls:
+      enabled: false
+`)); err == nil {
+		t.Fatal("expected error: remote requires TLS")
+	}
+}
+
+func TestValidateRemoteRejectsUnixAddress(t *testing.T) {
+	if _, err := Load(writeTemp(t, `
+gateway:
+  upstream: "https://api.openai.com"
+transport:
+  mode: "remote"
+  remote:
+    address: "unix:///run/s1.sock"
+    tls:
+      enabled: true
+`)); err == nil {
+		t.Fatal("expected error: remote must be tcp")
+	}
+}
+
+func TestValidateRejectsBadAddress(t *testing.T) {
+	if _, err := Load(writeTemp(t, `
+gateway:
+  upstream: "http://127.0.0.1:11434"
+transport:
+  mode: "local"
+  local:
+    address: "ftp://nope"
+`)); err == nil {
+		t.Fatal("expected error for bad address scheme")
+	}
+}
+
+func TestValidateTLSCertKeyTogether(t *testing.T) {
+	if _, err := Load(writeTemp(t, `
+gateway:
+  upstream: "https://api.openai.com"
+transport:
+  mode: "remote"
+  remote:
+    address: "tcp://s1.example.com:8443"
+    tls:
+      enabled: true
+      cert_file: "/x/cert.pem"
+`)); err == nil {
+		t.Fatal("expected error: cert without key")
+	}
+}
+
+func TestValidateRejectsNegativeEndpointFields(t *testing.T) {
+	cases := []string{"max_frame_bytes: -1", "pool_size: -1", "retry:\n      max_attempts: -1"}
+	for _, field := range cases {
+		body := "gateway:\n  upstream: \"http://127.0.0.1:11434\"\ntransport:\n  mode: \"local\"\n  local:\n    address: \"unix:///run/s1.sock\"\n    " + field + "\n"
+		if _, err := Load(writeTemp(t, body)); err == nil {
+			t.Errorf("expected error for %q", field)
+		}
+	}
+}
+
+func TestParseAddress(t *testing.T) {
+	cases := []struct {
+		in      string
+		network string
+		address string
+		wantErr bool
+	}{
+		{"unix:///run/s1.sock", "unix", "/run/s1.sock", false},
+		{"unix://host/p", "unix", "host/p", false}, // defensive host+path join
+		{"tcp://127.0.0.1:8443", "tcp", "127.0.0.1:8443", false},
+		{"tcp://host.example:9000", "tcp", "host.example:9000", false},
+		{"tcp://noport", "", "", true},
+		{"unix://", "", "", true},
+		{"ftp://x", "", "", true},
+		{"::::", "", "", true},
+	}
+	for _, c := range cases {
+		net, addr, err := ParseAddress(c.in)
+		if c.wantErr {
+			if err == nil {
+				t.Errorf("ParseAddress(%q): expected error", c.in)
+			}
+			continue
+		}
+		if err != nil || net != c.network || addr != c.address {
+			t.Errorf("ParseAddress(%q) = (%q,%q,%v), want (%q,%q,nil)", c.in, net, addr, err, c.network, c.address)
+		}
+	}
+}
+
+func TestActive(t *testing.T) {
+	if _, ok := (TransportConfig{Mode: ModeInprocess}).Active(); ok {
+		t.Error("inprocess should not be a network mode")
+	}
+	if e, ok := (TransportConfig{Mode: ModeLocal, Local: EndpointConfig{Address: "a"}}).Active(); !ok || e.Address != "a" {
+		t.Error("local active wrong")
+	}
+	if e, ok := (TransportConfig{Mode: ModeRemote, Remote: EndpointConfig{Address: "b"}}).Active(); !ok || e.Address != "b" {
+		t.Error("remote active wrong")
+	}
+}
+
+func TestDurationAccessors(t *testing.T) {
+	g := GatewayConfig{
+		ReadHeaderTimeoutMS:             1500,
+		ShutdownTimeoutMS:               2000,
+		IdleTimeoutMS:                   3000,
+		UpstreamDialTimeoutMS:           400,
+		UpstreamResponseHeaderTimeoutMS: 5000,
+		UpstreamTLSHandshakeTimeoutMS:   600,
+	}
+	checks := []struct {
+		got  time.Duration
+		want time.Duration
+	}{
+		{g.ReadHeaderTimeout(), 1500 * time.Millisecond},
+		{g.ShutdownTimeout(), 2 * time.Second},
+		{g.IdleTimeout(), 3 * time.Second},
+		{g.UpstreamDialTimeout(), 400 * time.Millisecond},
+		{g.UpstreamResponseHeaderTimeout(), 5 * time.Second},
+		{g.UpstreamTLSHandshakeTimeout(), 600 * time.Millisecond},
+	}
+	for i, c := range checks {
+		if c.got != c.want {
+			t.Errorf("gateway duration[%d] = %v, want %v", i, c.got, c.want)
+		}
+	}
+	e := EndpointConfig{DialTimeoutMS: 250, CallTimeoutMS: 700, KeepaliveMS: 900, Retry: RetryConfig{BackoffMS: 100}}
+	if e.DialTimeout() != 250*time.Millisecond || e.CallTimeout() != 700*time.Millisecond ||
+		e.Keepalive() != 900*time.Millisecond || e.RetryBackoff() != 100*time.Millisecond {
+		t.Errorf("endpoint durations wrong")
+	}
+}
+
+func TestEmptyModeDefaultsToInprocess(t *testing.T) {
+	c, err := Load(writeTemp(t, "gateway:\n  upstream: \"http://127.0.0.1:11434\"\n"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.Transport.Mode != ModeInprocess {
+		t.Errorf("empty mode defaulted to %q, want inprocess", c.Transport.Mode)
 	}
 }

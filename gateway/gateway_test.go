@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -234,5 +235,135 @@ func TestSingleJoin(t *testing.T) {
 		if got := singleJoin(c.a, c.b); got != c.want {
 			t.Errorf("singleJoin(%q,%q) = %q, want %q", c.a, c.b, got, c.want)
 		}
+	}
+}
+
+func TestBlockSetsBlockedHeader(t *testing.T) {
+	up, _ := upstreamSpy(t)
+	g := newGW(t, up.URL, 1<<20, engine.NewStub())
+	rr := do(t, g, "api.openai.com", `{"messages":[{"role":"user","content":"CONFIDENTIAL"}]}`)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("status = %d", rr.Code)
+	}
+	if rr.Header().Get("X-PromptFence-Blocked") != "1" {
+		t.Error("block response should set X-PromptFence-Blocked")
+	}
+}
+
+type unknownActionVerdicter struct{}
+
+func (unknownActionVerdicter) Evaluate(context.Context, model.InterceptRequest) (model.Verdict, error) {
+	return model.Verdict{Action: model.Action("teleport")}, nil
+}
+
+func TestUnknownActionFailsClosed(t *testing.T) {
+	up, rec := upstreamSpy(t)
+	g := newGW(t, up.URL, 1<<20, unknownActionVerdicter{})
+	rr := do(t, g, "api.openai.com", `{"messages":[{"role":"user","content":"hi"}]}`)
+	if rr.Code == http.StatusOK {
+		t.Fatalf("unknown action should fail closed, got %d", rr.Code)
+	}
+	if rec.hit {
+		t.Error("unknown action must not reach upstream")
+	}
+}
+
+type panicVerdicter struct{}
+
+func (panicVerdicter) Evaluate(context.Context, model.InterceptRequest) (model.Verdict, error) {
+	panic("boom")
+}
+
+func TestPanicRecoveryFailsClosed(t *testing.T) {
+	up, rec := upstreamSpy(t)
+	g := newGW(t, up.URL, 1<<20, panicVerdicter{})
+	rr := do(t, g, "api.openai.com", `{"messages":[{"role":"user","content":"hi"}]}`)
+	if rr.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rr.Code)
+	}
+	if rec.hit {
+		t.Error("panic must not reach upstream")
+	}
+}
+
+// headerSpy records the request headers the upstream received.
+func headerSpy(t *testing.T) (*httptest.Server, *http.Header) {
+	t.Helper()
+	var got http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &got
+}
+
+func TestHopByHopStripped(t *testing.T) {
+	up, got := headerSpy(t)
+	g := newGW(t, up.URL, 1<<20, engine.NewStub())
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"messages":[{"role":"user","content":"hi"}]}`))
+	req.Host = "api.openai.com"
+	req.Header.Set("Connection", "X-Secret")
+	req.Header.Set("X-Secret", "leak")
+	req.Header.Set("Keep-Alive", "timeout=5")
+	req.Header.Set("X-Keep", "keepme")
+	rr := httptest.NewRecorder()
+	g.ServeHTTP(rr, req)
+
+	if v := got.Get("X-Secret"); v != "" {
+		t.Errorf("Connection-listed header leaked to upstream: %q", v)
+	}
+	if v := got.Get("Keep-Alive"); v != "" {
+		t.Errorf("hop-by-hop Keep-Alive leaked to upstream: %q", v)
+	}
+	if got.Get("X-Keep") != "keepme" {
+		t.Error("ordinary header should be forwarded")
+	}
+}
+
+type injectVerdicter struct{}
+
+func (injectVerdicter) Evaluate(context.Context, model.InterceptRequest) (model.Verdict, error) {
+	return model.Verdict{Action: model.ActionWarn, Reason: "line1\r\nInjected: pwned"}, nil
+}
+
+func TestNoticeHeaderSanitized(t *testing.T) {
+	up, _ := upstreamSpy(t)
+	g := newGW(t, up.URL, 1<<20, injectVerdicter{})
+	rr := do(t, g, "api.openai.com", `{"messages":[{"role":"user","content":"hi"}]}`)
+	notice := rr.Header().Get("X-PromptFence-Notice")
+	if strings.ContainsAny(notice, "\r\n") {
+		t.Errorf("notice header contains CR/LF: %q", notice)
+	}
+	if rr.Header().Get("Injected") != "" {
+		t.Error("header injection succeeded via notice Reason")
+	}
+}
+
+func TestSanitizeHeaderValue(t *testing.T) {
+	if got := sanitizeHeaderValue("a\r\nb\tc\x7f"); got != "abc" {
+		t.Errorf("sanitize = %q", got)
+	}
+	long := strings.Repeat("x", maxNoticeLen+50)
+	if got := sanitizeHeaderValue(long); len(got) != maxNoticeLen {
+		t.Errorf("sanitize length = %d, want %d", len(got), maxNoticeLen)
+	}
+}
+
+func TestOptions(t *testing.T) {
+	up, _ := upstreamSpy(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	custom := &http.Client{}
+	g, err := New(config.GatewayConfig{Upstream: up.URL, MaxBodyBytes: 1 << 20},
+		engine.NewStub(), WithLogger(logger), WithLogger(nil), WithClient(custom), WithClient(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.logger != logger {
+		t.Error("WithLogger(non-nil) should set logger; WithLogger(nil) should be a no-op")
+	}
+	if g.client != custom {
+		t.Error("WithClient(non-nil) should set client; WithClient(nil) should be a no-op")
 	}
 }

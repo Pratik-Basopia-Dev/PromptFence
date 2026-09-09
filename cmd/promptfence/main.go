@@ -1,15 +1,19 @@
-// Command promptfence runs the S0 loopback gateway (Phase 1). It loads config,
-// builds the in-process engine + transport + gateway, and serves on the
-// configured loopback address.
+// Command promptfence runs the S0 loopback gateway. It loads config, wires the
+// engine/transport/gateway, serves on the configured loopback address, and shuts
+// down gracefully on SIGINT/SIGTERM.
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
-	"log"
+	"io"
+	"log/slog"
 	"net/http"
 	"os"
-	"time"
+	"os/signal"
+	"syscall"
 
 	"github.com/promptfence/s0/config"
 	"github.com/promptfence/s0/engine"
@@ -18,50 +22,90 @@ import (
 )
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
-		log.Fatal(err)
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	if err := run(os.Args[1:], logger); err != nil {
+		logger.Error("promptfence: fatal", "err", err)
+		os.Exit(1)
 	}
 }
 
-// run builds the server from args and serves until ListenAndServe returns.
-func run(args []string) error {
-	srv, cfg, err := buildServer(args)
+// run wires signal handling and delegates to runContext, blocking until the
+// server stops or a shutdown signal arrives.
+func run(args []string, logger *slog.Logger) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runContext(ctx, args, logger)
+}
+
+// runContext builds and serves the gateway until ctx is cancelled or the server
+// exits. It is the testable core of run.
+func runContext(ctx context.Context, args []string, logger *slog.Logger) error {
+	srv, closer, cfg, err := buildServer(args, logger)
 	if err != nil {
 		return err
 	}
-	log.Printf("PromptFence S0 gateway listening on %s -> %s (transport: %s)",
-		cfg.Gateway.Listen, cfg.Gateway.Upstream, cfg.Transport.Mode)
-	return srv.ListenAndServe()
+	if closer != nil {
+		defer func() { _ = closer.Close() }()
+	}
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.ListenAndServe() }()
+	logger.Info("promptfence: gateway listening",
+		"addr", cfg.Gateway.Listen, "upstream", cfg.Gateway.Upstream, "mode", cfg.Transport.Mode)
+
+	select {
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return fmt.Errorf("serve: %w", err)
+	case <-ctx.Done():
+		logger.Info("promptfence: shutting down")
+		sctx, cancel := context.WithTimeout(context.Background(), cfg.Gateway.ShutdownTimeout())
+		defer cancel()
+		return srv.Shutdown(sctx)
+	}
 }
 
 // buildServer parses flags, loads config, and wires engine -> transport ->
-// gateway into an http.Server. It does not start listening.
-func buildServer(args []string) (*http.Server, config.Config, error) {
+// gateway into an http.Server. It returns an io.Closer for the transport (nil in
+// inprocess mode) so run can release pooled connections on shutdown.
+func buildServer(args []string, logger *slog.Logger) (*http.Server, io.Closer, config.Config, error) {
 	fs := flag.NewFlagSet("promptfence", flag.ContinueOnError)
 	configPath := fs.String("config", "promptfence.yaml", "path to config file")
 	if err := fs.Parse(args); err != nil {
-		return nil, config.Config{}, err
+		return nil, nil, config.Config{}, err
 	}
 
 	cfg, err := config.Load(*configPath)
 	if err != nil {
-		return nil, config.Config{}, fmt.Errorf("config: %w", err)
+		return nil, nil, config.Config{}, err
 	}
 
 	v, err := transport.New(cfg, engine.NewStub())
 	if err != nil {
-		return nil, config.Config{}, err
+		return nil, nil, config.Config{}, err
+	}
+	var closer io.Closer
+	if c, ok := v.(io.Closer); ok {
+		closer = c
 	}
 
-	gw, err := gateway.New(cfg.Gateway, v)
+	gw, err := gateway.New(cfg.Gateway, v, gateway.WithLogger(logger))
 	if err != nil {
-		return nil, config.Config{}, err
+		if closer != nil {
+			_ = closer.Close()
+		}
+		return nil, nil, config.Config{}, err
 	}
 
 	srv := &http.Server{
 		Addr:              cfg.Gateway.Listen,
 		Handler:           gw,
-		ReadHeaderTimeout: 10 * time.Second,
+		ReadHeaderTimeout: cfg.Gateway.ReadHeaderTimeout(),
+		IdleTimeout:       cfg.Gateway.IdleTimeout(),
+		// No WriteTimeout: streamed AI responses may run long; the upstream
+		// client bounds connection setup instead.
 	}
-	return srv, cfg, nil
+	return srv, closer, cfg, nil
 }
