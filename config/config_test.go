@@ -215,6 +215,63 @@ transport:
 	}
 }
 
+func TestValidateRejectsInsecureSkipVerifyRemote(t *testing.T) {
+	if _, err := Load(writeTemp(t, `
+gateway:
+  upstream: "https://api.openai.com"
+transport:
+  mode: "remote"
+  remote:
+    address: "tcp://s1.example.com:8443"
+    auth_token_env: "PF_S1_TOKEN"
+    tls:
+      enabled: true
+      insecure_skip_verify: true
+`)); err == nil {
+		t.Fatal("expected error: insecure_skip_verify must be rejected for remote")
+	}
+}
+
+func TestValidateRemoteRequiresAuth(t *testing.T) {
+	if _, err := Load(writeTemp(t, `
+gateway:
+  upstream: "https://api.openai.com"
+transport:
+  mode: "remote"
+  remote:
+    address: "tcp://s1.example.com:8443"
+    tls:
+      enabled: true
+`)); err == nil {
+		t.Fatal("expected error: remote requires auth token or mTLS cert")
+	}
+}
+
+func TestValidateLocalTCPRequiresLoopback(t *testing.T) {
+	// Non-loopback local tcp is rejected.
+	if _, err := Load(writeTemp(t, `
+gateway:
+  upstream: "http://127.0.0.1:11434"
+transport:
+  mode: "local"
+  local:
+    address: "tcp://8.8.8.8:9000"
+`)); err == nil {
+		t.Fatal("expected error: local tcp must be loopback")
+	}
+	// Loopback local tcp is accepted.
+	if _, err := Load(writeTemp(t, `
+gateway:
+  upstream: "http://127.0.0.1:11434"
+transport:
+  mode: "local"
+  local:
+    address: "tcp://127.0.0.1:9000"
+`)); err != nil {
+		t.Fatalf("loopback local tcp should be accepted: %v", err)
+	}
+}
+
 func TestValidateRemoteRejectsUnixAddress(t *testing.T) {
 	if _, err := Load(writeTemp(t, `
 gateway:

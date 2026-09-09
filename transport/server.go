@@ -61,11 +61,15 @@ type Server struct {
 	v    Verdicter
 	opts ServerOptions
 
-	sem     chan struct{}
-	done    chan struct{}
-	closing chan struct{}
-	wg      sync.WaitGroup
-	once    sync.Once
+	sem  chan struct{}
+	done chan struct{} // closed once, on shutdown
+
+	mu     sync.Mutex
+	closed bool
+	conns  map[net.Conn]struct{} // live connections, for prompt shutdown
+	wg     sync.WaitGroup
+	once   sync.Once
+	lnErr  error
 }
 
 // Listen builds a Server bound to network/address. For a unix socket it removes
@@ -92,17 +96,23 @@ func Listen(network, address string, v Verdicter, opts ServerOptions) (*Server, 
 		return nil, fmt.Errorf("transport: listen %s %s: %w", network, address, err)
 	}
 	if network == "unix" {
-		// Owner-only: the local trust boundary for the UDS transport.
-		_ = os.Chmod(address, 0o600)
+		// Owner-only: the local trust boundary for the UDS transport. If we
+		// cannot secure the socket, fail closed rather than serve on a
+		// world-accessible socket. (A brief window between bind and chmod is
+		// inherent to unix sockets and acceptable on a single-user device.)
+		if err := os.Chmod(address, 0o600); err != nil {
+			_ = ln.Close()
+			return nil, fmt.Errorf("transport: secure socket %s: %w", address, err)
+		}
 	}
 
 	return &Server{
-		ln:      ln,
-		v:       v,
-		opts:    opts,
-		sem:     make(chan struct{}, opts.MaxConns),
-		done:    make(chan struct{}),
-		closing: make(chan struct{}),
+		ln:    ln,
+		v:     v,
+		opts:  opts,
+		sem:   make(chan struct{}, opts.MaxConns),
+		done:  make(chan struct{}),
+		conns: make(map[net.Conn]struct{}),
 	}, nil
 }
 
@@ -115,7 +125,7 @@ func (s *Server) Serve() error {
 		nc, err := s.ln.Accept()
 		if err != nil {
 			select {
-			case <-s.closing:
+			case <-s.done:
 				return nil // deliberate shutdown
 			default:
 			}
@@ -128,26 +138,65 @@ func (s *Server) Serve() error {
 		// Bound concurrency; drop the connection if we are at capacity or closing.
 		select {
 		case s.sem <- struct{}{}:
-		case <-s.closing:
+		case <-s.done:
 			_ = nc.Close()
 			return nil
 		}
-		s.wg.Add(1)
+		if !s.register(nc) { // closed while acquiring the semaphore
+			<-s.sem
+			_ = nc.Close()
+			return nil
+		}
 		go func() {
 			defer s.wg.Done()
 			defer func() { <-s.sem }()
+			defer s.unregister(nc)
 			s.handleConn(nc)
 		}()
 	}
 }
 
-// Close stops accepting, unblocks handlers, and waits for them to finish.
+// register tracks a live connection and reserves a WaitGroup slot, unless the
+// server is already closing. Doing wg.Add under the same lock that Close uses to
+// set closed guarantees no Add races Close's Wait.
+func (s *Server) register(nc net.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.conns[nc] = struct{}{}
+	s.wg.Add(1)
+	return true
+}
+
+func (s *Server) unregister(nc net.Conn) {
+	s.mu.Lock()
+	delete(s.conns, nc)
+	s.mu.Unlock()
+}
+
+// Close stops accepting, unblocks handlers parked in a read (by pushing their
+// deadline into the past), and waits for them to finish. Safe to call more than
+// once and concurrently with Serve.
 func (s *Server) Close() error {
-	s.once.Do(func() { close(s.closing) })
-	err := s.ln.Close()
-	close(s.done) // signal handlers to stop after their current request
+	s.once.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		live := make([]net.Conn, 0, len(s.conns))
+		for nc := range s.conns {
+			live = append(live, nc)
+		}
+		s.mu.Unlock()
+
+		close(s.done)
+		s.lnErr = s.ln.Close()
+		for _, nc := range live {
+			_ = nc.SetDeadline(time.Now()) // unblock any parked ReadFrame
+		}
+	})
 	s.wg.Wait()
-	return err
+	return s.lnErr
 }
 
 // handleConn runs the handshake then serves request frames until the peer goes

@@ -492,6 +492,44 @@ func TestDialFailureFailsClosed(t *testing.T) {
 	}
 }
 
+func TestServerDoubleClose(t *testing.T) {
+	srv, err := Listen("unix", unixAddr(t), engine.NewStub(), ServerOptions{MaxFrameBytes: tMax})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.Serve() }()
+	if err := srv.Close(); err != nil {
+		t.Fatalf("first close: %v", err)
+	}
+	if err := srv.Close(); err != nil { // must not panic on second close
+		t.Fatalf("second close: %v", err)
+	}
+}
+
+func TestGracefulShutdownUnblocksIdleConn(t *testing.T) {
+	addr := unixAddr(t)
+	srv, err := Listen("unix", addr, engine.NewStub(), ServerOptions{MaxFrameBytes: tMax, IdleTimeout: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.Serve() }()
+
+	c := newTestClient("unix", addr, nil, "")
+	if _, err := c.Evaluate(context.Background(), irWithText("hi")); err != nil {
+		t.Fatal(err)
+	}
+	// The server now holds an idle connection parked in ReadFrame with a 1h
+	// deadline. Close must interrupt it and return promptly, not wait an hour.
+	done := make(chan error, 1)
+	go func() { done <- srv.Close() }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close hung on an idle connection")
+	}
+	_ = c.Close()
+}
+
 func TestListenNilVerdicter(t *testing.T) {
 	if _, err := Listen("unix", unixAddr(t), nil, ServerOptions{}); err == nil {
 		t.Fatal("expected error for nil verdicter")

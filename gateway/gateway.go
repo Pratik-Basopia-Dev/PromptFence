@@ -169,6 +169,14 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, id string) {
 		_, _ = w.Write(payload)
 
 	case model.ActionRedact:
+		// A REDACT verdict that carries no spans would forward the body
+		// unchanged — i.e. leak whatever S1 meant to remove. Treat it as a
+		// malformed decision and fail closed.
+		if len(verdict.Redactions) == 0 {
+			g.logger.Warn("gateway: redact verdict with no spans", "request_id", id)
+			refuse(w, http.StatusBadGateway, "policy decision was incomplete")
+			return
+		}
 		var buf bytes.Buffer
 		if err := enforce.RewriteBody(&buf, ir.Body, verdict.Redactions); err != nil {
 			g.logger.Warn("gateway: redaction failed", "request_id", id)

@@ -52,6 +52,15 @@ func (c *Client) Evaluate(ctx context.Context, ir model.InterceptRequest) (model
 	}
 	payload := wire.EncodeRequest(ir)
 
+	// Bound the whole call (across retries) to callTimeout when the caller gave
+	// no deadline, so a degraded S1 refuses fast rather than stacking one
+	// per-attempt timeout after another.
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.callTimeout)
+		defer cancel()
+	}
+
 	var lastErr error
 	for attempt := 0; attempt < c.maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -74,30 +83,40 @@ func (c *Client) Evaluate(ctx context.Context, ir model.InterceptRequest) (model
 	return model.Verdict{}, fmt.Errorf("transport: evaluate failed: %w", lastErr)
 }
 
-// attempt performs one request/response round-trip on a borrowed connection.
-func (c *Client) attempt(ctx context.Context, payload []byte) (v model.Verdict, retryable bool, err error) {
+// attempt borrows a connection, runs one round-trip, and decides its fate. The
+// context watcher is stopped (and joined) BEFORE the connection is returned to
+// the pool, so a cancellation racing this attempt can never push a deadline onto
+// a connection that another goroutine has already borrowed.
+func (c *Client) attempt(ctx context.Context, payload []byte) (model.Verdict, bool, error) {
 	cn, err := c.get(ctx)
 	if err != nil {
 		return model.Verdict{}, isRetryable(err), err
 	}
-	// Any error past this point invalidates the connection; only the explicit
-	// success path returns it to the pool.
+
 	stop := watchCtx(ctx, cn.nc)
-	defer stop()
+	v, retryable, err := c.roundtrip(ctx, cn, payload)
+	stop() // joins the watcher: no further SetDeadline can touch cn after this
 
-	if err := cn.nc.SetDeadline(c.deadline(ctx)); err != nil {
-		cn.close()
-		return model.Verdict{}, true, err
-	}
-
-	if err := writeFrame(cn, wire.MsgRequest, payload, c.maxFrame); err != nil {
-		cn.close()
-		return model.Verdict{}, isRetryable(err), err
-	}
-
-	typ, resp, err := wire.ReadFrame(cn.br, c.maxFrame)
 	if err != nil {
 		cn.close()
+		return model.Verdict{}, retryable, err
+	}
+	c.put(cn) // healthy: reuse
+	return v, false, nil
+}
+
+// roundtrip writes the request and reads one response frame on cn. It never
+// closes cn or returns it to the pool — that is attempt's job, once the context
+// watcher has been stopped.
+func (c *Client) roundtrip(ctx context.Context, cn *conn, payload []byte) (model.Verdict, bool, error) {
+	if err := cn.nc.SetDeadline(c.deadline(ctx)); err != nil {
+		return model.Verdict{}, true, err
+	}
+	if err := writeFrame(cn, wire.MsgRequest, payload, c.maxFrame); err != nil {
+		return model.Verdict{}, isRetryable(err), err
+	}
+	typ, resp, err := wire.ReadFrame(cn.br, c.maxFrame)
+	if err != nil {
 		return model.Verdict{}, isRetryable(ctxErr(ctx, err)), ctxErr(ctx, err)
 	}
 
@@ -105,18 +124,14 @@ func (c *Client) attempt(ctx context.Context, payload []byte) (v model.Verdict, 
 	case wire.MsgResponse:
 		verdict, derr := wire.DecodeVerdict(resp)
 		if derr != nil {
-			cn.close()
 			return model.Verdict{}, false, derr // corrupt payload: retrying won't help
 		}
-		c.put(cn) // healthy: reuse
 		return verdict, false, nil
 	case wire.MsgError:
 		msg, _ := wire.DecodeError(resp)
-		cn.close()
 		// Server-side rejection is deterministic for this input: do not retry.
 		return model.Verdict{}, false, fmt.Errorf("transport: S1 rejected request: %s", msg)
 	default:
-		cn.close()
 		return model.Verdict{}, false, fmt.Errorf("transport: unexpected message type %d", typ)
 	}
 }
@@ -143,6 +158,15 @@ func (c *Client) put(cn *conn) {
 	}
 	select {
 	case c.pool <- cn:
+		// Close may have drained the pool between the check above and this send;
+		// if so, reclaim a connection so it is not orphaned in the buffer.
+		if c.closed.Load() {
+			select {
+			case orphan := <-c.pool:
+				orphan.close()
+			default:
+			}
+		}
 	default:
 		cn.close()
 	}
@@ -240,21 +264,28 @@ func writeFrame(cn *conn, typ byte, payload []byte, maxFrame int64) error {
 }
 
 // watchCtx unblocks a blocked network read/write when ctx is cancelled by
-// pushing the connection's deadline into the past. The returned stop func must
-// be called when the operation completes (to end the watcher goroutine).
+// pushing the connection's deadline into the past. The returned stop func ends
+// the watcher AND waits for it to fully exit, so once stop() returns the watcher
+// is guaranteed never to touch nc again — the caller may then safely hand nc to
+// another goroutine (e.g. return it to the pool).
 func watchCtx(ctx context.Context, nc net.Conn) (stop func()) {
 	if ctx.Done() == nil {
 		return func() {}
 	}
 	done := make(chan struct{})
+	finished := make(chan struct{})
 	go func() {
+		defer close(finished)
 		select {
 		case <-ctx.Done():
 			_ = nc.SetDeadline(time.Now())
 		case <-done:
 		}
 	}()
-	return func() { close(done) }
+	return func() {
+		close(done)
+		<-finished
+	}
 }
 
 // sleepCtx sleeps for d or until ctx is done, whichever comes first.

@@ -93,7 +93,7 @@ func (d *dec) str() (string, error) {
 }
 
 // count reads a slice length and rejects any value larger than the bytes left,
-// since every element consumes at least one byte. This caps pre-allocation.
+// since every element consumes at least one byte.
 func (d *dec) count() (int, error) {
 	n, err := d.uvarint()
 	if err != nil {
@@ -103,6 +103,21 @@ func (d *dec) count() (int, error) {
 		return 0, fmt.Errorf("%w: element count %d exceeds remaining %d", ErrDecode, n, d.remaining())
 	}
 	return int(n), nil
+}
+
+// capHint bounds the capacity we pre-allocate from an attacker-influenced count.
+// Even though count() rejects n > remaining bytes, each element's struct is far
+// larger than its minimum 1-byte encoding, so pre-sizing make([]T, 0, n) from a
+// maxed count would amplify a single frame into a huge allocation. We cap the
+// initial capacity and let append grow to the number of elements that actually
+// decode (itself bounded by the frame size).
+const maxPrealloc = 1024
+
+func capHint(n int) int {
+	if n > maxPrealloc {
+		return maxPrealloc
+	}
+	return n
 }
 
 // ---- Hello / HelloAck ---------------------------------------------------
@@ -225,7 +240,7 @@ func DecodeRequest(payload []byte) (model.InterceptRequest, error) {
 	if err != nil {
 		return ir, err
 	}
-	ir.PromptSpans = make([]model.Span, 0, n)
+	ir.PromptSpans = make([]model.Span, 0, capHint(n))
 	for i := 0; i < n; i++ {
 		sp, err := decodeSpan(&d)
 		if err != nil {
@@ -238,7 +253,7 @@ func DecodeRequest(payload []byte) (model.InterceptRequest, error) {
 	if err != nil {
 		return ir, err
 	}
-	ir.Attachments = make([]model.AttachmentRef, 0, n)
+	ir.Attachments = make([]model.AttachmentRef, 0, capHint(n))
 	for i := 0; i < n; i++ {
 		var a model.AttachmentRef
 		if a.Name, err = d.str(); err != nil {
@@ -308,7 +323,7 @@ func DecodeVerdict(payload []byte) (model.Verdict, error) {
 	if err != nil {
 		return v, err
 	}
-	v.Redactions = make([]model.Redaction, 0, n)
+	v.Redactions = make([]model.Redaction, 0, capHint(n))
 	for i := 0; i < n; i++ {
 		var r model.Redaction
 		if r.Span, err = decodeSpan(&d); err != nil {
@@ -328,7 +343,7 @@ func DecodeVerdict(payload []byte) (model.Verdict, error) {
 	if err != nil {
 		return v, err
 	}
-	v.Findings = make([]model.FindingMeta, 0, n)
+	v.Findings = make([]model.FindingMeta, 0, capHint(n))
 	for i := 0; i < n; i++ {
 		var f model.FindingMeta
 		if f.Category, err = d.str(); err != nil {

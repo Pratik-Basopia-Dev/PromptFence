@@ -192,11 +192,8 @@ func (g GatewayConfig) validate() error {
 	if err != nil {
 		return fmt.Errorf("config: gateway.listen %q is not host:port: %w", g.Listen, err)
 	}
-	if host != "localhost" {
-		ip := net.ParseIP(host)
-		if ip == nil || !ip.IsLoopback() {
-			return fmt.Errorf("config: gateway.listen host %q must be loopback (127.0.0.1, ::1, or localhost)", host)
-		}
+	if !isLoopbackHost(host) {
+		return fmt.Errorf("config: gateway.listen host %q must be loopback (127.0.0.1, ::1, or localhost)", host)
 	}
 	return nil
 }
@@ -205,7 +202,7 @@ func (e EndpointConfig) validate(mode string) error {
 	if e.Address == "" {
 		return fmt.Errorf("config: transport.%s.address is required", mode)
 	}
-	network, _, err := ParseAddress(e.Address)
+	network, address, err := ParseAddress(e.Address)
 	if err != nil {
 		return fmt.Errorf("config: transport.%s.address %q invalid: %w", mode, e.Address, err)
 	}
@@ -221,15 +218,43 @@ func (e EndpointConfig) validate(mode string) error {
 	if e.TLS.CertFile != "" && e.TLS.KeyFile == "" || e.TLS.CertFile == "" && e.TLS.KeyFile != "" {
 		return fmt.Errorf("config: transport.%s.tls cert_file and key_file must be set together", mode)
 	}
-	if mode == ModeRemote {
+	switch mode {
+	case ModeRemote:
 		if network == "unix" {
 			return fmt.Errorf("config: transport.remote.address must be tcp:// (remote S1 is not a local socket)")
 		}
 		if !e.TLS.Enabled {
 			return fmt.Errorf("config: transport.remote.tls.enabled must be true (WAN traffic must be encrypted)")
 		}
+		if e.TLS.InsecureSkipVerify {
+			return fmt.Errorf("config: transport.remote.tls.insecure_skip_verify must be false (the remote server must be authenticated)")
+		}
+		if e.AuthTokenEnv == "" && e.TLS.CertFile == "" {
+			return fmt.Errorf("config: transport.remote requires authentication: set auth_token_env or a client certificate (tls.cert_file/key_file for mTLS)")
+		}
+	case ModeLocal:
+		// A local tcp endpoint must stay on the loopback interface, or prompt
+		// bytes would leave the device unencrypted.
+		if network == "tcp" {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return fmt.Errorf("config: transport.local.address %q is not host:port: %w", address, err)
+			}
+			if !isLoopbackHost(host) {
+				return fmt.Errorf("config: transport.local.address host %q must be loopback (use remote mode with TLS for off-device S1)", host)
+			}
+		}
 	}
 	return nil
+}
+
+// isLoopbackHost reports whether host is a loopback name or IP.
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // ParseAddress splits an address like "unix:///run/s1.sock" or "tcp://host:port"

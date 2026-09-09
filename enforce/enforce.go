@@ -32,9 +32,12 @@ func RewriteBody(w io.Writer, body []byte, redactions []model.Redaction) error {
 	sort.Slice(rs, func(i, j int) bool { return rs[i].Span.Offset < rs[j].Span.Offset })
 
 	// Validate: in-bounds and non-overlapping (adjacent is allowed).
+	// The Offset > End() clause catches integer overflow: a hostile S1 could send
+	// Offset/Len near math.MaxInt so that Offset+Len wraps negative, which would
+	// otherwise slip past the End() > len(body) check and panic the write loop.
 	prevEnd := 0
 	for _, r := range rs {
-		if r.Span.Offset < 0 || r.Span.Len < 0 || r.Span.End() > len(body) {
+		if r.Span.Offset < 0 || r.Span.Len < 0 || r.Span.Offset > r.Span.End() || r.Span.End() > len(body) {
 			return fmt.Errorf("enforce: redaction span %+v out of bounds (body len %d)", r.Span, len(body))
 		}
 		if r.Span.Offset < prevEnd {

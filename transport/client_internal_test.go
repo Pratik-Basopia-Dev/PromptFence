@@ -110,6 +110,18 @@ func TestAttemptUnexpectedResponseType(t *testing.T) {
 	}
 }
 
+func TestClientRefusesOversizeRequest(t *testing.T) {
+	addr := unixAddr(t)
+	startServer(t, "unix", addr, engine.NewStub(), ServerOptions{MaxFrameBytes: tMax})
+	c := newTestClient("unix", addr, nil, "")
+	c.maxFrame = 8 // smaller than any real request
+	c.maxAttempts = 1
+	defer c.Close()
+	if _, err := c.Evaluate(context.Background(), irWithText("hello")); err == nil {
+		t.Fatal("client should refuse to emit a frame larger than its own limit")
+	}
+}
+
 func TestEvaluateCancelledContext(t *testing.T) {
 	c := newTestClient("unix", filepath.Join(t.TempDir(), "none.sock"), nil, "")
 	defer c.Close()
@@ -174,6 +186,44 @@ func TestServerRejectsBadVersion(t *testing.T) {
 	status, _ := wire.DecodeHelloAck(p)
 	if status != wire.AckVersionMismatch {
 		t.Fatalf("status = %d, want AckVersionMismatch", status)
+	}
+}
+
+func TestServerRejectsNonRequestFrame(t *testing.T) {
+	addr := unixAddr(t)
+	startServer(t, "unix", addr, engine.NewStub(), ServerOptions{MaxFrameBytes: tMax})
+	nc, err := net.Dial("unix", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	br, bw := bufio.NewReader(nc), bufio.NewWriter(nc)
+	writeFrameOK(t, bw, wire.MsgHello, wire.EncodeHello(""))
+	if typ, p := readFrameOK(t, br); typ != wire.MsgHelloAck || p[0] != wire.AckOK {
+		t.Fatalf("handshake failed: typ=%d", typ)
+	}
+	// A response frame where a request is expected must be rejected.
+	writeFrameOK(t, bw, wire.MsgResponse, wire.EncodeVerdict(model.Verdict{Action: model.ActionAllow}))
+	if typ, _ := readFrameOK(t, br); typ != wire.MsgError {
+		t.Fatalf("expected MsgError for non-request frame, got %d", typ)
+	}
+}
+
+func TestServerClosesOnPostHandshakeGarbage(t *testing.T) {
+	addr := unixAddr(t)
+	startServer(t, "unix", addr, engine.NewStub(), ServerOptions{MaxFrameBytes: tMax})
+	nc, err := net.Dial("unix", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	br, bw := bufio.NewReader(nc), bufio.NewWriter(nc)
+	writeFrameOK(t, bw, wire.MsgHello, wire.EncodeHello(""))
+	readFrameOK(t, br) // ack
+	_, _ = nc.Write([]byte("XXXXXXXX not a valid frame"))
+	_ = nc.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := br.ReadByte(); err == nil {
+		t.Fatal("expected server to close connection on post-handshake garbage")
 	}
 }
 

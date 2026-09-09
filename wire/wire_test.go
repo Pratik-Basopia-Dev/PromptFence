@@ -273,6 +273,22 @@ func TestDecodeTruncatedAtEveryOffset(t *testing.T) {
 	}
 }
 
+// TestDecodeManySpans exercises the capHint path (element count > maxPrealloc):
+// a request with more spans than the pre-allocation cap must still decode fully.
+func TestDecodeManySpans(t *testing.T) {
+	ir := model.InterceptRequest{Body: make([]byte, 8000)}
+	for i := 0; i < 2000; i++ {
+		ir.PromptSpans = append(ir.PromptSpans, model.Span{Offset: 0, Len: 1})
+	}
+	got, err := DecodeRequest(EncodeRequest(ir))
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(got.PromptSpans) != 2000 {
+		t.Errorf("spans = %d, want 2000", len(got.PromptSpans))
+	}
+}
+
 func TestDecodeHelloMalformed(t *testing.T) {
 	if _, _, err := DecodeHello([]byte{}); err == nil {
 		t.Error("empty hello should error (no version)")

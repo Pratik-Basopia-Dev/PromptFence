@@ -166,6 +166,24 @@ func TestRedactInvalidSpanFailsClosed(t *testing.T) {
 	}
 }
 
+type redactNoSpansVerdicter struct{}
+
+func (redactNoSpansVerdicter) Evaluate(context.Context, model.InterceptRequest) (model.Verdict, error) {
+	return model.Verdict{Action: model.ActionRedact}, nil // REDACT but no spans
+}
+
+func TestRedactEmptyRedactionsFailsClosed(t *testing.T) {
+	up, rec := upstreamSpy(t)
+	g := newGW(t, up.URL, 1<<20, redactNoSpansVerdicter{})
+	rr := do(t, g, "api.openai.com", `{"messages":[{"role":"user","content":"secret stuff"}]}`)
+	if rr.Code == http.StatusOK {
+		t.Fatalf("redact with no spans should fail closed, got %d", rr.Code)
+	}
+	if rec.hit {
+		t.Error("must not forward when a REDACT verdict carries no spans")
+	}
+}
+
 func TestNewNilVerdicter(t *testing.T) {
 	if _, err := New(config.GatewayConfig{Upstream: "http://x"}, nil); err == nil {
 		t.Fatal("expected error for nil verdicter")

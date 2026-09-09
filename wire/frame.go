@@ -92,6 +92,10 @@ func WriteFrame(w io.Writer, typ byte, payload []byte, maxFrame int64) error {
 
 // ReadFrame reads one frame, validating magic, version, and — critically — that
 // the declared payload length does not exceed maxFrame before allocating for it.
+//
+// Invariant: the returned payload is a freshly allocated buffer that callers may
+// alias (the codec returns InterceptRequest.Body as a sub-slice of it). Do not
+// introduce a buffer pool here without revisiting those aliasing call sites.
 func ReadFrame(r io.Reader, maxFrame int64) (typ byte, payload []byte, err error) {
 	var hdr [headerSize]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
