@@ -31,6 +31,20 @@ func TestDetectTarget(t *testing.T) {
 	}
 }
 
+func TestDetectTargetExported(t *testing.T) {
+	cases := map[string]model.Target{
+		"api.openai.com":    model.TargetOpenAI,
+		"api.anthropic.com": model.TargetAnthropic,
+		"example.com":       model.TargetUnknown,
+		"127.0.0.1":         model.TargetUnknown,
+	}
+	for host, want := range cases {
+		if got := DetectTarget(host); got != want {
+			t.Errorf("DetectTarget(%q) = %q, want %q", host, got, want)
+		}
+	}
+}
+
 func TestClassifyEndpoint(t *testing.T) {
 	if got := classifyEndpoint(model.TargetOpenAI, "/v1/completions"); got != model.EndpointCompletion {
 		t.Fatalf("legacy completions = %q, want completion", got)

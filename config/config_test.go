@@ -92,3 +92,51 @@ transport:
 		t.Fatal("expected error for non-loopback listen address")
 	}
 }
+
+func TestLoadMissingFile(t *testing.T) {
+	if _, err := Load(filepath.Join(t.TempDir(), "does-not-exist.yaml")); err == nil {
+		t.Fatal("expected error for missing file")
+	}
+}
+
+func TestLoadMalformedYAML(t *testing.T) {
+	p := writeTemp(t, "gateway: [unterminated")
+	if _, err := Load(p); err == nil {
+		t.Fatal("expected error for malformed YAML")
+	}
+}
+
+func TestValidateRejectsNegativeMaxBody(t *testing.T) {
+	p := writeTemp(t, `
+gateway:
+  upstream: "http://127.0.0.1:11434"
+  max_body_bytes: -1
+transport:
+  mode: "local"
+`)
+	if _, err := Load(p); err == nil {
+		t.Fatal("expected error for negative max_body_bytes")
+	}
+}
+
+func TestValidateRejectsListenWithoutPort(t *testing.T) {
+	p := writeTemp(t, `
+gateway:
+  listen: "127.0.0.1"
+  upstream: "http://127.0.0.1:11434"
+transport:
+  mode: "local"
+`)
+	if _, err := Load(p); err == nil {
+		t.Fatal("expected error for listen without port")
+	}
+}
+
+func TestLoadAcceptsLoopbackVariants(t *testing.T) {
+	for _, listen := range []string{"[::1]:9000", "localhost:9000", "127.0.0.5:9000"} {
+		p := writeTemp(t, "gateway:\n  listen: \""+listen+"\"\n  upstream: \"http://127.0.0.1:11434\"\ntransport:\n  mode: \"local\"\n")
+		if _, err := Load(p); err != nil {
+			t.Errorf("Load(listen=%q) unexpected error: %v", listen, err)
+		}
+	}
+}

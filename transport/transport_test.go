@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/promptfence/s0/config"
@@ -36,5 +37,16 @@ func TestNewGRPCNotImplemented(t *testing.T) {
 	cfg := config.Config{Transport: config.TransportConfig{Mode: config.ModeGRPC}}
 	if _, err := New(cfg, fakeVerdicter{}); err == nil {
 		t.Fatal("expected not-implemented error for grpc mode")
+	}
+}
+
+func TestNewUnknownMode(t *testing.T) {
+	cfg := config.Config{Transport: config.TransportConfig{Mode: "carrier-pigeon"}}
+	_, err := New(cfg, fakeVerdicter{})
+	if err == nil {
+		t.Fatal("expected error for unknown mode")
+	}
+	if !strings.Contains(err.Error(), "carrier-pigeon") {
+		t.Errorf("error should name the mode: %v", err)
 	}
 }

@@ -164,3 +164,75 @@ func TestRedactInvalidSpanFailsClosed(t *testing.T) {
 		t.Error("upstream must not be contacted when redaction fails")
 	}
 }
+
+func TestNewNilVerdicter(t *testing.T) {
+	if _, err := New(config.GatewayConfig{Upstream: "http://x"}, nil); err == nil {
+		t.Fatal("expected error for nil verdicter")
+	}
+}
+
+func TestNewBadUpstream(t *testing.T) {
+	if _, err := New(config.GatewayConfig{Upstream: "://nope"}, engine.NewStub()); err == nil {
+		t.Fatal("expected error for unparseable upstream URL")
+	}
+}
+
+type warnVerdicter struct{}
+
+func (warnVerdicter) Evaluate(context.Context, model.InterceptRequest) (model.Verdict, error) {
+	return model.Verdict{Action: model.ActionWarn, Reason: "heads up"}, nil
+}
+
+func TestWarnForwardsWithNotice(t *testing.T) {
+	up, rec := upstreamSpy(t)
+	g := newGW(t, up.URL, 1<<20, warnVerdicter{})
+	body := `{"messages":[{"role":"user","content":"hi"}]}`
+	rr := do(t, g, "api.openai.com", body)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d", rr.Code)
+	}
+	if !rec.hit || rec.body != body {
+		t.Errorf("WARN should forward body unchanged, got %q", rec.body)
+	}
+	if rr.Header().Get("X-PromptFence-Notice") == "" {
+		t.Error("WARN should set notice header")
+	}
+}
+
+func TestUpstreamDownFailsClosed(t *testing.T) {
+	g := newGW(t, "http://127.0.0.1:1", 1<<20, engine.NewStub()) // nothing listening on :1
+	rr := do(t, g, "api.openai.com", `{"messages":[{"role":"user","content":"hi"}]}`)
+	if rr.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", rr.Code)
+	}
+}
+
+func TestInvalidMethodFailsClosed(t *testing.T) {
+	up, rec := upstreamSpy(t)
+	g := newGW(t, up.URL, 1<<20, engine.NewStub())
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"messages":[{"role":"user","content":"hi"}]}`))
+	req.Method = "BAD METHOD" // space -> http.NewRequestWithContext fails
+	req.Host = "api.openai.com"
+	rr := httptest.NewRecorder()
+	g.ServeHTTP(rr, req)
+	if rr.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502", rr.Code)
+	}
+	if rec.hit {
+		t.Error("must not reach upstream when request build fails")
+	}
+}
+
+func TestSingleJoin(t *testing.T) {
+	cases := []struct{ a, b, want string }{
+		{"", "/x", "/x"},
+		{"/", "/x", "/x"},
+		{"/v1", "", "/v1"},
+		{"/v1", "/chat", "/v1/chat"},
+	}
+	for _, c := range cases {
+		if got := singleJoin(c.a, c.b); got != c.want {
+			t.Errorf("singleJoin(%q,%q) = %q, want %q", c.a, c.b, got, c.want)
+		}
+	}
+}
