@@ -1,0 +1,17 @@
+gateway:
+  listen: "127.0.0.1:8787"
+  upstream: "http://127.0.0.1:11434"   # e.g. Ollama; any OpenAI-compatible local server
+  max_body_bytes: 8388608              # 8 MiB
+
+transport:
+  mode: "local"                        # "local" (in-process engine) | "grpc" (Phase 3)
+  local: {}
+  grpc:
+    endpoint: "dns:///s1.example.com:443"
+    tls: true
+    auth_token_env: "PF_S1_TOKEN"
+    timeout_ms: 5000
+    keepalive_ms: 30000
+    max_recv_bytes: 16777216
+    retry: { max_attempts: 3, backoff_ms: 200 }
+    compression: "gzip"
