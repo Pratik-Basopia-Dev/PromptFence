@@ -1,0 +1,62 @@
+package engine
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/promptfence/s0/model"
+)
+
+// irWith builds an InterceptRequest whose single prompt span covers the whole body.
+func irWith(text string) model.InterceptRequest {
+	body := []byte(`{"messages":[{"role":"user","content":"` + text + `"}]}`)
+	start := strings.Index(string(body), text)
+	return model.InterceptRequest{
+		Target:      model.TargetOpenAI,
+		Body:        body,
+		PromptSpans: []model.Span{{Offset: start, Len: len(text)}},
+	}
+}
+
+func TestStubAllow(t *testing.T) {
+	v, err := NewStub().Evaluate(context.Background(), irWith("hello world"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Action != model.ActionAllow {
+		t.Errorf("action = %q, want allow", v.Action)
+	}
+}
+
+func TestStubWarn(t *testing.T) {
+	v, _ := NewStub().Evaluate(context.Background(), irWith("this is internal only"))
+	if v.Action != model.ActionWarn {
+		t.Errorf("action = %q, want warn", v.Action)
+	}
+}
+
+func TestStubBlock(t *testing.T) {
+	v, _ := NewStub().Evaluate(context.Background(), irWith("this is CONFIDENTIAL"))
+	if v.Action != model.ActionBlock {
+		t.Errorf("action = %q, want block", v.Action)
+	}
+	if v.Reason == "" {
+		t.Error("block verdict should carry a reason")
+	}
+}
+
+func TestStubRedactSpansSecret(t *testing.T) {
+	ir := irWith("key sk-ABCDEFGHIJKLMNOPQRSTUV here")
+	v, _ := NewStub().Evaluate(context.Background(), ir)
+	if v.Action != model.ActionRedact {
+		t.Fatalf("action = %q, want redact", v.Action)
+	}
+	if len(v.Redactions) != 1 {
+		t.Fatalf("redactions = %d, want 1", len(v.Redactions))
+	}
+	got := string(ir.Body[v.Redactions[0].Span.Offset:v.Redactions[0].Span.End()])
+	if got != "sk-ABCDEFGHIJKLMNOPQRSTUV" {
+		t.Errorf("redacted span = %q", got)
+	}
+}
