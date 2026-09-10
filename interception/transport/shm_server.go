@@ -22,6 +22,9 @@ type shmServer struct {
 	nextSlot chan int
 	wg       sync.WaitGroup
 	closing  chan struct{}
+	mu       sync.Mutex
+	conns    map[net.Conn]struct{}
+	closed   bool
 }
 
 func serveSHM(cfg config.SharedMemoryConfig, e Evaluator) (Server, error) {
@@ -44,6 +47,7 @@ func serveSHM(cfg config.SharedMemoryConfig, e Evaluator) (Server, error) {
 		token:    os.Getenv(cfg.AuthTokenEnv),
 		nextSlot: make(chan int, cfg.Slots),
 		closing:  make(chan struct{}),
+		conns:    make(map[net.Conn]struct{}),
 	}
 	for i := 0; i < cfg.Slots; i++ {
 		s.nextSlot <- i
@@ -51,6 +55,23 @@ func serveSHM(cfg config.SharedMemoryConfig, e Evaluator) (Server, error) {
 	s.wg.Add(1)
 	go s.acceptLoop()
 	return s, nil
+}
+
+// track registers conn as live; returns false if the server is already closing.
+func (s *shmServer) track(conn net.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.conns[conn] = struct{}{}
+	return true
+}
+
+func (s *shmServer) untrack(conn net.Conn) {
+	s.mu.Lock()
+	delete(s.conns, conn)
+	s.mu.Unlock()
 }
 
 func (s *shmServer) acceptLoop() {
@@ -65,6 +86,10 @@ func (s *shmServer) acceptLoop() {
 				return // listener closed
 			}
 		}
+		if !s.track(conn) {
+			conn.Close()
+			continue
+		}
 		s.wg.Add(1)
 		go s.handle(conn)
 	}
@@ -73,6 +98,7 @@ func (s *shmServer) acceptLoop() {
 func (s *shmServer) handle(conn net.Conn) {
 	defer s.wg.Done()
 	defer conn.Close()
+	defer s.untrack(conn)
 
 	_, token, err := readHello(conn)
 	if err != nil {
@@ -131,6 +157,12 @@ func (s *shmServer) handle(conn net.Conn) {
 func (s *shmServer) Close() error {
 	close(s.closing)
 	err := s.ln.Close()
+	s.mu.Lock()
+	s.closed = true
+	for conn := range s.conns {
+		conn.Close()
+	}
+	s.mu.Unlock()
 	s.wg.Wait()
 	s.arena.Close()
 	_ = os.Remove(s.arenaFP)
