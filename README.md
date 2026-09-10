@@ -46,5 +46,5 @@ go test ./...           # run the full suite
 go run ./cmd/demo       # watch one request travel capture → verdict → enforce → forward
 ```
 
-See **[interception/README.md](interception/README.md)** for the gateway binary, the
-standalone S1 host, configuration, and the component documentation index.
+See **[interception/README.md](interception/README.md)** for the package map,
+configuration, and the component documentation index.

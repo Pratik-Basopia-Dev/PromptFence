@@ -465,12 +465,12 @@ sequenceDiagram
 
 ## 9. Transport — configurable
 
-> **Implemented (S0↔S1):** the S0-side transport is built and is authoritative in
-> [gateway-transport.md](../interception/docs/gateway-transport.md). It uses a
-> lean custom wire codec (no gRPC/protobuf dependency) with modes
-> `inprocess | local | remote` (`remote` = TLS/mTLS WAN). The gRPC / shared-memory
-> sketch below remains the forward design for the heavier S1↔S2/S3 document path and
-> is not what S0↔S1 ships today.
+> **Implemented (S0↔S1):** S0 currently runs S1 **in-process** — the gateway calls
+> its `Verdicter` seam directly, with no serialization and no separate S1 process.
+> See [gateway.md](../interception/docs/gateway.md). An out-of-process transport
+> (Unix socket / TLS network) sits behind that same seam and is not yet built; the
+> gRPC / shared-memory sketch below is the forward design for it and the heavier
+> S1↔S2/S3 document path.
 
 ```yaml
 transport:

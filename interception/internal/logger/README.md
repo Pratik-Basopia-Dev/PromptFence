@@ -1,9 +1,8 @@
 # `internal/logger`
 
 The single, common logging module for PromptFence S0. Every component
-(gateway, transport, engine, CLIs, background goroutines) logs through this
-package. There are **no** per-component loggers and no other logging framework
-in the tree.
+(the gateway today, and anything added later) logs through this package. There
+are **no** per-component loggers and no other logging framework in the tree.
 
 ## Why Zap + Lumberjack
 
@@ -55,7 +54,7 @@ package-level functions which target the process-wide logger:
 // Package-level (process-wide logger):
 logger.Info("verdict", zap.String("request_id", id), zap.String("action", act))
 
-// Injected instance (gateway, transport server, ...):
+// Injected instance (e.g. the gateway):
 g.logger.Warn("gateway: verdict unavailable", zap.String("request_id", id))
 
 // Contextual child logger with fixed fields:

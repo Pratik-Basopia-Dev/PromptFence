@@ -1,5 +1,5 @@
 // Package gateway is the loopback capture path (parent design §4.1). It reads an
-// AI request, normalizes it, asks the transport for a Verdict, enforces the
+// AI request, normalizes it, asks its Verdicter (S1) for a Verdict, enforces the
 // verdict on the wire, and forwards to the real upstream.
 //
 // Invariants:
@@ -38,7 +38,9 @@ const blockedHeader = "X-PromptFence-Blocked"
 // maxNoticeLen bounds the notice header so a hostile S1 Reason cannot bloat it.
 const maxNoticeLen = 256
 
-// Verdicter is the subset of transport.Verdicter the gateway needs.
+// Verdicter is S1: given a normalized request, it returns the enforcement
+// verdict. The gateway depends only on this seam, so the engine (or a future
+// out-of-process S1) can satisfy it directly.
 type Verdicter interface {
 	Evaluate(ctx context.Context, ir model.InterceptRequest) (model.Verdict, error)
 }

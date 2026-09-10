@@ -1,8 +1,8 @@
 // Command demo walks the entire S0 request path end-to-end, in one process, so a
 // reader can watch a request travel: capture -> normalize -> verdict -> enforce ->
 // forward. It stands up a fake AI upstream, wires the real gateway in front of it
-// with the inprocess transport and the stub engine, then sends four crafted
-// requests that each land on a different enforcement action:
+// with the stub engine, then sends four crafted requests that each land on a
+// different enforcement action:
 //
 //	ALLOW   a benign prompt is forwarded unchanged
 //	WARN    an "internal" mention is forwarded, with a developer notice
@@ -27,7 +27,6 @@ import (
 	"github.com/promptfence/s0/config"
 	"github.com/promptfence/s0/engine"
 	"github.com/promptfence/s0/gateway"
-	"github.com/promptfence/s0/transport"
 )
 
 // main runs the demo against stdout and exits non-zero on any wiring failure.
@@ -80,21 +79,14 @@ func run(out io.Writer) error {
 			Upstream:     upstream.URL,
 			MaxBodyBytes: 1 << 20, // 1 MiB is plenty for the demo bodies
 		},
-		Transport: config.TransportConfig{Mode: config.ModeInprocess},
 	}
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
 
-	// The transport seam: inprocess mode returns the stub engine directly, so the
-	// gateway calls S1 with no serialization. Swapping Mode to local/remote would
-	// put a socket here without changing a line of gateway code.
-	verdicter, err := transport.New(cfg, engine.NewStub())
-	if err != nil {
-		return fmt.Errorf("build transport: %w", err)
-	}
-
-	gw, err := gateway.New(cfg.Gateway, verdicter)
+	// Wire the stub engine straight into the gateway as its Verdicter. S0 asks it
+	// for a verdict on every request; the engine stands in for the real S1 core.
+	gw, err := gateway.New(cfg.Gateway, engine.NewStub())
 	if err != nil {
 		return fmt.Errorf("build gateway: %w", err)
 	}

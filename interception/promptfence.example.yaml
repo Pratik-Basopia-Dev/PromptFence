@@ -1,7 +1,7 @@
 # PromptFence S0 gateway configuration.
 #
-# The gateway captures AI-bound traffic on a loopback port, asks S1 for a
-# verdict over the configured transport, and enforces it on the wire.
+# The gateway captures AI-bound traffic on a loopback port, asks the in-process
+# S1 stub for a verdict, and enforces it on the wire.
 
 gateway:
   listen: "127.0.0.1:8787"            # loopback only (validated)
@@ -17,38 +17,3 @@ gateway:
   upstream_dial_timeout_ms: 5000
   upstream_response_header_timeout_ms: 30000
   upstream_tls_handshake_timeout_ms: 10000
-
-transport:
-  # Where the S1 detection engine lives:
-  #   inprocess - embedded in this process (no S1 process needed)
-  #   local     - separate on-device process over a Unix socket or loopback TCP
-  #   remote    - cloud process over TLS TCP (WAN-tuned)
-  mode: "inprocess"
-
-  # Used when mode: local
-  local:
-    address: "unix:///run/promptfence/s1.sock"  # unix:///path or tcp://127.0.0.1:port
-    dial_timeout_ms: 2000
-    call_timeout_ms: 5000
-    max_frame_bytes: 16777216
-    pool_size: 8
-    auth_token_env: ""                # optional; env var name holding the token
-    retry: { max_attempts: 2, backoff_ms: 100 }
-
-  # Used when mode: remote (TLS is mandatory)
-  remote:
-    address: "tcp://s1.example.com:8443"
-    dial_timeout_ms: 5000
-    call_timeout_ms: 5000
-    keepalive_ms: 30000
-    max_frame_bytes: 16777216
-    pool_size: 8
-    auth_token_env: "PF_S1_TOKEN"     # token read from this env var, never stored here
-    retry: { max_attempts: 3, backoff_ms: 200 }
-    tls:
-      enabled: true
-      insecure_skip_verify: false     # never true in production
-      server_name: "s1.example.com"
-      ca_file: ""                     # trust roots for verifying the server (empty = system)
-      cert_file: ""                   # client cert for mTLS (optional; set with key_file)
-      key_file: ""
