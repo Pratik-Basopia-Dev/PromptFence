@@ -141,3 +141,91 @@ func TestDurationAccessors(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadDefaultsSharedMemory(t *testing.T) {
+	c, err := Load(writeTemp(t, "gateway:\n  upstream: \"http://127.0.0.1:11434\"\n"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.Transport.Mode != ModeSharedMemory {
+		t.Errorf("default mode = %q, want shared_memory", c.Transport.Mode)
+	}
+	if c.Transport.SharedMemory.Slots <= 0 || c.Transport.SharedMemory.SlotBytes <= 0 {
+		t.Errorf("shm defaults not applied: %+v", c.Transport.SharedMemory)
+	}
+}
+
+func TestValidateShmSlotBytesMustCoverBody(t *testing.T) {
+	body := "gateway:\n  upstream: \"http://127.0.0.1:11434\"\n  max_body_bytes: 2000000\n" +
+		"transport:\n  mode: shared_memory\n  shared_memory:\n    control_socket: \"unix:///t/s.sock\"\n    arena_path: \"/t/a\"\n    slot_bytes: 1000000\n"
+	if _, err := Load(writeTemp(t, body)); err == nil {
+		t.Fatal("expected error: slot_bytes < max_body_bytes")
+	}
+}
+
+func TestValidateShmControlSocketMustBeUnix(t *testing.T) {
+	body := "gateway:\n  upstream: \"http://127.0.0.1:11434\"\n" +
+		"transport:\n  mode: shared_memory\n  shared_memory:\n    control_socket: \"tcp://127.0.0.1:9\"\n    arena_path: \"/t/a\"\n"
+	if _, err := Load(writeTemp(t, body)); err == nil {
+		t.Fatal("expected error: shm control_socket must be unix")
+	}
+}
+
+func TestValidateGRPCRemoteRequiresTLSAndAuth(t *testing.T) {
+	// tcp without tls -> error
+	noTLS := "gateway:\n  upstream: \"https://api.openai.com\"\n" +
+		"transport:\n  mode: grpc\n  grpc:\n    address: \"tcp://s1.example.com:8443\"\n"
+	if _, err := Load(writeTemp(t, noTLS)); err == nil {
+		t.Fatal("expected error: grpc tcp requires tls")
+	}
+	// tls enabled but no auth -> error
+	noAuth := "gateway:\n  upstream: \"https://api.openai.com\"\n" +
+		"transport:\n  mode: grpc\n  grpc:\n    address: \"tcp://s1.example.com:8443\"\n    tls:\n      enabled: true\n"
+	if _, err := Load(writeTemp(t, noAuth)); err == nil {
+		t.Fatal("expected error: grpc remote requires auth")
+	}
+	// insecure_skip_verify -> error
+	skip := "gateway:\n  upstream: \"https://api.openai.com\"\n" +
+		"transport:\n  mode: grpc\n  grpc:\n    address: \"tcp://s1.example.com:8443\"\n    auth_token_env: T\n    tls:\n      enabled: true\n      insecure_skip_verify: true\n"
+	if _, err := Load(writeTemp(t, skip)); err == nil {
+		t.Fatal("expected error: insecure_skip_verify forbidden for remote")
+	}
+}
+
+func TestValidateGRPCLocalUnixOK(t *testing.T) {
+	ok := "gateway:\n  upstream: \"http://127.0.0.1:11434\"\n" +
+		"transport:\n  mode: grpc\n  grpc:\n    address: \"unix:///run/s1.sock\"\n"
+	if _, err := Load(writeTemp(t, ok)); err != nil {
+		t.Fatalf("grpc unix local should be accepted: %v", err)
+	}
+}
+
+func TestValidateRejectsUnknownMode(t *testing.T) {
+	body := "gateway:\n  upstream: \"http://127.0.0.1:11434\"\ntransport:\n  mode: carrier-pigeon\n"
+	if _, err := Load(writeTemp(t, body)); err == nil {
+		t.Fatal("expected error for unknown mode")
+	}
+}
+
+func TestParseAddress(t *testing.T) {
+	cases := []struct{ in, network, address string; wantErr bool }{
+		{"unix:///run/s1.sock", "unix", "/run/s1.sock", false},
+		{"tcp://127.0.0.1:8443", "tcp", "127.0.0.1:8443", false},
+		{"tcp://noport", "", "", true},
+		{"unix://", "", "", true},
+		{"ftp://x", "", "", true},
+		{"::::", "", "", true},
+	}
+	for _, c := range cases {
+		n, a, err := ParseAddress(c.in)
+		if c.wantErr {
+			if err == nil {
+				t.Errorf("ParseAddress(%q): expected error", c.in)
+			}
+			continue
+		}
+		if err != nil || n != c.network || a != c.address {
+			t.Errorf("ParseAddress(%q)=(%q,%q,%v)", c.in, n, a, err)
+		}
+	}
+}

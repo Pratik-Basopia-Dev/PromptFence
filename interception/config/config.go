@@ -16,6 +16,12 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// Transport modes.
+const (
+	ModeSharedMemory = "shared_memory"
+	ModeGRPC         = "grpc"
+)
+
 // Defaults. Chosen for low-end devices: bounded bodies, short dials, generous
 // streaming windows.
 const (
@@ -28,11 +34,21 @@ const (
 	defaultUpDialTimeoutMS       = 5_000
 	defaultUpRespHeaderTimeoutMS = 30_000
 	defaultUpTLSHandshakeMS      = 10_000
+
+	defaultSlots        = 8
+	defaultSlotBytes    = 16 << 20 // 16 MiB (>= default body + envelope)
+	defaultDialMS       = 2_000
+	defaultCallMS       = 5_000
+	defaultKeepaliveMS  = 30_000
+	defaultControlSock  = "unix:///run/promptfence/s1-control.sock"
+	defaultArenaPath    = "/run/promptfence/s1-arena"
+	defaultGRPCAddress  = "unix:///run/promptfence/s1.sock"
 )
 
 // Config is the whole configuration tree.
 type Config struct {
-	Gateway GatewayConfig `yaml:"gateway"`
+	Gateway   GatewayConfig   `yaml:"gateway"`
+	Transport TransportConfig `yaml:"transport"`
 }
 
 // GatewayConfig configures the loopback capture gateway and its upstream client.
@@ -48,6 +64,47 @@ type GatewayConfig struct {
 	UpstreamDialTimeoutMS           int `yaml:"upstream_dial_timeout_ms"`
 	UpstreamResponseHeaderTimeoutMS int `yaml:"upstream_response_header_timeout_ms"`
 	UpstreamTLSHandshakeTimeoutMS   int `yaml:"upstream_tls_handshake_timeout_ms"`
+}
+
+type TransportConfig struct {
+	Mode         string             `yaml:"mode"`
+	SharedMemory SharedMemoryConfig `yaml:"shared_memory"`
+	GRPC         GRPCConfig         `yaml:"grpc"`
+}
+
+type SharedMemoryConfig struct {
+	ControlSocket string `yaml:"control_socket"`
+	ArenaPath     string `yaml:"arena_path"`
+	Slots         int    `yaml:"slots"`
+	SlotBytes     int64  `yaml:"slot_bytes"`
+	AuthTokenEnv  string `yaml:"auth_token_env"`
+	DialTimeoutMS int    `yaml:"dial_timeout_ms"`
+	CallTimeoutMS int    `yaml:"call_timeout_ms"`
+}
+
+func (s SharedMemoryConfig) DialTimeout() time.Duration { return ms(s.DialTimeoutMS) }
+func (s SharedMemoryConfig) CallTimeout() time.Duration { return ms(s.CallTimeoutMS) }
+
+type GRPCConfig struct {
+	Address       string    `yaml:"address"`
+	AuthTokenEnv  string    `yaml:"auth_token_env"`
+	DialTimeoutMS int       `yaml:"dial_timeout_ms"`
+	CallTimeoutMS int       `yaml:"call_timeout_ms"`
+	KeepaliveMS   int       `yaml:"keepalive_ms"`
+	TLS           TLSConfig `yaml:"tls"`
+}
+
+func (g GRPCConfig) DialTimeout() time.Duration { return ms(g.DialTimeoutMS) }
+func (g GRPCConfig) CallTimeout() time.Duration { return ms(g.CallTimeoutMS) }
+func (g GRPCConfig) Keepalive() time.Duration   { return ms(g.KeepaliveMS) }
+
+type TLSConfig struct {
+	Enabled            bool   `yaml:"enabled"`
+	InsecureSkipVerify bool   `yaml:"insecure_skip_verify"`
+	ServerName         string `yaml:"server_name"`
+	CAFile             string `yaml:"ca_file"`
+	CertFile           string `yaml:"cert_file"`
+	KeyFile            string `yaml:"key_file"`
 }
 
 // Load reads and validates the config file at path.
@@ -81,11 +138,35 @@ func (c *Config) applyDefaults() {
 	setDefaultInt(&g.UpstreamDialTimeoutMS, defaultUpDialTimeoutMS)
 	setDefaultInt(&g.UpstreamResponseHeaderTimeoutMS, defaultUpRespHeaderTimeoutMS)
 	setDefaultInt(&g.UpstreamTLSHandshakeTimeoutMS, defaultUpTLSHandshakeMS)
+
+	t := &c.Transport
+	if t.Mode == "" {
+		t.Mode = ModeSharedMemory
+	}
+	if t.SharedMemory.ControlSocket == "" {
+		t.SharedMemory.ControlSocket = defaultControlSock
+	}
+	if t.SharedMemory.ArenaPath == "" {
+		t.SharedMemory.ArenaPath = defaultArenaPath
+	}
+	setDefaultInt(&t.SharedMemory.Slots, defaultSlots)
+	setDefaultInt64(&t.SharedMemory.SlotBytes, defaultSlotBytes)
+	setDefaultInt(&t.SharedMemory.DialTimeoutMS, defaultDialMS)
+	setDefaultInt(&t.SharedMemory.CallTimeoutMS, defaultCallMS)
+	if t.GRPC.Address == "" {
+		t.GRPC.Address = defaultGRPCAddress
+	}
+	setDefaultInt(&t.GRPC.DialTimeoutMS, defaultDialMS)
+	setDefaultInt(&t.GRPC.CallTimeoutMS, defaultCallMS)
+	setDefaultInt(&t.GRPC.KeepaliveMS, defaultKeepaliveMS)
 }
 
 // Validate enforces required fields and the loopback security invariant.
 func (c Config) Validate() error {
-	return c.Gateway.validate()
+	if err := c.Gateway.validate(); err != nil {
+		return err
+	}
+	return c.Transport.validate(c.Gateway.MaxBodyBytes)
 }
 
 // validate checks the gateway: a valid http(s) upstream, a non-negative body cap,
@@ -121,6 +202,93 @@ func isLoopbackHost(host string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+func (t TransportConfig) validate(maxBody int64) error {
+	switch t.Mode {
+	case ModeSharedMemory:
+		return t.SharedMemory.validate(maxBody)
+	case ModeGRPC:
+		return t.GRPC.validate()
+	default:
+		return fmt.Errorf("config: transport.mode %q must be %q or %q", t.Mode, ModeSharedMemory, ModeGRPC)
+	}
+}
+
+func (s SharedMemoryConfig) validate(maxBody int64) error {
+	if s.ArenaPath == "" {
+		return fmt.Errorf("config: transport.shared_memory.arena_path is required")
+	}
+	network, _, err := ParseAddress(s.ControlSocket)
+	if err != nil {
+		return fmt.Errorf("config: transport.shared_memory.control_socket %q invalid: %w", s.ControlSocket, err)
+	}
+	if network != "unix" {
+		return fmt.Errorf("config: transport.shared_memory.control_socket must be unix:// (got %q)", network)
+	}
+	if s.Slots <= 0 {
+		return fmt.Errorf("config: transport.shared_memory.slots must be > 0")
+	}
+	if s.SlotBytes < maxBody {
+		return fmt.Errorf("config: transport.shared_memory.slot_bytes (%d) must be >= gateway.max_body_bytes (%d), plus envelope headroom", s.SlotBytes, maxBody)
+	}
+	return nil
+}
+
+func (g GRPCConfig) validate() error {
+	if g.Address == "" {
+		return fmt.Errorf("config: transport.grpc.address is required")
+	}
+	network, address, err := ParseAddress(g.Address)
+	if err != nil {
+		return fmt.Errorf("config: transport.grpc.address %q invalid: %w", g.Address, err)
+	}
+	if (g.TLS.CertFile == "") != (g.TLS.KeyFile == "") {
+		return fmt.Errorf("config: transport.grpc.tls cert_file and key_file must be set together")
+	}
+	if network == "tcp" {
+		if _, _, err := net.SplitHostPort(address); err != nil {
+			return fmt.Errorf("config: transport.grpc.address %q is not host:port: %w", address, err)
+		}
+		if !g.TLS.Enabled {
+			return fmt.Errorf("config: transport.grpc over tcp requires tls.enabled=true")
+		}
+		if g.TLS.InsecureSkipVerify {
+			return fmt.Errorf("config: transport.grpc.tls.insecure_skip_verify must be false for remote")
+		}
+		if g.AuthTokenEnv == "" && g.TLS.CertFile == "" {
+			return fmt.Errorf("config: transport.grpc remote requires auth: set auth_token_env or an mTLS cert_file/key_file")
+		}
+	}
+	return nil
+}
+
+func ParseAddress(addr string) (network, address string, err error) {
+	u, err := url.Parse(addr)
+	if err != nil {
+		return "", "", err
+	}
+	switch u.Scheme {
+	case "unix":
+		p := u.Path
+		if u.Host != "" {
+			p = u.Host + u.Path
+		}
+		if p == "" {
+			return "", "", fmt.Errorf("unix address has empty path")
+		}
+		return "unix", p, nil
+	case "tcp":
+		if u.Host == "" {
+			return "", "", fmt.Errorf("tcp address has empty host:port")
+		}
+		if _, _, err := net.SplitHostPort(u.Host); err != nil {
+			return "", "", fmt.Errorf("tcp address %q is not host:port: %w", u.Host, err)
+		}
+		return "tcp", u.Host, nil
+	default:
+		return "", "", fmt.Errorf("address scheme %q must be unix or tcp", u.Scheme)
+	}
 }
 
 // Duration accessors keep the *time.Millisecond conversion in one place.
