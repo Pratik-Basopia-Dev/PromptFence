@@ -1,5 +1,5 @@
 # Go build artifacts
-/bin/
+bin/
 *.out
 # scratch/progress ledger
-/.superpowers/
+.superpowers/

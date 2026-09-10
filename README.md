@@ -1,0 +1,50 @@
+# PromptFence
+
+**Local-first data-loss prevention (DLP) for AI coding workflows.** PromptFence sits
+between a developer's AI tooling (Cursor, Claude Code, Copilot, web LLMs) and the
+external model, and stops **secrets, source code / IP, PII, PCI, and PHI** from leaving
+the machine.
+
+Two commitments drive every design decision:
+
+1. **Local-first** — sensitive content is inspected and enforced *on the developer's
+   machine*. Raw prompt/document bytes never transit a SaaS backend.
+2. **Never silent** — every enforcement action (ALLOW / WARN / REDACT / BLOCK) is
+   visible to the developer, with a reason. Fail-closed for secrets.
+
+## Repository layout
+
+```
+docs/            whole-project architecture & design (the source of truth)
+interception/    S0 — Interception & Enforcement (Go), the implemented data-plane edge
+```
+
+- **[docs/architecture.md](docs/architecture.md)** — the single source of truth for the
+  whole system: service map (S0–S4), the two-stage detection design, worked examples,
+  transport, rule-pack lifecycle, technology choices, and open items.
+- **[interception/](interception/)** — the S0 service, the only component implemented so
+  far. See **[interception/README.md](interception/README.md)** to build and run it.
+
+## Service map (at a glance)
+
+| # | Service | Language | Responsibility | Status |
+|---|---------|----------|----------------|--------|
+| **S0** | Interception & Enforcement | Go | capture AI-bound traffic; apply ALLOW/WARN/REDACT/BLOCK | **implemented** |
+| **S1** | Main Core | Go | policy engine, findings → decision | stubbed (see `interception/engine`) |
+| **S2** | Text Extraction + OCR | C++ | extract text from files/documents | designed |
+| **S3** | Deterministic Engine | C++ | Vectorscan + Kingfisher + validators (structured PII/PCI/secrets) | designed |
+| **S4** | NER Engine | C++ | ONNX Runtime + GLiNER2-PII (fuzzy PII/PHI) | designed |
+
+Only **S0** exists in code today; S1 is a throwaway stub so S0 can be exercised
+end-to-end. S2–S4 are described in [docs/architecture.md](docs/architecture.md).
+
+## Quick start (S0)
+
+```sh
+cd interception
+go test ./...           # run the full suite
+go run ./cmd/demo       # watch one request travel capture → verdict → enforce → forward
+```
+
+See **[interception/README.md](interception/README.md)** for the gateway binary, the
+standalone S1 host, configuration, and the component documentation index.
