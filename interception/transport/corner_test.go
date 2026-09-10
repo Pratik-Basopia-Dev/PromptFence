@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/promptfence/s0/config"
 	"github.com/promptfence/s0/model"
 	pb "github.com/promptfence/s0/proto"
+	"google.golang.org/protobuf/proto"
 )
 
 // errWriter always fails on Write
@@ -1022,5 +1024,439 @@ func TestGRPCAuthInterceptorRightToken(t *testing.T) {
 	// Should succeed
 	if _, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("secret")}); err != nil {
 		t.Fatalf("expected success with correct token: %v", err)
+	}
+}
+
+// ========== Raw UDS helpers for fail-closed error arm testing ==========
+
+// rawServer creates a minimal UDS server with a custom per-connection handler.
+// Returns the unix:// URL for the socket.
+func rawServer(t *testing.T, handler func(net.Conn)) string {
+	t.Helper()
+	sock := filepath.Join(t.TempDir(), "raw.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go handler(c)
+		}
+	}()
+	return "unix://" + sock
+}
+
+// Test newSHMClient readAck error (EOF after hello)
+func TestSHMClientReadAckEOF(t *testing.T) {
+	url := rawServer(t, func(c net.Conn) {
+		readHello(c) // consume hello
+		c.Close()    // hang up before sending ack
+	})
+	cfg := config.SharedMemoryConfig{
+		ControlSocket: url,
+		ArenaPath:     filepath.Join(t.TempDir(), "arena"),
+		Slots:         1,
+		SlotBytes:     1024,
+	}
+	if _, err := newSHMClient(cfg); err == nil {
+		t.Fatal("expected error when readAck hits EOF")
+	}
+}
+
+// Test newSHMClient status != ackOK
+func TestSHMClientHandshakeRejectedVersionMismatch(t *testing.T) {
+	url := rawServer(t, func(c net.Conn) {
+		readHello(c)
+		writeAck(c, ackVersionMismatch, 0, "") // send non-OK status
+	})
+	cfg := config.SharedMemoryConfig{
+		ControlSocket: url,
+		ArenaPath:     filepath.Join(t.TempDir(), "arena"),
+		Slots:         1,
+		SlotBytes:     1024,
+	}
+	if _, err := newSHMClient(cfg); err == nil {
+		t.Fatal("expected error for version mismatch status")
+	}
+}
+
+// Test shm Evaluate readSignal failure mid-call
+func TestSHMClientEvaluateReadSignalEOF(t *testing.T) {
+	arenaPath := filepath.Join(t.TempDir(), "arena")
+	// Create arena so client's openArena succeeds
+	a, err := createArena(arenaPath, 1, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Close()
+
+	url := rawServer(t, func(c net.Conn) {
+		readHello(c)
+		writeAck(c, ackOK, 0, arenaPath) // successful handshake
+		readSignal(c)                    // consume sigRequest
+		c.Close()                        // hang up without reply
+	})
+	cfg := config.SharedMemoryConfig{
+		ControlSocket: url,
+		ArenaPath:     arenaPath,
+		Slots:         1,
+		SlotBytes:     1024,
+	}
+	cli, err := newSHMClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	// Evaluate should fail when readSignal hits EOF
+	if _, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("test")}); err == nil {
+		t.Fatal("expected ErrEvaluate when readSignal fails")
+	}
+}
+
+// Test handle writeAck error after successful auth
+func TestSHMServerHandleWriteAckError(t *testing.T) {
+	cfg := shmTestConfig(t)
+	cfg.AuthTokenEnv = "" // no auth required
+	srv, err := serveSHM(cfg, fakeEval{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	// Dial and do handshake, then close before reading ack
+	network, sockPath, _ := config.ParseAddress(cfg.ControlSocket)
+	conn, err := net.Dial(network, sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Send hello
+	if err := writeHello(conn, ""); err != nil {
+		t.Fatal(err)
+	}
+	// Close immediately - server's writeAck will fail
+	conn.Close()
+	// Handler returns via writeAck error arm (covered)
+}
+
+// Test handle proto.Unmarshal error with raw client
+func TestSHMServerHandleProtoUnmarshalErrorRaw(t *testing.T) {
+	cfg := shmTestConfig(t)
+	cfg.AuthTokenEnv = ""
+	srv, err := serveSHM(cfg, fakeEval{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	// Manual handshake as raw client
+	network, sockPath, _ := config.ParseAddress(cfg.ControlSocket)
+	conn, err := net.Dial(network, sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// Complete handshake
+	if err := writeHello(conn, ""); err != nil {
+		t.Fatal(err)
+	}
+	status, slot, arenaPath, err := readAck(conn)
+	if err != nil || status != ackOK {
+		t.Fatalf("handshake failed: status=%d err=%v", status, err)
+	}
+
+	// Open the arena
+	ar, err := openArena(arenaPath, cfg.Slots, cfg.SlotBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ar.Close()
+
+	// Write garbage proto to the slot
+	if err := ar.writeSlot(slot, []byte{0xff, 0xff, 0xff}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Send request signal
+	if err := writeSignal(conn, sigRequest); err != nil {
+		t.Fatal(err)
+	}
+
+	// Server should unmarshal fail and send sigErr
+	sig, err := readSignal(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sig != sigErr {
+		t.Fatalf("expected sigErr for unmarshal failure, got %d", sig)
+	}
+}
+
+// Test newSHMClient writeHello error after dial
+func TestSHMClientWriteHelloError(t *testing.T) {
+	url := rawServer(t, func(c net.Conn) {
+		c.Close() // close immediately, before client can write hello
+	})
+	cfg := config.SharedMemoryConfig{
+		ControlSocket: url,
+		ArenaPath:     filepath.Join(t.TempDir(), "arena"),
+		Slots:         1,
+		SlotBytes:     1024,
+		DialTimeoutMS: 100,
+	}
+	if _, err := newSHMClient(cfg); err == nil {
+		t.Fatal("expected error when writeHello fails")
+	}
+}
+
+// Test shm Evaluate writeSignal error
+func TestSHMClientEvaluateWriteSignalError(t *testing.T) {
+	arenaPath := filepath.Join(t.TempDir(), "arena")
+	a, err := createArena(arenaPath, 1, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Close()
+
+	connChan := make(chan net.Conn, 1)
+	url := rawServer(t, func(c net.Conn) {
+		readHello(c)
+		writeAck(c, ackOK, 0, arenaPath)
+		connChan <- c
+		// Don't close yet, let test control it
+		select {}
+	})
+	cfg := config.SharedMemoryConfig{
+		ControlSocket: url,
+		ArenaPath:     arenaPath,
+		Slots:         1,
+		SlotBytes:     1024,
+	}
+	cli, err := newSHMClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	// Close the server connection to make writeSignal fail
+	c := <-connChan
+	c.Close()
+
+	// Evaluate should fail at writeSignal
+	if _, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("test")}); err == nil {
+		t.Fatal("expected error when writeSignal fails")
+	}
+}
+
+// Test handle readSlot error with bad length prefix
+func TestSHMServerHandleReadSlotError(t *testing.T) {
+	cfg := shmTestConfig(t)
+	cfg.AuthTokenEnv = ""
+	srv, err := serveSHM(cfg, fakeEval{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	// Manual handshake as raw client
+	network, sockPath, _ := config.ParseAddress(cfg.ControlSocket)
+	conn, err := net.Dial(network, sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// Complete handshake
+	if err := writeHello(conn, ""); err != nil {
+		t.Fatal(err)
+	}
+	status, slot, arenaPath, err := readAck(conn)
+	if err != nil || status != ackOK {
+		t.Fatalf("handshake failed: status=%d err=%v", status, err)
+	}
+
+	// Open the arena
+	ar, err := openArena(arenaPath, cfg.Slots, cfg.SlotBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ar.Close()
+
+	// Write a bad length prefix that exceeds slotBytes
+	offset, err := ar.slotOffset(slot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary.LittleEndian.PutUint32(ar.buf[offset:], uint32(cfg.SlotBytes+1000))
+
+	// Send request signal
+	if err := writeSignal(conn, sigRequest); err != nil {
+		t.Fatal(err)
+	}
+
+	// Server should readSlot fail and send sigErr
+	sig, err := readSignal(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sig != sigErr {
+		t.Fatalf("expected sigErr for readSlot failure, got %d", sig)
+	}
+}
+
+// Test handle eval error path
+func TestSHMServerHandleEvalError(t *testing.T) {
+	cfg := shmTestConfig(t)
+	cfg.AuthTokenEnv = ""
+	srv, err := serveSHM(cfg, errEval{}) // Use errEval which always fails
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	// Manual handshake as raw client
+	network, sockPath, _ := config.ParseAddress(cfg.ControlSocket)
+	conn, err := net.Dial(network, sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// Complete handshake
+	if err := writeHello(conn, ""); err != nil {
+		t.Fatal(err)
+	}
+	status, slot, arenaPath, err := readAck(conn)
+	if err != nil || status != ackOK {
+		t.Fatalf("handshake failed: status=%d err=%v", status, err)
+	}
+
+	// Open the arena
+	ar, err := openArena(arenaPath, cfg.Slots, cfg.SlotBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ar.Close()
+
+	// Write valid proto request
+	reqProto := reqToProto(model.InterceptRequest{Body: []byte("test")})
+	reqBytes, err := proto.Marshal(reqProto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ar.writeSlot(slot, reqBytes); err != nil {
+		t.Fatal(err)
+	}
+
+	// Send request signal
+	if err := writeSignal(conn, sigRequest); err != nil {
+		t.Fatal(err)
+	}
+
+	// Server eval fails, should send sigErr
+	sig, err := readSignal(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sig != sigErr {
+		t.Fatalf("expected sigErr for eval failure, got %d", sig)
+	}
+}
+
+// Test shm Evaluate readSlot error
+func TestSHMClientEvaluateReadSlotError(t *testing.T) {
+	arenaPath := filepath.Join(t.TempDir(), "arena")
+	a, err := createArena(arenaPath, 1, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	url := rawServer(t, func(c net.Conn) {
+		readHello(c)
+		writeAck(c, ackOK, 0, arenaPath)
+		readSignal(c) // consume sigRequest
+		// Corrupt the slot before replying
+		offset, _ := a.slotOffset(0)
+		binary.LittleEndian.PutUint32(a.buf[offset:], uint32(2000)) // length > slotBytes
+		writeSignal(c, sigOK) // lie and say OK
+	})
+	cfg := config.SharedMemoryConfig{
+		ControlSocket: url,
+		ArenaPath:     arenaPath,
+		Slots:         1,
+		SlotBytes:     1024,
+	}
+	cli, err := newSHMClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	// Evaluate should fail at readSlot
+	if _, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("test")}); err == nil {
+		t.Fatal("expected error when readSlot fails")
+	}
+}
+
+// Test NewClient and Serve with SharedMemory mode dispatch
+func TestNewClientSharedMemoryMode(t *testing.T) {
+	cfg := shmTestConfig(t)
+	srv, err := serveSHM(cfg, fakeEval{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	tcfg := config.TransportConfig{
+		Mode:         config.ModeSharedMemory,
+		SharedMemory: cfg,
+	}
+	cli, err := NewClient(tcfg)
+	if err != nil {
+		t.Fatalf("NewClient(shared_memory): %v", err)
+	}
+	defer cli.Close()
+
+	// Verify it works
+	v, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("test")})
+	if err != nil {
+		t.Errorf("Evaluate: %v", err)
+	}
+	if v.Action != model.ActionAllow {
+		t.Errorf("expected Allow, got %v", v.Action)
+	}
+}
+
+func TestServeSharedMemoryMode(t *testing.T) {
+	cfg := shmTestConfig(t)
+	tcfg := config.TransportConfig{
+		Mode:         config.ModeSharedMemory,
+		SharedMemory: cfg,
+	}
+	srv, err := Serve(tcfg, fakeEval{})
+	if err != nil {
+		t.Fatalf("Serve(shared_memory): %v", err)
+	}
+	defer srv.Close()
+
+	cli, err := newSHMClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	v, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("test")})
+	if err != nil {
+		t.Errorf("Evaluate: %v", err)
+	}
+	if v.Action != model.ActionAllow {
+		t.Errorf("expected Allow, got %v", v.Action)
 	}
 }
