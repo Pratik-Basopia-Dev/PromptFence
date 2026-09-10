@@ -674,8 +674,17 @@ func TestSHMServerTrackAfterClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv.Close() // Close the server
-	// track should return false after close (tested internally during acceptLoop)
+	srv.Close()
+
+	// track should return false after close
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	srvTyped := srv.(*shmServer)
+	if srvTyped.track(c1) {
+		t.Fatal("expected track to return false after server closed")
+	}
 }
 
 func TestServeGRPCMode(t *testing.T) {
@@ -1460,3 +1469,119 @@ func TestServeSharedMemoryMode(t *testing.T) {
 		t.Errorf("expected Allow, got %v", v.Action)
 	}
 }
+
+// ========== Final 5 reachable paths to reach 95% ==========
+
+// Test serveGRPC listener error (item 6)
+func TestServeGRPCListenerError(t *testing.T) {
+	gcfg := config.GRPCConfig{
+		Address: "unix:///nonexistent-dir-xyz-12345/s.sock", // parent dir doesn't exist
+	}
+	if _, err := serveGRPC(gcfg, fakeEval{}); err == nil {
+		t.Fatal("expected error when listener cannot bind")
+	}
+}
+
+// Test newGRPCClient TLS-creds error (item 5)
+func TestNewGRPCClientTLSCredsError(t *testing.T) {
+	gcfg := config.GRPCConfig{
+		Address:       "tcp://127.0.0.1:19999",
+		DialTimeoutMS: 100,
+		TLS: config.TLSConfig{
+			Enabled:  true,
+			CAFile:   "/nonexistent/ca.pem",
+			CertFile: "/nonexistent/c.pem",
+			KeyFile:  "/nonexistent/k.pem",
+		},
+	}
+	if _, err := newGRPCClient(gcfg); err == nil {
+		t.Fatal("expected error when TLS creds cannot be loaded")
+	}
+}
+
+// Test shm Evaluate proto.Unmarshal error on corrupted verdict (item 8 - FAIL-CLOSED)
+func TestSHMClientEvaluateProtoUnmarshalErrorOnVerdict(t *testing.T) {
+	arenaPath := filepath.Join(t.TempDir(), "arena")
+	// Create real arena so client openArena succeeds
+	a, err := createArena(arenaPath, 1, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	url := rawServer(t, func(c net.Conn) {
+		readHello(c)
+		writeAck(c, ackOK, 0, arenaPath) // successful handshake
+		readSignal(c)                    // consume sigRequest
+		// Write garbage to response slot
+		if err := a.writeSlot(0, []byte{0xff, 0xff, 0xff}); err != nil {
+			return
+		}
+		writeSignal(c, sigOK) // lie and say OK
+	})
+	cfg := config.SharedMemoryConfig{
+		ControlSocket: url,
+		ArenaPath:     arenaPath,
+		Slots:         1,
+		SlotBytes:     1024,
+	}
+	cli, err := newSHMClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	// Client proto.Unmarshal on corrupted verdict should fail closed
+	if _, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("test")}); err == nil {
+		t.Fatal("expected ErrEvaluate on corrupted verdict (fail-closed)")
+	}
+}
+
+// Test handle writeSlot error on oversized verdict (item 12 - FAIL-CLOSED)
+func TestSHMServerHandleWriteSlotErrorOversizedVerdict(t *testing.T) {
+	cfg := shmTestConfig(t)
+	cfg.SlotBytes = 128 // Very small slot
+	cfg.AuthTokenEnv = ""
+
+	// Evaluator that returns a verdict with large redacted body
+	bigEval := func(context.Context, model.InterceptRequest) (model.Verdict, error) {
+		// Return verdict with large replacement body
+		largeBody := make([]byte, 5000) // Much larger than slotBytes
+		for i := range largeBody {
+			largeBody[i] = 'X'
+		}
+		return model.Verdict{
+			Action: model.ActionRedact,
+			Redactions: []model.Redaction{
+				{Span: model.Span{Offset: 0, Len: 1}, Replacement: largeBody},
+			},
+		}, nil
+	}
+
+	srv, err := serveSHM(cfg, evalFunc(bigEval))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	cli, err := newSHMClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	// Client sends tiny request (fits in slot), but server's verdict is too big
+	// Server's writeSlot fails, sends sigErr - client fails closed
+	if _, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("x")}); err == nil {
+		t.Fatal("expected ErrEvaluate when server verdict too large (fail-closed)")
+	}
+}
+
+// evalFunc wraps a function to satisfy Evaluator interface
+type evalFunc func(context.Context, model.InterceptRequest) (model.Verdict, error)
+
+func (f evalFunc) Evaluate(ctx context.Context, ir model.InterceptRequest) (model.Verdict, error) {
+	return f(ctx, ir)
+}
+
+// Test track() after close (item 10)
