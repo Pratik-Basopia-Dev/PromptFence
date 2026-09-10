@@ -229,3 +229,139 @@ func TestParseAddress(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateGRPCCertWithoutKey(t *testing.T) {
+	body := "gateway:\n  upstream: \"http://127.0.0.1:11434\"\n" +
+		"transport:\n  mode: grpc\n  grpc:\n    address: \"unix:///run/s1.sock\"\n    tls:\n      cert_file: \"/x/c.pem\"\n"
+	if _, err := Load(writeTemp(t, body)); err == nil {
+		t.Fatal("expected error: cert without key")
+	}
+}
+
+func TestValidateShmSlotsMustBePositive(t *testing.T) {
+	body := "gateway:\n  upstream: \"http://127.0.0.1:11434\"\n" +
+		"transport:\n  mode: shared_memory\n  shared_memory:\n    control_socket: \"unix:///t/s.sock\"\n    arena_path: \"/t/a\"\n    slots: 0\n    slot_bytes: 33554432\n"
+	// slots:0 is replaced by default via applyDefaults, so force via direct struct instead:
+	c := Config{Gateway: GatewayConfig{Upstream: "http://x", Listen: "127.0.0.1:1", MaxBodyBytes: 1},
+		Transport: TransportConfig{Mode: ModeSharedMemory, SharedMemory: SharedMemoryConfig{ControlSocket: "unix:///t/s.sock", ArenaPath: "/t/a", Slots: 0, SlotBytes: 1}}}
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected error: slots must be > 0")
+	}
+	_ = body
+}
+
+func TestSharedMemoryDurationAccessors(t *testing.T) {
+	s := SharedMemoryConfig{
+		DialTimeoutMS: 1500,
+		CallTimeoutMS: 3000,
+	}
+	if s.DialTimeout() != 1500*time.Millisecond {
+		t.Errorf("DialTimeout = %v, want 1500ms", s.DialTimeout())
+	}
+	if s.CallTimeout() != 3000*time.Millisecond {
+		t.Errorf("CallTimeout = %v, want 3000ms", s.CallTimeout())
+	}
+	// Test zero case
+	s2 := SharedMemoryConfig{}
+	if s2.DialTimeout() != 0 {
+		t.Errorf("DialTimeout unset = %v, want 0", s2.DialTimeout())
+	}
+	if s2.CallTimeout() != 0 {
+		t.Errorf("CallTimeout unset = %v, want 0", s2.CallTimeout())
+	}
+}
+
+func TestGRPCDurationAccessors(t *testing.T) {
+	g := GRPCConfig{
+		DialTimeoutMS: 2000,
+		CallTimeoutMS: 4000,
+		KeepaliveMS:   1000,
+	}
+	if g.DialTimeout() != 2000*time.Millisecond {
+		t.Errorf("DialTimeout = %v, want 2000ms", g.DialTimeout())
+	}
+	if g.CallTimeout() != 4000*time.Millisecond {
+		t.Errorf("CallTimeout = %v, want 4000ms", g.CallTimeout())
+	}
+	if g.Keepalive() != 1000*time.Millisecond {
+		t.Errorf("Keepalive = %v, want 1000ms", g.Keepalive())
+	}
+	// Test zero case
+	g2 := GRPCConfig{}
+	if g2.DialTimeout() != 0 {
+		t.Errorf("DialTimeout unset = %v, want 0", g2.DialTimeout())
+	}
+	if g2.CallTimeout() != 0 {
+		t.Errorf("CallTimeout unset = %v, want 0", g2.CallTimeout())
+	}
+	if g2.Keepalive() != 0 {
+		t.Errorf("Keepalive unset = %v, want 0", g2.Keepalive())
+	}
+}
+
+func TestValidateShmMissingArenaPath(t *testing.T) {
+	// arena_path is defaulted by applyDefaults, so test via direct struct
+	c := Config{
+		Gateway: GatewayConfig{Upstream: "http://x", Listen: "127.0.0.1:1", MaxBodyBytes: 1},
+		Transport: TransportConfig{
+			Mode: ModeSharedMemory,
+			SharedMemory: SharedMemoryConfig{
+				ControlSocket: "unix:///t/s.sock",
+				ArenaPath:     "", // empty
+				Slots:         1,
+				SlotBytes:     1,
+			},
+		},
+	}
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected error: arena_path required")
+	}
+}
+
+func TestValidateGRPCMissingAddress(t *testing.T) {
+	// grpc address is defaulted by applyDefaults, so test via direct struct
+	c := Config{
+		Gateway: GatewayConfig{Upstream: "http://x", Listen: "127.0.0.1:1", MaxBodyBytes: 1},
+		Transport: TransportConfig{
+			Mode: ModeGRPC,
+			GRPC: GRPCConfig{
+				Address: "", // empty
+			},
+		},
+	}
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected error: grpc address required")
+	}
+}
+
+func TestValidateGRPCInvalidAddressScheme(t *testing.T) {
+	body := "gateway:\n  upstream: \"http://127.0.0.1:11434\"\n" +
+		"transport:\n  mode: grpc\n  grpc:\n    address: \"ftp://invalid\"\n"
+	if _, err := Load(writeTemp(t, body)); err == nil {
+		t.Fatal("expected error: grpc address must be unix or tcp")
+	}
+}
+
+func TestValidateShmControlSocketInvalidScheme(t *testing.T) {
+	body := "gateway:\n  upstream: \"http://127.0.0.1:11434\"\n" +
+		"transport:\n  mode: shared_memory\n  shared_memory:\n    control_socket: \"tcp://127.0.0.1:9\"\n    arena_path: \"/t/a\"\n"
+	if _, err := Load(writeTemp(t, body)); err == nil {
+		t.Fatal("expected error: shm control_socket must be unix")
+	}
+}
+
+func TestValidateGRPCKeyWithoutCert(t *testing.T) {
+	body := "gateway:\n  upstream: \"http://127.0.0.1:11434\"\n" +
+		"transport:\n  mode: grpc\n  grpc:\n    address: \"unix:///run/s1.sock\"\n    tls:\n      key_file: \"/x/k.pem\"\n"
+	if _, err := Load(writeTemp(t, body)); err == nil {
+		t.Fatal("expected error: key without cert")
+	}
+}
+
+func TestValidateGRPCRemoteNoAuth(t *testing.T) {
+	body := "gateway:\n  upstream: \"https://api.openai.com\"\n" +
+		"transport:\n  mode: grpc\n  grpc:\n    address: \"tcp://s1.example.com:8443\"\n    tls:\n      enabled: true\n      ca_file: \"/x/ca.pem\"\n"
+	if _, err := Load(writeTemp(t, body)); err == nil {
+		t.Fatal("expected error: grpc remote requires auth token or mTLS cert")
+	}
+}
