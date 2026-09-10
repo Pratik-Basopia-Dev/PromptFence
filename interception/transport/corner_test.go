@@ -4,14 +4,26 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/promptfence/s0/config"
 	"github.com/promptfence/s0/model"
 	pb "github.com/promptfence/s0/proto"
 )
+
+// errWriter always fails on Write
+type errWriter struct{}
+
+func (errWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+// errReader always fails on Read
+type errReader struct{}
+
+func (errReader) Read([]byte) (int, error) { return 0, io.ErrClosedPipe }
 
 // errEval always fails, exercising the server's sigErr path and client fail-closed.
 type errEval struct{}
@@ -684,5 +696,331 @@ func TestServeGRPCMode(t *testing.T) {
 	defer cli.Close()
 	if _, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("test")}); err != nil {
 		t.Errorf("Evaluate: %v", err)
+	}
+}
+
+// ========== Additional tests to reach >=95% transport coverage ==========
+
+// 1. transport.go NewClient/Serve with unknown mode and grpc mode
+
+func TestNewClientUnknownModeBogus(t *testing.T) {
+	tcfg := config.TransportConfig{Mode: "bogus"}
+	if _, err := NewClient(tcfg); err == nil {
+		t.Fatal("expected error for unknown mode")
+	}
+}
+
+func TestServeUnknownModeBogus(t *testing.T) {
+	tcfg := config.TransportConfig{Mode: "bogus"}
+	if _, err := Serve(tcfg, fakeEval{}); err == nil {
+		t.Fatal("expected error for unknown mode")
+	}
+}
+
+// 2. control.go write-error branches using errWriter
+
+func TestWriteHelloWriteError(t *testing.T) {
+	if err := writeHello(errWriter{}, "token"); err == nil {
+		t.Fatal("expected write error")
+	}
+}
+
+func TestWriteAckWriteError(t *testing.T) {
+	if err := writeAck(errWriter{}, ackOK, 0, "path"); err == nil {
+		t.Fatal("expected write error")
+	}
+}
+
+func TestWriteSignalWriteError(t *testing.T) {
+	if err := writeSignal(errWriter{}, sigOK); err == nil {
+		t.Fatal("expected write error")
+	}
+}
+
+func TestWriteStrWriteError(t *testing.T) {
+	if err := writeStr(errWriter{}, "x"); err == nil {
+		t.Fatal("expected write error")
+	}
+}
+
+func TestWriteStrTooLong(t *testing.T) {
+	var buf bytes.Buffer
+	huge := strings.Repeat("a", maxCtlString+1)
+	if err := writeStr(&buf, huge); err == nil {
+		t.Fatal("expected error for too-long string")
+	}
+}
+
+func TestReadAckTruncatedInput(t *testing.T) {
+	buf := bytes.NewReader([]byte{0x01})
+	if _, _, _, err := readAck(buf); err == nil {
+		t.Fatal("expected error on truncated ack")
+	}
+}
+
+func TestReadAckReadStrFails(t *testing.T) {
+	// 5-byte header succeeds, but readStr fails (length claims 65535 bytes)
+	buf := bytes.NewBuffer([]byte{ackOK, 0, 0, 0, 1, 0xFF, 0xFF})
+	if _, _, _, err := readAck(buf); err == nil {
+		t.Fatal("expected error when readStr fails")
+	}
+}
+
+func TestReadHelloTruncatedInput(t *testing.T) {
+	buf := bytes.NewReader([]byte{0x01})
+	if _, _, err := readHello(buf); err == nil {
+		t.Fatal("expected error on truncated hello")
+	}
+}
+
+func TestReadStrLengthExceedsMax(t *testing.T) {
+	// Length prefix claims maxCtlString+1
+	buf := bytes.NewBuffer([]byte{0xFF, 0xFF}) // 65535 > maxCtlString (4096)
+	if _, err := readStr(buf); err == nil {
+		t.Fatal("expected error for length exceeding maxCtlString")
+	}
+}
+
+// 3. arena.go createArena/openArena/Close error paths
+
+func TestCreateArenaNonexistentDirectory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "does", "not", "exist", "arena")
+	if _, err := createArena(path, 1, 1024); err == nil {
+		t.Fatal("expected error creating arena in nonexistent directory")
+	}
+}
+
+func TestOpenArenaWrongSlotCount(t *testing.T) {
+	cfg := shmTestConfig(t)
+	a, err := createArena(cfg.ArenaPath, 4, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Close()
+	// Open with wrong slot count
+	if _, err := openArena(cfg.ArenaPath, 8, 4096); err == nil {
+		t.Fatal("expected error for slot count mismatch")
+	}
+}
+
+func TestOpenArenaWrongSlotBytes(t *testing.T) {
+	cfg := shmTestConfig(t)
+	a, err := createArena(cfg.ArenaPath, 4, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Close()
+	// Open with wrong slot_bytes
+	if _, err := openArena(cfg.ArenaPath, 4, 8192); err == nil {
+		t.Fatal("expected error for slot_bytes mismatch")
+	}
+}
+
+func TestOpenArenaWrongMagic(t *testing.T) {
+	cfg := shmTestConfig(t)
+	a, err := createArena(cfg.ArenaPath, 1, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Corrupt the magic
+	copy(a.buf[0:4], "XXXX")
+	a.Close()
+	if _, err := openArena(cfg.ArenaPath, 1, 1024); err == nil {
+		t.Fatal("expected error for wrong magic")
+	}
+}
+
+func TestArenaCloseRoundTrip(t *testing.T) {
+	cfg := shmTestConfig(t)
+	a, err := createArena(cfg.ArenaPath, 1, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.writeSlot(0, []byte("test")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.readSlot(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// 4. shm_client.go newSHMClient/Evaluate error paths
+
+func TestSHMClientOpenArenaGeometryMismatchAfterHandshake(t *testing.T) {
+	cfg := shmTestConfig(t)
+	cfg.Slots = 4
+	cfg.SlotBytes = 1 << 20
+	srv, err := serveSHM(cfg, fakeEval{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	// Client config with DIFFERENT SlotBytes (handshake succeeds, openArena fails)
+	clientCfg := cfg
+	clientCfg.SlotBytes = 2 << 20
+	if _, err := newSHMClient(clientCfg); err == nil {
+		t.Fatal("expected error for geometry mismatch after handshake")
+	}
+}
+
+// Context cancellation test removed - hard to test reliably without race conditions
+
+func TestSHMClientEvaluateBodyExceedsSlotBytes(t *testing.T) {
+	cfg := shmTestConfig(t)
+	cfg.SlotBytes = 100 // Small slot
+	srv, err := serveSHM(cfg, fakeEval{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	cli, err := newSHMClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	// Body larger than SlotBytes
+	huge := make([]byte, 200)
+	if _, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: huge}); err == nil {
+		t.Fatal("expected error for oversized body")
+	}
+}
+
+// 5. shm_server.go serveSHM/handle error paths
+
+func TestServeSHMBadControlSocket(t *testing.T) {
+	cfg := shmTestConfig(t)
+	cfg.ControlSocket = "ftp://invalid"
+	if _, err := serveSHM(cfg, fakeEval{}); err == nil {
+		t.Fatal("expected error for bad control socket scheme")
+	}
+}
+
+func TestServeSHMArenaCreateFailure(t *testing.T) {
+	cfg := shmTestConfig(t)
+	cfg.ArenaPath = filepath.Join(t.TempDir(), "does", "not", "exist", "arena")
+	if _, err := serveSHM(cfg, fakeEval{}); err == nil {
+		t.Fatal("expected error when createArena fails")
+	}
+}
+
+func TestSHMServerHandleUnmarshalError(t *testing.T) {
+	cfg := shmTestConfig(t)
+	srv, err := serveSHM(cfg, fakeEval{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	cli, err := newSHMClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	// Directly corrupt the arena slot with garbage
+	srvTyped := srv.(*shmServer)
+	if err := srvTyped.arena.writeSlot(0, []byte{0xff, 0xff, 0xff}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Client tries to use slot 0 - gets its connection
+	cliTyped := cli.(*shmClient)
+	var sc *shmConn
+	select {
+	case sc = <-cliTyped.pool:
+	default:
+		t.Fatal("pool empty")
+	}
+	defer func() { cliTyped.pool <- sc }()
+
+	// Send signal for slot 0 (which has garbage)
+	if err := writeSignal(sc.conn, sigRequest); err != nil {
+		t.Fatal(err)
+	}
+
+	// Server should unmarshal fail and send sigErr
+	sig, err := readSignal(sc.conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sig != sigErr {
+		t.Fatalf("expected sigErr for unmarshal failure, got %d", sig)
+	}
+}
+
+// 6. grpc error paths
+
+func TestGRPCClientBadTLS(t *testing.T) {
+	gcfg := config.GRPCConfig{
+		Address:       "tcp://127.0.0.1:19999",
+		DialTimeoutMS: 100,
+		TLS: config.TLSConfig{
+			Enabled:    true,
+			CAFile:     "/does/not/exist.pem",
+			ServerName: "localhost",
+		},
+	}
+	if _, err := newGRPCClient(gcfg); err == nil {
+		t.Fatal("expected error for bad TLS CA file")
+	}
+}
+
+func TestGRPCServerMissingTLS(t *testing.T) {
+	gcfg := config.GRPCConfig{
+		Address: "tcp://127.0.0.1:19998",
+		TLS: config.TLSConfig{
+			Enabled:  true,
+			CertFile: "/does/not/exist.pem",
+			KeyFile:  "/does/not/exist.key",
+		},
+	}
+	if _, err := serveGRPC(gcfg, fakeEval{}); err == nil {
+		t.Fatal("expected error when TLS cert files missing")
+	}
+}
+
+// Additional tests for higher coverage
+
+func TestOpenArenaFileStat(t *testing.T) {
+	// Create a valid arena but then try to open it - covers the Stat path
+	cfg := shmTestConfig(t)
+	a, err := createArena(cfg.ArenaPath, 1, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Close()
+
+	// Normal open should work (covers Stat success path)
+	a2, err := openArena(cfg.ArenaPath, 1, 1024)
+	if err != nil {
+		t.Fatalf("openArena: %v", err)
+	}
+	a2.Close()
+}
+
+func TestGRPCAuthInterceptorRightToken(t *testing.T) {
+	t.Setenv("PF_GRPC_TOK", "secret")
+	gcfg := config.GRPCConfig{
+		Address:       "unix://" + filepath.Join(t.TempDir(), "s1.sock"),
+		AuthTokenEnv:  "PF_GRPC_TOK",
+		DialTimeoutMS: 1000,
+		CallTimeoutMS: 2000,
+	}
+	srv, err := serveGRPC(gcfg, fakeEval{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	// Client with correct token
+	cli, err := newGRPCClient(gcfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	// Should succeed
+	if _, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("secret")}); err != nil {
+		t.Fatalf("expected success with correct token: %v", err)
 	}
 }
