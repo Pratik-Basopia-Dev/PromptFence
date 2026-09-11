@@ -12,9 +12,12 @@ Invariants S0 upholds everywhere:
 - **Egress-only** — upstream responses stream back to the client untouched.
 - **Fail-closed** — any failure to obtain or apply a verdict refuses the request;
   nothing reaches the AI upstream on an error.
-- **Loopback-only** gateway bind; local TCP transport must be loopback; remote
-  transport requires TLS + authentication.
+- **Loopback-only** gateway bind.
 - **Leak-free** — logs and error bodies never contain prompt/attachment/token content.
+
+S1 runs in a **separate process** (`cmd/s1`), communicating with S0 over a configurable
+transport: **shared_memory** (default; mmap arena + UDS control) or **grpc** (UDS/TCP with
+optional TLS/mTLS). See [Transports](#transports) and [docs/transport.md](docs/transport.md).
 
 ## Package map
 
@@ -23,74 +26,70 @@ Invariants S0 upholds everywhere:
 | [model/](model/) | Provider-agnostic types (`InterceptRequest`, `Verdict`, `Span`, …). No logic. |
 | [normalize/](normalize/) | Parse an Anthropic/OpenAI body into zero-copy text spans + attachment refs. |
 | [enforce/](enforce/) | Pure functions producing bytes: `RewriteBody` (REDACT), `BlockResponse` (BLOCK), `Notice` (WARN). |
-| [wire/](wire/) | Length-prefixed binary framing + a hand-rolled, bounds-checked codec (no reflection, no gRPC). |
-| [transport/](transport/) | The `Verdicter` seam and its `inprocess` / `local` / `remote` implementations. |
-| [config/](config/) | Load + validate `promptfence.yaml`; enforce the loopback/TLS security invariants at startup. |
+| [config/](config/) | Load + validate `promptfence.yaml`; enforce the loopback invariant at startup. |
 | [gateway/](gateway/) | The loopback reverse proxy: capture → normalize → Evaluate → enforce → forward. |
 | [engine/](engine/) | **Throwaway** stub of S1 (fixed rule set) so S0 runs end-to-end. Real detection is a separate component. |
+| [proto/](proto/) | S0↔S1 wire schema (protobuf): `InterceptRequest` + `Verdict`; generated code committed. |
+| [transport/](transport/) | S0↔S1 transport layer: `shared_memory` (mmap arena + UDS) and `grpc` (UDS/TCP + TLS/mTLS). |
 | [internal/logger/](internal/logger/) | The single, common logging module (Zap + Lumberjack). See its [README](internal/logger/README.md). |
-| [cmd/promptfence/](cmd/promptfence/) | The gateway process (graceful shutdown). |
-| [cmd/s1/](cmd/s1/) | Standalone stub-S1 host — exercises the `local`/`remote` transports over a real socket. |
-| [cmd/demo/](cmd/demo/) | Self-contained end-to-end demo of the whole request path in one process. |
+| [cmd/s1/](cmd/s1/) | The S1 host process — serves `engine.Stub` over the configured transport. |
+| [cmd/demo/](cmd/demo/) | Two-process demo: spawns `cmd/s1`, drives the four actions across the transport boundary. |
 
 ## Build, test, run
 
 ```sh
 go build ./...          # compile everything
 go vet ./...            # static checks
-go test ./...           # unit + integration + race + fuzz + security tests
-go test -race ./...     # the concurrency-sensitive packages under the race detector
+go test ./...           # unit + fuzz + security tests
 ```
 
-### The demo — see the whole path in one process
+### The demo — two-process end-to-end
+
+The demo spawns `cmd/s1` as a child process over the `shared_memory` transport and drives
+the four actions (ALLOW / WARN / REDACT / BLOCK) across the real S0↔S1 boundary:
 
 ```sh
 go run ./cmd/demo
 ```
 
-It stands up a fake upstream, wires the real gateway in front of it with the
-`inprocess` transport and the stub engine, then sends four crafted requests that
-each land on a different action (ALLOW / WARN / REDACT / BLOCK) and prints what the
-upstream actually received — proving REDACT scrubs the wire and BLOCK never contacts
-the upstream.
+It stands up a fake upstream, writes a temporary config, spawns the S1 host, builds the
+gateway with the transport client, and prints what the upstream actually received — proving
+REDACT scrubs the wire and BLOCK never contacts the upstream.
 
-### The gateway binary
+### Running S1 and the gateway separately
 
 ```sh
-go run ./cmd/promptfence -config promptfence.yaml
+# Terminal 1 — the S1 host
+go run ./cmd/s1 -config promptfence.yaml
+
+# Terminal 2 — a gateway (or the demo)
+go run ./cmd/demo
 ```
 
-Loads config, wires engine → transport → gateway, serves on the configured loopback
-address, and shuts down gracefully on SIGINT/SIGTERM. Copy
-[promptfence.example.yaml](promptfence.example.yaml) as a starting point.
+`cmd/s1` accepts standard logging flags (`-log-level`, `-log-file`, `-log-format`,
+`-log-max-size-mb`, `-log-max-backups`, `-log-max-age-days`, `-log-compress`).
 
-### The standalone S1 host (for local/remote transport)
+Copy [promptfence.example.yaml](promptfence.example.yaml) as a starting point for a
+real gateway configuration.
 
-```sh
-go run ./cmd/s1 -address unix:///tmp/promptfence-s1.sock
-```
+## Transports
 
-Hosts the stub engine behind the real S0↔S1 wire protocol so the `local` and
-`remote` transport modes can be exercised end-to-end. Point a gateway configured
-with `transport.mode: local` (matching `address`) at it.
+S0↔S1 ships two carriers:
 
-## Logging flags (both binaries)
+- **`shared_memory`** (default) — local-only. Big payload bytes live in a file-backed `mmap`
+  arena; a Unix-domain-socket (UDS) control channel signals readiness. The protocol: PFSM
+  magic + version, connection-owns-slot pool, `Hello→HelloAck` handshake with constant-time
+  auth, one-byte control signals (`sigRequest`/`sigOK`/`sigErr`) per call. Fail-closed:
+  oversized/malformed control frames or corrupted arena lengths drop the connection.
 
-Logging is configured by flags — kept out of `promptfence.yaml` so the log
-destination/rotation can be tuned per invocation:
+- **`grpc`** — protobuf over gRPC. Local via UDS, or **remote** ("over cloud") via TCP + TLS
+  + mTLS/auth-token. Remote requires `tls.enabled=true`, `insecure_skip_verify=false`, and
+  authentication (`auth_token_env` or mTLS `cert_file`/`key_file`). Fail-closed: any RPC
+  error, timeout, or decode failure refuses the request (gateway 502).
 
-| Flag | Default | Meaning |
-|------|---------|---------|
-| `-log-level` | `info` | `debug` \| `info` \| `warn` \| `error` |
-| `-log-file` | `""` (stderr) | log file path; enables Lumberjack rotation |
-| `-log-format` | `json` | `json` (SIEM) or `console` (dev) |
-| `-log-max-size-mb` | `100` | rotate after this many MiB |
-| `-log-max-backups` | `5` | rotated files to keep |
-| `-log-max-age-days` | `30` | days to keep rotated files |
-| `-log-compress` | `true` | gzip rotated files |
-
-`cmd/s1` adds transport flags: `-address`, `-auth-token-env`, `-tls-cert`,
-`-tls-key`, `-tls-client-ca`, `-max-frame-bytes`, `-max-conns`, `-idle-ms`.
+Both modes serialize the same protobuf (`proto/s1.proto`); the difference is the carrier.
+See [docs/transport.md](docs/transport.md) for the full protocol, config validation rules,
+and the fail-closed matrix.
 
 ## Documentation
 
@@ -98,11 +97,11 @@ destination/rotation can be tuned per invocation:
 
 - [docs/interception-enforcement-design.md](docs/interception-enforcement-design.md) — the S0 parent design.
 - [docs/pure-core-normalizer-enforcer-design.md](docs/pure-core-normalizer-enforcer-design.md) — the pure core: data model + normalizer + enforcer.
-- [docs/gateway-transport.md](docs/gateway-transport.md) — the I/O shell: gateway, transport modes, config, fail-closed matrix.
+- [docs/gateway.md](docs/gateway.md) — the I/O shell: gateway request lifecycle, config, fail-closed matrix.
+- [docs/transport.md](docs/transport.md) — S0↔S1 transport: `shared_memory` + `grpc` protocol, config, fail-closed.
 
-**Reference (the "how", code-anchored):**
+**Reference:**
 
-- [docs/wire-protocol.md](docs/wire-protocol.md) — the exact S0↔S1 wire format, byte for byte.
 - [internal/logger/README.md](internal/logger/README.md) — the logging module.
 
 Whole-system architecture (S0–S4) lives at the repo root:

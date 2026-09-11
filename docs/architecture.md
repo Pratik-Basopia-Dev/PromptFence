@@ -465,12 +465,25 @@ sequenceDiagram
 
 ## 9. Transport — configurable
 
-> **Implemented (S0↔S1):** the S0-side transport is built and is authoritative in
-> [gateway-transport.md](../interception/docs/gateway-transport.md). It uses a
-> lean custom wire codec (no gRPC/protobuf dependency) with modes
-> `inprocess | local | remote` (`remote` = TLS/mTLS WAN). The gRPC / shared-memory
-> sketch below remains the forward design for the heavier S1↔S2/S3 document path and
-> is not what S0↔S1 ships today.
+**S0↔S1 (implemented):** S0 and S1 run in **separate processes**, communicating over a
+configurable transport with two carriers:
+
+- **`shared_memory`** (default) — local-only. Payload bytes live in a file-backed `mmap`
+  arena; a Unix-domain-socket (UDS) control channel carries only fixed control frames.
+  Protocol: PFSM magic + version, connection-owns-slot pool, constant-time auth handshake,
+  one-byte signals per call. Sub-millisecond latency; no payload copy across the socket.
+
+- **`grpc`** — protobuf over gRPC. Local via `unix://` UDS, or **remote** via `tcp://` with
+  mandatory TLS/mTLS + authentication. Remote requires `tls.enabled=true`,
+  `insecure_skip_verify=false`, and auth (`auth_token_env` or mTLS cert/key).
+
+Both modes serialize the same protobuf (`proto/s1.proto`); the difference is the carrier.
+Fail-closed: any transport failure (dial, timeout, decode, oversized frame, bad arena
+length) → gateway 502. See [interception/docs/transport.md](../interception/docs/transport.md).
+
+**S1↔S2/S3/S4 (forward design):** the same shared-memory + gRPC pattern will carry
+large extracted documents and detection results between the Go core and the C++ native
+services:
 
 ```yaml
 transport:

@@ -1,6 +1,6 @@
 // Package logger is the project's single, common logging module. Every component
 // logs through this package instead of rolling its own logging — today the
-// gateway and the transport server, and any component added later.
+// gateway, and any component added later.
 //
 // It is built on Uber Zap (fast, allocation-lean, structured) writing through a
 // Lumberjack rotating file. We deliberately delegate the two hard, easy-to-get-

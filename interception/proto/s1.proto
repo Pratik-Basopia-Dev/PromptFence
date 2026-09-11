@@ -1,0 +1,39 @@
+syntax = "proto3";
+package promptfence.s1;
+option go_package = "github.com/promptfence/s0/proto;pb";
+
+message Span { int64 offset = 1; int64 len = 2; }
+
+message AttachmentRef {
+  string name = 1;
+  string mime = 2;
+  string kind = 3;   // inline_base64 | path | external_url | unknown
+  Span   span = 4;
+  string path = 5;
+  string url  = 6;
+}
+
+message InterceptRequest {
+  string id = 1;
+  string source = 2;
+  string target = 3;
+  string endpoint = 4;
+  string host = 5;
+  string path = 6;
+  string model = 7;
+  bytes  body = 8;
+  repeated Span prompt_spans = 9;
+  repeated AttachmentRef attachments = 10;
+}
+
+message Redaction { Span span = 1; bytes replacement = 2; }
+message FindingMeta { string category = 1; string rule = 2; }
+
+message Verdict {
+  string action = 1;   // allow | warn | redact | block
+  string reason = 2;
+  repeated Redaction redactions = 3;
+  repeated FindingMeta findings = 4;
+}
+
+service S1 { rpc Evaluate(InterceptRequest) returns (Verdict); }

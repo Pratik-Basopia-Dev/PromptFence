@@ -1,8 +1,8 @@
 // Command demo walks the entire S0 request path end-to-end, in one process, so a
 // reader can watch a request travel: capture -> normalize -> verdict -> enforce ->
 // forward. It stands up a fake AI upstream, wires the real gateway in front of it
-// with the inprocess transport and the stub engine, then sends four crafted
-// requests that each land on a different enforcement action:
+// with the stub engine, then sends four crafted requests that each land on a
+// different enforcement action:
 //
 //	ALLOW   a benign prompt is forwarded unchanged
 //	WARN    an "internal" mention is forwarded, with a developer notice
@@ -22,10 +22,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"sync"
+	"time"
+
+	"gopkg.in/yaml.v3"
 
 	"github.com/promptfence/s0/config"
-	"github.com/promptfence/s0/engine"
 	"github.com/promptfence/s0/gateway"
 	"github.com/promptfence/s0/transport"
 )
@@ -71,28 +75,48 @@ func run(out io.Writer) error {
 	}))
 	defer upstream.Close()
 
-	// Gateway config: forward to the fake upstream, listen on loopback. The host
-	// is not a known provider, so the gateway treats it as OpenAI-compatible —
-	// hence the OpenAI chat body shape below.
+	// Temp transport config: shared_memory over a temp arena + control socket.
+	dir, err := os.MkdirTemp("", "pf-demo")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	sock := "unix://" + filepath.Join(dir, "ctl.sock")
+	arena := filepath.Join(dir, "arena")
+
 	cfg := config.Config{
-		Gateway: config.GatewayConfig{
-			Listen:       "127.0.0.1:0",
-			Upstream:     upstream.URL,
-			MaxBodyBytes: 1 << 20, // 1 MiB is plenty for the demo bodies
+		Gateway: config.GatewayConfig{Listen: "127.0.0.1:0", Upstream: upstream.URL, MaxBodyBytes: 1 << 20},
+		Transport: config.TransportConfig{
+			Mode: config.ModeSharedMemory,
+			SharedMemory: config.SharedMemoryConfig{
+				ControlSocket: sock, ArenaPath: arena, Slots: 4, SlotBytes: 1 << 20,
+				DialTimeoutMS: 1000, CallTimeoutMS: 2000,
+			},
 		},
-		Transport: config.TransportConfig{Mode: config.ModeInprocess},
 	}
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
 
-	// The transport seam: inprocess mode returns the stub engine directly, so the
-	// gateway calls S1 with no serialization. Swapping Mode to local/remote would
-	// put a socket here without changing a line of gateway code.
-	verdicter, err := transport.New(cfg, engine.NewStub())
-	if err != nil {
-		return fmt.Errorf("build transport: %w", err)
+	// Spawn the real S1 host as a child process using this same config.
+	cfgPath := filepath.Join(dir, "pf.yaml")
+	if err := writeDemoConfig(cfgPath, cfg); err != nil {
+		return err
 	}
+	child, err := startS1(cfgPath)
+	if err != nil {
+		return fmt.Errorf("start s1: %w", err)
+	}
+	defer stopS1(child)
+	if err := waitForSocket(filepath.Join(dir, "ctl.sock"), 5*time.Second); err != nil {
+		return fmt.Errorf("s1 did not come up: %w", err)
+	}
+
+	verdicter, err := transport.NewClient(cfg.Transport)
+	if err != nil {
+		return fmt.Errorf("dial s1: %w", err)
+	}
+	defer verdicter.Close()
 
 	gw, err := gateway.New(cfg.Gateway, verdicter)
 	if err != nil {
@@ -147,4 +171,44 @@ func openAIChatBody(prompt string) []byte {
 		},
 	})
 	return b
+}
+
+func startS1(cfgPath string) (*exec.Cmd, error) {
+	// `go run ./cmd/s1` keeps the demo build-tool-only (no prebuilt binary needed).
+	cmd := exec.Command("go", "run", "github.com/promptfence/s0/cmd/s1", "-config", cfgPath, "-log-level", "error")
+	cmd.Stderr = os.Stderr
+	// Place `go run` and its compiled child in the same process group so stopS1
+	// can reap the grandchild too (platform-specific; see demo_unix.go).
+	setProcAttr(cmd)
+	// Bound any lingering pipe I/O so the test harness never waits 60s.
+	cmd.WaitDelay = 5 * time.Second
+	return cmd, cmd.Start()
+}
+
+func stopS1(cmd *exec.Cmd) {
+	if cmd.Process != nil {
+		// Reap both `go run` and the compiled s1 grandchild it spawned
+		// (process-group kill on unix; plain kill on windows).
+		signalStop(cmd)
+		_ = cmd.Wait() // reap; ignore expected "signal: terminated" error
+	}
+}
+
+func waitForSocket(path string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			return nil
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return fmt.Errorf("socket %s not found within %s", path, timeout)
+}
+
+func writeDemoConfig(path string, c config.Config) error {
+	out, err := yaml.Marshal(c)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, out, 0o600)
 }
