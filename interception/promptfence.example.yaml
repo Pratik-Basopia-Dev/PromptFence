@@ -3,6 +3,12 @@
 # The gateway captures AI-bound traffic on a loopback port, asks the S1 host
 # for a verdict over the configured transport (see the `transport:` block
 # below), and enforces it on the wire.
+#
+# The MITM proxy host (cmd/pfproxy) reuses this same file unchanged — it reads
+# gateway.max_body_bytes and the gateway.*_timeout_ms knobs, and the transport
+# block, exactly as the gateway does. Its own listen ports and CA directory are
+# command-line flags (-listen, -check-listen, -ca-dir), not config keys. See
+# docs/mitm.md.
 
 gateway:
   listen: "127.0.0.1:8787"            # loopback only (validated)

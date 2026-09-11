@@ -89,6 +89,14 @@ flowchart TB
     CFG --> POLICY
 ```
 
+> **Implementation status (S0 capture paths).** All three capture paths are
+> implemented in the `interception/` Go module and share one fail-closed verdict
+> pipeline: the **HTTPS MITM proxy** (`mitm/proxy` + `cmd/pfproxy`, backed by a
+> local root CA in `mitm/ca`), the **CLI shim** (`cmd/pfshim`), and the **IDE
+> client** (`checksvc` + the TypeScript `clients/vscode-ext`). The proxy
+> decrypts only known provider hosts and tunnels all other TLS opaquely. See
+> [interception/docs/mitm.md](../interception/docs/mitm.md).
+
 - Traffic is captured by **S0** and handed to **S1 Core**.
 - **Core routes:** plain-text prompts go straight to detection; only files/documents detour
   through **S2** extraction/OCR.
