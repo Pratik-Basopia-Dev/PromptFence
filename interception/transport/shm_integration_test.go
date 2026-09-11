@@ -120,7 +120,14 @@ func (g *gateEval) Evaluate(_ context.Context, _ model.InterceptRequest) (model.
 // cannot read the timed-out request's stale sigOK / half-written verdict.
 func TestSHMDirtyConnNotRecycled(t *testing.T) {
 	cfg := shmTestConfig(t)
-	cfg.Slots = 2
+	// Slots=1 is deliberate: with a single pooled connection the second request
+	// MUST re-borrow whatever the first (timed-out) call left behind. If the
+	// dirty conn were recycled (the original fail-open bug), the second call
+	// would read the first call's stale sigOK/verdict. With the fix, the dirty
+	// conn is discarded and replaced, so the second call gets its own verdict.
+	// (With Slots>=2 the second call would trivially use an untouched conn and
+	// the test would pass even against the buggy code.)
+	cfg.Slots = 1
 	cfg.CallTimeoutMS = 200
 	cfg.DialTimeoutMS = 5000
 	ev := &gateEval{gate: make(chan struct{})}
