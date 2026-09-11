@@ -5,6 +5,7 @@ package checksvc
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"time"
@@ -67,6 +68,19 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (h *handler) handleCheck(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	id := uuid.New().String()
+
+	// Defense-in-depth (parity with gateway.ServeHTTP): a panic anywhere in the
+	// pipeline must fail closed with a block response, never leak. Log an
+	// error-class only (no body/prompt/secret).
+	defer func() {
+		if rec := recover(); rec != nil {
+			h.log.Error("panic in check handler",
+				zap.String("id", id),
+				zap.String("panic_type", fmt.Sprintf("%T", rec)),
+			)
+			h.respondBlock(w, http.StatusInternalServerError, model.TargetUnknown, "internal error")
+		}
+	}()
 
 	// Parse target from header
 	targetStr := r.Header.Get("X-PromptFence-Target")

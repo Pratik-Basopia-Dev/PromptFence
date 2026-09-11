@@ -1,7 +1,6 @@
 package ca
 
 import (
-	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
@@ -332,36 +331,6 @@ func TestRootPEM_NoPrivateKey(t *testing.T) {
 	}
 	if keyCount != 0 {
 		t.Errorf("RootPEM has %d keys, want 0", keyCount)
-	}
-}
-
-func TestTLSConfig_GetCertificate(t *testing.T) {
-	ca := mustLoadCA(t)
-	config := ca.TLSConfig()
-
-	if config.MinVersion != tls.VersionTLS12 {
-		t.Errorf("MinVersion = %d, want %d", config.MinVersion, tls.VersionTLS12)
-	}
-
-	// Happy path: with ServerName
-	hello := &tls.ClientHelloInfo{
-		ServerName: "tls.test.com",
-	}
-	cert, err := config.GetCertificate(hello)
-	if err != nil {
-		t.Errorf("GetCertificate with ServerName: %v", err)
-	}
-	if cert == nil {
-		t.Error("GetCertificate returned nil cert")
-	}
-
-	// Error path: empty ServerName
-	helloEmpty := &tls.ClientHelloInfo{
-		ServerName: "",
-	}
-	_, err = config.GetCertificate(helloEmpty)
-	if err == nil {
-		t.Error("GetCertificate with empty ServerName should error")
 	}
 }
 
@@ -747,19 +716,6 @@ func TestLoad_PreservesExistingCA(t *testing.T) {
 	// Fingerprints should match (same key)
 	if string(origFingerprint) != string(ca2.root.Leaf.SubjectKeyId) {
 		t.Error("reload changed subject key ID")
-	}
-}
-
-func TestTLSConfig_Properties(t *testing.T) {
-	ca := mustLoadCA(t)
-	config := ca.TLSConfig()
-
-	if config.GetCertificate == nil {
-		t.Error("GetCertificate should not be nil")
-	}
-
-	if config.MinVersion != tls.VersionTLS12 {
-		t.Errorf("MinVersion = %v, want TLS 1.2", config.MinVersion)
 	}
 }
 

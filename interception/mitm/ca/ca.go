@@ -271,19 +271,6 @@ func (c *CA) mintLeaf(host string) (*tls.Certificate, error) {
 	}, nil
 }
 
-// TLSConfig returns a *tls.Config that serves leaf certificates via LeafFor.
-func (c *CA) TLSConfig() *tls.Config {
-	return &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			if hello.ServerName == "" {
-				return nil, errors.New("empty ServerName")
-			}
-			return c.LeafFor(hello.ServerName)
-		},
-	}
-}
-
 // RootPEM returns the PEM-encoded root certificate (no private key).
 func (c *CA) RootPEM() []byte {
 	block := &pem.Block{

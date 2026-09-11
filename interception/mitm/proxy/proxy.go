@@ -19,7 +19,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -135,9 +134,18 @@ func New(c *ca.CA, v transport.Client, opts Options) (*goproxy.ProxyHttpServer, 
 	})
 
 	// Request pipeline for decrypted (MITM'd) requests.
-	p.OnRequest().DoFunc(func(req *http.Request, ctx *goproxy.ProxyCtx) (*http.Request, *http.Response) {
+	p.OnRequest().DoFunc(func(req *http.Request, ctx *goproxy.ProxyCtx) (outReq *http.Request, resp *http.Response) {
+		// Defense-in-depth (parity with gateway.ServeHTTP): a panic anywhere in
+		// the verdict pipeline must fail closed, never forward. Log an error-class
+		// only (no body/prompt/secret).
+		defer func() {
+			if rec := recover(); rec != nil {
+				log.Error("proxy: panic in request pipeline", zap.String("panic_type", fmt.Sprintf("%T", rec)))
+				outReq, resp = req, refuse(req, http.StatusBadGateway, "internal error")
+			}
+		}()
+
 		start := time.Now()
-		id := uuid.NewString()
 		host := hostWithoutPort(req.URL.Hostname())
 		target := normalize.DetectTarget(host)
 
@@ -146,6 +154,8 @@ func New(c *ca.CA, v transport.Client, opts Options) (*goproxy.ProxyHttpServer, 
 		if target == model.TargetUnknown || req.Body == nil || !methodHasBody(req.Method) {
 			return req, nil
 		}
+
+		id := uuid.NewString()
 
 		// Read the body bounded. LimitReader(+1) lets us detect over-limit
 		// without trusting Content-Length.
@@ -206,7 +216,9 @@ func New(c *ca.CA, v transport.Client, opts Options) (*goproxy.ProxyHttpServer, 
 			rewritten := buf.Bytes()
 			req.Body = io.NopCloser(bytes.NewReader(rewritten))
 			req.ContentLength = int64(len(rewritten))
-			req.Header.Set("Content-Length", strconv.Itoa(len(rewritten)))
+			// net/http derives the Content-Length header from ContentLength;
+			// deleting any stale header avoids CL/TE ambiguity (gateway idiom).
+			req.Header.Del("Content-Length")
 			ctx.UserData = enforce.Notice(verdict)
 			return req, nil
 
@@ -251,12 +263,16 @@ func refuse(req *http.Request, status int, msg string) *http.Response {
 	return resp
 }
 
-// hostWithoutPort strips a trailing :port if present and lowercases the host.
+// hostWithoutPort strips a trailing :port if present, lowercases the host, and
+// strips any trailing dot(s). A trailing dot marks a fully-qualified domain name
+// (e.g. "api.openai.com.") that resolves to the same server as the dotless form,
+// so it must not escape provider detection and get tunneled uninspected.
 func hostWithoutPort(host string) string {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	return strings.ToLower(host)
+	host = strings.ToLower(host)
+	return strings.TrimRight(host, ".")
 }
 
 // methodHasBody reports whether the HTTP method semantically carries a request

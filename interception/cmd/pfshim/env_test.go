@@ -12,7 +12,7 @@ func TestBuildEnv(t *testing.T) {
 		caCert := "/path/to/ca-cert.pem"
 		noProxy := ""
 
-		env := buildEnv(base, proxy, caCert, noProxy)
+		env, _ := buildEnv(base, proxy, caCert, noProxy)
 
 		want := map[string]string{
 			"PATH":                 "/usr/bin",
@@ -48,7 +48,7 @@ func TestBuildEnv(t *testing.T) {
 		proxy := "localhost:9090"
 		caCert := "/new/ca-cert.pem"
 
-		env := buildEnv(base, proxy, caCert, "")
+		env, _ := buildEnv(base, proxy, caCert, "")
 
 		// Count occurrences of each key
 		counts := make(map[string]int)
@@ -79,7 +79,7 @@ func TestBuildEnv(t *testing.T) {
 		proxy := "127.0.0.1:8080"
 		caCert := ""
 
-		env := buildEnv(base, proxy, caCert, "")
+		env, _ := buildEnv(base, proxy, caCert, "")
 
 		got := envToMap(env)
 		caVars := []string{
@@ -107,7 +107,7 @@ func TestBuildEnv(t *testing.T) {
 		caCert := ""
 		noProxy := "example.com,internal.local"
 
-		env := buildEnv(base, proxy, caCert, noProxy)
+		env, _ := buildEnv(base, proxy, caCert, noProxy)
 
 		got := envToMap(env)
 		// Should contain both old and new values
@@ -124,7 +124,7 @@ func TestBuildEnv(t *testing.T) {
 		base := []string{}
 		proxy := "127.0.0.1:8080"
 
-		env := buildEnv(base, proxy, "", "")
+		env, _ := buildEnv(base, proxy, "", "")
 
 		got := envToMap(env)
 		if got["HTTP_PROXY"] != "http://127.0.0.1:8080" {
@@ -136,7 +136,7 @@ func TestBuildEnv(t *testing.T) {
 		base := []string{}
 		proxy := "http://proxy.example.com:3128"
 
-		env := buildEnv(base, proxy, "", "")
+		env, _ := buildEnv(base, proxy, "", "")
 
 		got := envToMap(env)
 		if got["HTTP_PROXY"] != "http://proxy.example.com:3128" {
@@ -149,7 +149,7 @@ func TestBuildEnv(t *testing.T) {
 		proxy := "127.0.0.1:8080"
 		noProxy := "localhost,.local"
 
-		env := buildEnv(base, proxy, "", noProxy)
+		env, _ := buildEnv(base, proxy, "", noProxy)
 
 		got := envToMap(env)
 		if got["NO_PROXY"] != "localhost,.local" {
@@ -164,7 +164,7 @@ func TestBuildEnv(t *testing.T) {
 func TestBuildEnvEdgeCases(t *testing.T) {
 	t.Run("handles base env with no equals sign", func(t *testing.T) {
 		base := []string{"INVALID", "PATH=/usr/bin"}
-		env := buildEnv(base, "127.0.0.1:8080", "", "")
+		env, _ := buildEnv(base, "127.0.0.1:8080", "", "")
 
 		// Should still work, just skips the invalid entry
 		got := envToMap(env)
@@ -175,7 +175,7 @@ func TestBuildEnvEdgeCases(t *testing.T) {
 
 	t.Run("handles equals in value", func(t *testing.T) {
 		base := []string{"PATH=/usr/bin:/usr/local/bin", "VAR=key=value"}
-		env := buildEnv(base, "127.0.0.1:8080", "", "")
+		env, _ := buildEnv(base, "127.0.0.1:8080", "", "")
 
 		got := envToMap(env)
 		if got["VAR"] != "key=value" {
@@ -187,7 +187,7 @@ func TestBuildEnvEdgeCases(t *testing.T) {
 		base := []string{}
 		proxy := "https://secure-proxy.example.com:8443"
 
-		env := buildEnv(base, proxy, "", "")
+		env, _ := buildEnv(base, proxy, "", "")
 
 		got := envToMap(env)
 		if got["HTTP_PROXY"] != "https://secure-proxy.example.com:8443" {
@@ -196,7 +196,7 @@ func TestBuildEnvEdgeCases(t *testing.T) {
 	})
 
 	t.Run("empty base env", func(t *testing.T) {
-		env := buildEnv([]string{}, "127.0.0.1:8080", "/ca.pem", "")
+		env, _ := buildEnv([]string{}, "127.0.0.1:8080", "/ca.pem", "")
 
 		got := envToMap(env)
 		if got["HTTP_PROXY"] != "http://127.0.0.1:8080" {
@@ -211,7 +211,7 @@ func TestBuildEnvEdgeCases(t *testing.T) {
 		base := []string{"NO_PROXY="}
 		noProxy := "localhost"
 
-		env := buildEnv(base, "127.0.0.1:8080", "", noProxy)
+		env, _ := buildEnv(base, "127.0.0.1:8080", "", noProxy)
 
 		got := envToMap(env)
 		// Empty existing + new should result in ",localhost"
@@ -224,7 +224,7 @@ func TestBuildEnvEdgeCases(t *testing.T) {
 		base := []string{}
 		caCert := "/path/to/ca-cert.pem"
 
-		env := buildEnv(base, "127.0.0.1:8080", caCert, "")
+		env, _ := buildEnv(base, "127.0.0.1:8080", caCert, "")
 
 		got := envToMap(env)
 		caVars := []string{
@@ -245,7 +245,7 @@ func TestBuildEnvEdgeCases(t *testing.T) {
 		base := []string{}
 		proxy := "proxy.example.com:8888"
 
-		env := buildEnv(base, proxy, "", "")
+		env, _ := buildEnv(base, proxy, "", "")
 
 		got := envToMap(env)
 		expectedVal := "http://proxy.example.com:8888"
@@ -254,6 +254,55 @@ func TestBuildEnvEdgeCases(t *testing.T) {
 			if got[varName] != expectedVal {
 				t.Errorf("%s = %q, want %q", varName, got[varName], expectedVal)
 			}
+		}
+	})
+}
+
+func TestBuildEnvFiltersNoProxy(t *testing.T) {
+	t.Run("strips inherited provider host, keeps others", func(t *testing.T) {
+		base := []string{"NO_PROXY=api.openai.com,localhost"}
+		env, stripped := buildEnv(base, "127.0.0.1:8080", "", "")
+
+		got := envToMap(env)
+		if strings.Contains(got["NO_PROXY"], "api.openai.com") {
+			t.Errorf("NO_PROXY must not contain provider host, got %q", got["NO_PROXY"])
+		}
+		if !strings.Contains(got["NO_PROXY"], "localhost") {
+			t.Errorf("NO_PROXY should keep localhost, got %q", got["NO_PROXY"])
+		}
+		if got["no_proxy"] != got["NO_PROXY"] {
+			t.Errorf("no_proxy %q != NO_PROXY %q", got["no_proxy"], got["NO_PROXY"])
+		}
+		if len(stripped) != 1 || stripped[0] != "api.openai.com" {
+			t.Errorf("stripped = %v, want [api.openai.com]", stripped)
+		}
+	})
+
+	t.Run("strips wildcard", func(t *testing.T) {
+		base := []string{"NO_PROXY=*"}
+		env, stripped := buildEnv(base, "127.0.0.1:8080", "", "")
+
+		got := envToMap(env)
+		if strings.Contains(got["NO_PROXY"], "*") {
+			t.Errorf("NO_PROXY must not contain '*', got %q", got["NO_PROXY"])
+		}
+		if len(stripped) != 1 || stripped[0] != "*" {
+			t.Errorf("stripped = %v, want [*]", stripped)
+		}
+	})
+
+	t.Run("no-proxy flag cannot reintroduce provider host", func(t *testing.T) {
+		env, stripped := buildEnv([]string{}, "127.0.0.1:8080", "", "api.openai.com,corp.internal")
+
+		got := envToMap(env)
+		if strings.Contains(got["NO_PROXY"], "api.openai.com") {
+			t.Errorf("flag must not reintroduce provider host, got %q", got["NO_PROXY"])
+		}
+		if !strings.Contains(got["NO_PROXY"], "corp.internal") {
+			t.Errorf("NO_PROXY should keep corp.internal, got %q", got["NO_PROXY"])
+		}
+		if len(stripped) != 1 || stripped[0] != "api.openai.com" {
+			t.Errorf("stripped = %v, want [api.openai.com]", stripped)
 		}
 	})
 }

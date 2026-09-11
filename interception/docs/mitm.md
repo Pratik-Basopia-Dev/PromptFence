@@ -63,6 +63,16 @@ Install it where your clients look for trust roots:
   automatically (see §3): `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`,
   `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`.
 
+> **Note — the replace-style CA env vars fail closed for non-provider HTTPS.**
+> `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, and `CURL_CA_BUNDLE` *replace* the
+> child's entire trust store with only the PromptFence CA, so a tool relying on
+> them can no longer verify any HTTPS host we do **not** MITM (its handshake
+> fails closed). This is safe but restrictive: for mixed workloads, prefer
+> installing the CA into the **system store** (see above) or point these vars at
+> a *combined* bundle that appends the PromptFence CA to the system roots.
+> `NODE_EXTRA_CA_CERTS` and `GIT_SSL_CAINFO` are additive and do not have this
+> effect.
+
 ---
 
 ## 2. HTTPS MITM proxy ([`cmd/pfproxy`](../cmd/pfproxy/))
@@ -100,7 +110,7 @@ memory off the hot path for traffic S0 does not care about.
 |---------|--------------|
 | ALLOW | Forward the original body unchanged |
 | WARN | Forward + `X-PromptFence-Notice` header (sanitized) |
-| REDACT | Rewrite the body via `enforce.RewriteBody`, fix `Content-Length`, forward + notice |
+| REDACT | Rewrite the body via `enforce.RewriteBody`, reset `ContentLength` (net/http re-derives the header), forward + notice |
 | BLOCK | Return `403` + `X-PromptFence-Blocked: 1`; **never contacts the upstream** |
 | any error | Refuse (`400`/`413`/`502`) + `X-PromptFence-Blocked: 1`; never forwards |
 
@@ -128,6 +138,13 @@ go run ./cmd/pfshim -proxy 127.0.0.1:8080 -ca-cert ~/.config/promptfence/ca/ca-c
 (path to trust; when set, the CA env vars in §1 are exported), `-no-proxy`
 (merged with any existing `NO_PROXY`). Everything after `--` is the child
 command and its arguments, run verbatim.
+
+> **Note — NO_PROXY cannot silently disable interception.** After merging the
+> inherited `NO_PROXY` with `-no-proxy`, the shim **strips** any `*` and any
+> entry that resolves to a known provider host (`normalize.DetectTarget != Unknown`)
+> from the final value it hands the child, printing one line to stderr when it
+> does. A pre-existing `NO_PROXY=api.openai.com` (or `*`) therefore cannot make
+> the child bypass the proxy for exactly the hosts S0 must inspect.
 
 **Cross-platform exec:** on Unix the shim uses `syscall.Exec` (the child *becomes*
 the shim's PID — signals and exit codes are the child's directly). On Windows,

@@ -483,6 +483,64 @@ func TestNewValidatesArgs(t *testing.T) {
 	}
 }
 
+func TestTrailingDotHostIsInspected(t *testing.T) {
+	// An absolute FQDN with a trailing dot (and mixed case) resolves to the same
+	// provider server; it must be MITM'd and evaluated, not tunneled uninspected.
+	for _, urlStr := range []string{
+		"https://api.openai.com./v1/chat/completions",
+		"https://API.OpenAI.Com./v1/chat/completions",
+	} {
+		verd := &fakeVerdicter{verdict: model.Verdict{Action: model.ActionAllow}}
+		h := newHarness(t, verd, Options{})
+
+		resp := post(t, h.client(t), urlStr, openaiBody("hi"))
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+
+		if verd.count() == 0 {
+			t.Fatalf("%s: verdicter NOT called; trailing-dot host escaped inspection", urlStr)
+		}
+		if h.up.hitCount() != 1 {
+			t.Fatalf("%s: upstream hits = %d, want 1", urlStr, h.up.hitCount())
+		}
+	}
+}
+
+func TestHostWithoutPortTrailingDot(t *testing.T) {
+	cases := map[string]string{
+		"api.openai.com.":       "api.openai.com",
+		"API.OpenAI.Com.:443":   "api.openai.com",
+		"api.openai.com...":     "api.openai.com",
+		"api.openai.com":        "api.openai.com",
+		"example.com.:8443":     "example.com",
+	}
+	for in, want := range cases {
+		if got := hostWithoutPort(in); got != want {
+			t.Errorf("hostWithoutPort(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestPanicInPipelineFailsClosed(t *testing.T) {
+	verd := &fakeVerdicter{fn: func(model.InterceptRequest) (model.Verdict, error) {
+		panic("boom in verdicter")
+	}}
+	h := newHarness(t, verd, Options{})
+
+	resp := post(t, h.client(t), openaiURL, openaiBody("hi"))
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502 on panic", resp.StatusCode)
+	}
+	if resp.Header.Get(blockedHeader) != "1" {
+		t.Fatalf("missing %s header on panic refusal", blockedHeader)
+	}
+	if h.up.hitCount() != 0 {
+		t.Fatalf("upstream hit despite panic: %d", h.up.hitCount())
+	}
+}
+
 func TestSanitizeHeaderValue(t *testing.T) {
 	if got := sanitizeHeaderValue("ab\x00c\x7fd\ne"); got != "abcde" {
 		t.Fatalf("sanitize = %q, want abcde", got)

@@ -91,7 +91,7 @@ async function checkAndRender(text: string) {
   );
 
   // Render UX
-  const ux = renderVerdict(verdict, text);
+  const ux = renderVerdict(verdict);
 
   switch (ux.severity) {
     case "ok":
@@ -100,23 +100,9 @@ async function checkAndRender(text: string) {
       break;
 
     case "warn":
+      // warn covers both WARN and REDACT verdicts (advisory only; real
+      // redaction is enforced at the proxy egress path).
       vscode.window.showWarningMessage(`PromptFence: ${ux.message}`);
-      break;
-
-    case "info":
-      // For redact: offer to copy redacted text
-      if (ux.redactedText) {
-        const action = await vscode.window.showInformationMessage(
-          `PromptFence: ${ux.message}`,
-          "Copy Redacted"
-        );
-        if (action === "Copy Redacted") {
-          await vscode.env.clipboard.writeText(ux.redactedText);
-          vscode.window.showInformationMessage("Redacted text copied to clipboard");
-        }
-      } else {
-        vscode.window.showInformationMessage(`PromptFence: ${ux.message}`);
-      }
       break;
 
     case "error":

@@ -4,11 +4,17 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/promptfence/s0/model"
+	"github.com/promptfence/s0/normalize"
 )
 
 // buildEnv constructs the child environment by setting proxy and CA trust variables.
-// It overrides any pre-existing keys exactly once (no duplicates).
-func buildEnv(base []string, proxyURL, caCert, noProxy string) []string {
+// It overrides any pre-existing keys exactly once (no duplicates). It also returns
+// the list of NO_PROXY entries it stripped (known provider hosts or "*") so the
+// caller can warn; interception must not be silently disabled via an inherited or
+// user-supplied NO_PROXY.
+func buildEnv(base []string, proxyURL, caCert, noProxy string) ([]string, []string) {
 	// Parse base env into a map for easy override
 	env := make(map[string]string)
 	for _, pair := range base {
@@ -30,22 +36,21 @@ func buildEnv(base []string, proxyURL, caCert, noProxy string) []string {
 	env["http_proxy"] = proxyVal
 	env["https_proxy"] = proxyVal
 
-	// Handle NO_PROXY: merge with existing value
+	// Handle NO_PROXY: merge existing + requested, then FILTER so a provider host
+	// or "*" can never disable interception for the hosts we must inspect.
 	existingNoProxy := env["NO_PROXY"]
-	if existingNoProxy != "" && noProxy != "" {
-		env["NO_PROXY"] = existingNoProxy + "," + noProxy
-		env["no_proxy"] = existingNoProxy + "," + noProxy
-	} else if noProxy != "" {
-		env["NO_PROXY"] = noProxy
-		env["no_proxy"] = noProxy
-	} else if existingNoProxy != "" {
-		// Keep existing
-		env["no_proxy"] = existingNoProxy
-	} else {
-		// Set empty
-		env["NO_PROXY"] = ""
-		env["no_proxy"] = ""
+	var merged string
+	switch {
+	case existingNoProxy != "" && noProxy != "":
+		merged = existingNoProxy + "," + noProxy
+	case noProxy != "":
+		merged = noProxy
+	default:
+		merged = existingNoProxy
 	}
+	filtered, stripped := filterNoProxy(merged)
+	env["NO_PROXY"] = filtered
+	env["no_proxy"] = filtered
 
 	// Set CA trust vars only if caCert is non-empty
 	if caCert != "" {
@@ -62,7 +67,30 @@ func buildEnv(base []string, proxyURL, caCert, noProxy string) []string {
 		result = append(result, k+"="+v)
 	}
 
-	return result
+	return result, stripped
+}
+
+// filterNoProxy drops any NO_PROXY entry that is "*" or that resolves to a known
+// provider host, so an inherited or user-supplied NO_PROXY cannot silently
+// disable interception. It returns the surviving comma-joined value and the list
+// of stripped entries (for logging).
+func filterNoProxy(noProxy string) (string, []string) {
+	if noProxy == "" {
+		return "", nil
+	}
+	var kept, stripped []string
+	for _, raw := range strings.Split(noProxy, ",") {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		if entry == "*" || normalize.DetectTarget(entry) != model.TargetUnknown {
+			stripped = append(stripped, entry)
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	return strings.Join(kept, ","), stripped
 }
 
 // defaultCADir returns the OS-appropriate default directory for CA storage.

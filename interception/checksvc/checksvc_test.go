@@ -281,6 +281,46 @@ func TestCheckService_EvaluateError(t *testing.T) {
 	}
 }
 
+// panicClient panics inside Evaluate to exercise the handler's recover.
+type panicClient struct{}
+
+func (panicClient) Evaluate(context.Context, model.InterceptRequest) (model.Verdict, error) {
+	panic("boom in evaluate")
+}
+func (panicClient) Close() error { return nil }
+
+func TestCheckService_PanicFailsClosed(t *testing.T) {
+	const sentinel = "SECRET_PROMPT_CONTENT_PANIC"
+	handler := New(panicClient{}, Options{Logger: logger.Nop()})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	body := `{"model":"gpt-4","messages":[{"role":"user","content":"` + sentinel + `"}]}`
+	req, _ := http.NewRequest("POST", srv.URL+"/v1/promptfence/check", strings.NewReader(body))
+	req.Header.Set("X-PromptFence-Target", "openai")
+
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusInternalServerError)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	if strings.Contains(string(raw), sentinel) {
+		t.Fatalf("panic response leaked prompt content")
+	}
+	var result response
+	if err := json.Unmarshal(raw, &result); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if result.Action != "block" {
+		t.Errorf("action = %q, want %q", result.Action, "block")
+	}
+}
+
 func TestCheckService_NoPromptLeak(t *testing.T) {
 	const sentinel = "SECRET_PROMPT_CONTENT_12345"
 

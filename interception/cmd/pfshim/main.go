@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 type config struct {
@@ -28,7 +29,11 @@ func run(args []string) error {
 	}
 
 	// Build child environment
-	env := buildEnv(os.Environ(), cfg.proxy, cfg.caCert, cfg.noProxy)
+	env, stripped := buildEnv(os.Environ(), cfg.proxy, cfg.caCert, cfg.noProxy)
+	if len(stripped) > 0 {
+		fmt.Fprintf(os.Stderr, "pfshim: stripped %d NO_PROXY entr(y/ies) that would disable interception: %s\n",
+			len(stripped), strings.Join(stripped, ","))
+	}
 
 	// Execute child
 	return execChild(childArgv, env)
