@@ -25,7 +25,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
-	"syscall"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -179,8 +178,8 @@ func startS1(cfgPath string) (*exec.Cmd, error) {
 	cmd := exec.Command("go", "run", "github.com/promptfence/s0/cmd/s1", "-config", cfgPath, "-log-level", "error")
 	cmd.Stderr = os.Stderr
 	// Place `go run` and its compiled child in the same process group so stopS1
-	// can kill both with a single negative-pid signal (reaps the grandchild).
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// can reap the grandchild too (platform-specific; see demo_unix.go).
+	setProcAttr(cmd)
 	// Bound any lingering pipe I/O so the test harness never waits 60s.
 	cmd.WaitDelay = 5 * time.Second
 	return cmd, cmd.Start()
@@ -188,9 +187,9 @@ func startS1(cfgPath string) (*exec.Cmd, error) {
 
 func stopS1(cmd *exec.Cmd) {
 	if cmd.Process != nil {
-		// Kill the entire process group (negative pid) to reap both `go run` and
-		// the compiled s1 grandchild it spawned, preventing orphaned pipes.
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		// Reap both `go run` and the compiled s1 grandchild it spawned
+		// (process-group kill on unix; plain kill on windows).
+		signalStop(cmd)
 		_ = cmd.Wait() // reap; ignore expected "signal: terminated" error
 	}
 }
