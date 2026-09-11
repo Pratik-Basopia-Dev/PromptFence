@@ -1,0 +1,287 @@
+// Package proxy wires an elazarl/goproxy MITM forward proxy to the S0 verdict
+// pipeline. It decrypts TLS only for known provider hosts, runs the same
+// read -> normalize -> evaluate -> enforce steps the gateway performs, and
+// forwards to the real upstream on ALLOW/WARN/REDACT.
+//
+// Invariants (identical to the gateway):
+//   - Fail-closed: every error path refuses and never forwards.
+//   - Egress-only: the upstream response streams back untouched.
+//   - Leak-free: logs and refusal bodies never contain prompt/secret/body content.
+//   - Privacy: only known provider hosts are MITM-decrypted; all other CONNECTs
+//     are tunneled as opaque TCP (no decryption of unrelated TLS).
+package proxy
+
+import (
+	"bytes"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/elazarl/goproxy"
+	"github.com/google/uuid"
+	"github.com/promptfence/s0/enforce"
+	"github.com/promptfence/s0/internal/logger"
+	"github.com/promptfence/s0/mitm/ca"
+	"github.com/promptfence/s0/model"
+	"github.com/promptfence/s0/normalize"
+	"github.com/promptfence/s0/transport"
+	"go.uber.org/zap"
+)
+
+const (
+	// noticeHeader carries the developer-facing WARN/REDACT message.
+	noticeHeader = "X-PromptFence-Notice"
+	// blockedHeader marks any PromptFence-originated refusal.
+	blockedHeader = "X-PromptFence-Blocked"
+	// maxNoticeLen bounds the notice header so a hostile S1 Reason cannot bloat it.
+	maxNoticeLen = 256
+	// defaultMaxBodyBytes mirrors the gateway/config default (8 MiB).
+	defaultMaxBodyBytes = 8 << 20
+)
+
+// gateway-mirrored upstream timeout defaults (config.defaultUp*).
+const (
+	defaultDialTimeout           = 5 * time.Second
+	defaultResponseHeaderTimeout = 30 * time.Second
+	defaultTLSHandshakeTimeout   = 10 * time.Second
+)
+
+// Options customizes the proxy. Zero values select safe defaults.
+type Options struct {
+	MaxBodyBytes                  int64
+	Logger                        *logger.Logger
+	UpstreamDialTimeout           time.Duration
+	UpstreamResponseHeaderTimeout time.Duration
+	UpstreamTLSHandshakeTimeout   time.Duration
+}
+
+// New builds a goproxy MITM server bound to the S0 verdict pipeline. c mints
+// per-host leaf certs; v (a transport.Client) supplies verdicts. New owns
+// neither lifecycle.
+func New(c *ca.CA, v transport.Client, opts Options) (*goproxy.ProxyHttpServer, error) {
+	if c == nil {
+		return nil, fmt.Errorf("proxy: nil CA")
+	}
+	if v == nil {
+		return nil, fmt.Errorf("proxy: nil verdicter")
+	}
+
+	maxBody := opts.MaxBodyBytes
+	if maxBody <= 0 {
+		maxBody = defaultMaxBodyBytes
+	}
+	log := opts.Logger
+	if log == nil {
+		log = logger.Nop()
+	}
+	dialTimeout := opts.UpstreamDialTimeout
+	if dialTimeout <= 0 {
+		dialTimeout = defaultDialTimeout
+	}
+	respHeaderTimeout := opts.UpstreamResponseHeaderTimeout
+	if respHeaderTimeout <= 0 {
+		respHeaderTimeout = defaultResponseHeaderTimeout
+	}
+	tlsTimeout := opts.UpstreamTLSHandshakeTimeout
+	if tlsTimeout <= 0 {
+		tlsTimeout = defaultTLSHandshakeTimeout
+	}
+
+	p := goproxy.NewProxyHttpServer()
+	p.Verbose = false
+
+	// Upstream transport: bounded connection setup, no overall timeout so long
+	// streaming (SSE) responses are not truncated. Proxy=nil (we ARE the proxy);
+	// ForceAttemptHTTP2=false keeps request bodies replayable/simple.
+	p.Tr = &http.Transport{
+		Proxy: nil,
+		DialContext: (&net.Dialer{
+			Timeout:   dialTimeout,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   tlsTimeout,
+		ResponseHeaderTimeout: respHeaderTimeout,
+		IdleConnTimeout:       90 * time.Second,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   10,
+		ForceAttemptHTTP2:     false,
+	}
+
+	// tlsFor pre-mints a leaf for the CONNECT host so the MITM TLS handshake with
+	// the client presents a cert our CA signs.
+	tlsFor := func(host string, _ *goproxy.ProxyCtx) (*tls.Config, error) {
+		leaf, err := c.LeafFor(hostWithoutPort(host))
+		if err != nil {
+			return nil, err
+		}
+		return &tls.Config{
+			Certificates: []tls.Certificate{*leaf},
+			MinVersion:   tls.VersionTLS12,
+		}, nil
+	}
+
+	// CONNECT: MITM only known provider hosts; tunnel everything else opaquely.
+	p.OnRequest().HandleConnectFunc(func(host string, ctx *goproxy.ProxyCtx) (*goproxy.ConnectAction, string) {
+		if normalize.DetectTarget(hostWithoutPort(host)) != model.TargetUnknown {
+			return &goproxy.ConnectAction{Action: goproxy.ConnectMitm, TLSConfig: tlsFor}, host
+		}
+		return goproxy.OkConnect, host
+	})
+
+	// Request pipeline for decrypted (MITM'd) requests.
+	p.OnRequest().DoFunc(func(req *http.Request, ctx *goproxy.ProxyCtx) (*http.Request, *http.Response) {
+		start := time.Now()
+		id := uuid.NewString()
+		host := hostWithoutPort(req.URL.Hostname())
+		target := normalize.DetectTarget(host)
+
+		// Passthrough anything we cannot/should not inspect: unknown provider,
+		// or a request that carries no body. Read nothing.
+		if target == model.TargetUnknown || req.Body == nil || !methodHasBody(req.Method) {
+			return req, nil
+		}
+
+		// Read the body bounded. LimitReader(+1) lets us detect over-limit
+		// without trusting Content-Length.
+		limited := io.LimitReader(req.Body, maxBody+1)
+		body, err := io.ReadAll(limited)
+		_ = req.Body.Close()
+		if err != nil {
+			log.Warn("proxy: body read failed", zap.String("request_id", id), zap.String("host", host))
+			return req, refuse(req, http.StatusBadGateway, "request body unreadable")
+		}
+		if int64(len(body)) > maxBody {
+			log.Warn("proxy: body exceeds limit", zap.String("request_id", id), zap.String("host", host), zap.Int("size", len(body)))
+			return req, refuse(req, http.StatusRequestEntityTooLarge, "request body exceeds limit")
+		}
+		// Restore the body for the forward path (verdict may leave it unchanged).
+		req.Body = io.NopCloser(bytes.NewReader(body))
+
+		ir, err := normalize.Normalize(id, model.SourceProxy, target, req.Host, req.URL.Path, body)
+		if err != nil {
+			log.Warn("proxy: normalize failed", zap.String("request_id", id), zap.String("target", string(target)), zap.String("host", host))
+			return req, refuse(req, http.StatusBadRequest, "request could not be inspected")
+		}
+
+		verdict, err := v.Evaluate(req.Context(), ir)
+		if err != nil {
+			log.Warn("proxy: verdict unavailable", zap.String("request_id", id), zap.String("host", host))
+			return req, refuse(req, http.StatusBadGateway, "policy engine unavailable")
+		}
+
+		log.Info("proxy: verdict",
+			zap.String("request_id", id),
+			zap.String("target", string(ir.Target)),
+			zap.String("action", string(verdict.Action)),
+			zap.String("host", host),
+			zap.Int("size", len(body)),
+			zap.Duration("duration", time.Since(start)),
+		)
+
+		switch verdict.Action {
+		case model.ActionBlock:
+			status, payload := enforce.BlockResponse(ir.Target, verdict.Reason)
+			resp := goproxy.NewResponse(req, "application/json", status, string(payload))
+			resp.Header.Set(blockedHeader, "1")
+			return req, resp
+
+		case model.ActionRedact:
+			// A REDACT verdict with no spans would forward the body unchanged —
+			// leaking whatever S1 meant to remove. Treat it as malformed.
+			if len(verdict.Redactions) == 0 {
+				log.Warn("proxy: redact verdict with no spans", zap.String("request_id", id))
+				return req, refuse(req, http.StatusBadGateway, "policy decision was incomplete")
+			}
+			var buf bytes.Buffer
+			if err := enforce.RewriteBody(&buf, body, verdict.Redactions); err != nil {
+				log.Warn("proxy: redaction failed", zap.String("request_id", id))
+				return req, refuse(req, http.StatusBadGateway, "redaction failed")
+			}
+			rewritten := buf.Bytes()
+			req.Body = io.NopCloser(bytes.NewReader(rewritten))
+			req.ContentLength = int64(len(rewritten))
+			req.Header.Set("Content-Length", strconv.Itoa(len(rewritten)))
+			ctx.UserData = enforce.Notice(verdict)
+			return req, nil
+
+		case model.ActionWarn:
+			ctx.UserData = enforce.Notice(verdict)
+			return req, nil
+
+		case model.ActionAllow:
+			return req, nil
+
+		default:
+			log.Warn("proxy: unknown verdict action", zap.String("request_id", id), zap.String("action", string(verdict.Action)))
+			return req, refuse(req, http.StatusBadGateway, "unrecognized policy decision")
+		}
+	})
+
+	// Response pipeline: attach the sanitized notice for WARN/REDACT.
+	p.OnResponse().DoFunc(func(resp *http.Response, ctx *goproxy.ProxyCtx) *http.Response {
+		if resp == nil {
+			return resp
+		}
+		if notice, ok := ctx.UserData.(string); ok && notice != "" {
+			resp.Header.Set(noticeHeader, sanitizeHeaderValue(notice))
+		}
+		return resp
+	})
+
+	return p, nil
+}
+
+// refuse builds a content-free JSON error response. It never echoes request
+// content and always marks the refusal with X-PromptFence-Blocked.
+func refuse(req *http.Request, status int, msg string) *http.Response {
+	body, err := json.Marshal(map[string]any{
+		"error": map[string]any{"message": "PromptFence: " + msg},
+	})
+	if err != nil {
+		body = []byte(`{"error":{"message":"PromptFence: request refused"}}`)
+	}
+	resp := goproxy.NewResponse(req, "application/json", status, string(body))
+	resp.Header.Set(blockedHeader, "1")
+	return resp
+}
+
+// hostWithoutPort strips a trailing :port if present and lowercases the host.
+func hostWithoutPort(host string) string {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return strings.ToLower(host)
+}
+
+// methodHasBody reports whether the HTTP method semantically carries a request
+// body worth inspecting. Bodyless methods pass through without a read.
+func methodHasBody(method string) bool {
+	switch strings.ToUpper(method) {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+// sanitizeHeaderValue strips control characters (defeating header injection via a
+// hostile S1 Reason) and bounds the length.
+func sanitizeHeaderValue(s string) string {
+	if len(s) > maxNoticeLen {
+		s = s[:maxNoticeLen]
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r >= 0x20 && r != 0x7f {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
