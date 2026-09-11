@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"net"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -90,6 +91,127 @@ func TestSHMConcurrent(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// gateEval blocks its FIRST Evaluate call on a gate channel and returns a
+// verdict distinct from later calls, letting a test force a call_timeout on the
+// first request and then verify a subsequent request is never served a stale
+// control frame from the timed-out one.
+type gateEval struct {
+	gate chan struct{}
+	mu   sync.Mutex
+	n    int
+}
+
+func (g *gateEval) Evaluate(_ context.Context, _ model.InterceptRequest) (model.Verdict, error) {
+	g.mu.Lock()
+	g.n++
+	n := g.n
+	g.mu.Unlock()
+	if n == 1 {
+		<-g.gate // hold the first request until the test releases it
+		return model.Verdict{Action: model.ActionBlock, Reason: "first"}, nil
+	}
+	return model.Verdict{Action: model.ActionRedact, Reason: "second"}, nil
+}
+
+// TestSHMDirtyConnNotRecycled is the Critical-1 regression: a conn that hits the
+// call timeout must be discarded, not returned to the pool, so the next request
+// cannot read the timed-out request's stale sigOK / half-written verdict.
+func TestSHMDirtyConnNotRecycled(t *testing.T) {
+	cfg := shmTestConfig(t)
+	cfg.Slots = 2
+	cfg.CallTimeoutMS = 200
+	cfg.DialTimeoutMS = 5000
+	ev := &gateEval{gate: make(chan struct{})}
+	srv, err := serveSHM(cfg, ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	cli, err := newSHMClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	// (1) First request blocks server-side past call_timeout → client times out.
+	done := make(chan error, 1)
+	go func() {
+		_, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("first")})
+		done <- err
+	}()
+
+	// Let the first call exceed call_timeout, then release the blocked handler so
+	// its now-orphaned conn can drain and the replacement dial can complete.
+	time.Sleep(500 * time.Millisecond)
+	close(ev.gate)
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected first Evaluate to time out with an error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("first Evaluate did not return")
+	}
+
+	// (2) Second request must get ITS OWN (redact) verdict, never the first
+	// call's stale (block) verdict — proving no cross-talk / frame desync.
+	v, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("second")})
+	if err != nil {
+		t.Fatalf("second Evaluate: %v", err)
+	}
+	if v.Action != model.ActionRedact {
+		t.Fatalf("second Evaluate got %v (want Redact); stale-frame cross-talk?", v.Action)
+	}
+}
+
+// TestSHMHandshakeStallTimesOut is the Important-3 regression: a listener that
+// accepts and never replies must not hang newSHMClient forever; the bounded
+// handshake deadline turns it into a dial-timeout error.
+func TestSHMHandshakeStallTimesOut(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "stall.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	// Accept connections but never send the ack.
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+		}
+	}()
+
+	cfg := config.SharedMemoryConfig{
+		ControlSocket: "unix://" + sock,
+		ArenaPath:     filepath.Join(dir, "arena"),
+		Slots:         1, SlotBytes: 1 << 20,
+		DialTimeoutMS: 300, CallTimeoutMS: 2000,
+	}
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		_, err := newSHMClient(cfg)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected handshake stall to fail")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("newSHMClient hung on a stalled handshake")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("handshake took %v; deadline not enforced", elapsed)
+	}
 }
 
 func TestSHMClientDialFailure(t *testing.T) {

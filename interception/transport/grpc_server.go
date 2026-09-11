@@ -86,5 +86,5 @@ func serverTLS(c config.TLSConfig) (credentials.TransportCredentials, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newServerCreds(cert), nil
+	return newServerCreds(cert, c.CAFile)
 }

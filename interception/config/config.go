@@ -256,8 +256,15 @@ func (g GRPCConfig) validate() error {
 		if g.TLS.InsecureSkipVerify {
 			return fmt.Errorf("config: transport.grpc.tls.insecure_skip_verify must be false for remote")
 		}
-		if g.AuthTokenEnv == "" && g.TLS.CertFile == "" {
-			return fmt.Errorf("config: transport.grpc remote requires auth: set auth_token_env or an mTLS cert_file/key_file")
+		if g.AuthTokenEnv == "" {
+			// No shared token → the only remaining authenticator is mutual TLS,
+			// which requires BOTH a server keypair (cert_file/key_file) AND a
+			// client CA (ca_file) so the server can verify client certs. A
+			// cert_file without a ca_file yields server-auth only (no client
+			// verification) and must NOT be accepted as auth for a remote peer.
+			if g.TLS.CertFile == "" || g.TLS.CAFile == "" {
+				return fmt.Errorf("config: transport.grpc remote requires auth: set auth_token_env, or full mTLS (tls.ca_file + cert_file + key_file)")
+			}
 		}
 	}
 	return nil

@@ -17,8 +17,25 @@ func tlsLoadKeyPair(certFile, keyFile string) (tls.Certificate, error) {
 	return tls.LoadX509KeyPair(certFile, keyFile)
 }
 
-func newServerCreds(cert tls.Certificate) credentials.TransportCredentials {
-	return credentials.NewTLS(&tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+// newServerCreds builds server TLS credentials. When caFile is non-empty it is
+// interpreted as the CA that signed permitted CLIENT certs: the server then
+// REQUIRES and VERIFIES a client cert (mutual TLS). With an empty caFile the
+// server offers server-auth only (client verification comes from a token).
+func newServerCreds(cert tls.Certificate, caFile string) (credentials.TransportCredentials, error) {
+	cfg := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+	if caFile != "" {
+		pem, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, err
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("grpc: bad client CA file %q", caFile)
+		}
+		cfg.ClientCAs = pool
+		cfg.ClientAuth = tls.RequireAndVerifyClientCert
+	}
+	return credentials.NewTLS(cfg), nil
 }
 
 func clientCreds(c config.TLSConfig) (credentials.TransportCredentials, error) {

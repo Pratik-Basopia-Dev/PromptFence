@@ -89,3 +89,12 @@ func TestArenaSlotIndexBounds(t *testing.T) {
 		t.Fatal("expected error: negative slot index")
 	}
 }
+
+// TestArenaCloseNilCloser covers the closer==nil branch of arena.Close: a
+// zero-value arena (no mmap) closes cleanly with a nil error. This branch is
+// reachable (not Windows-dead) and must not panic.
+func TestArenaCloseNilCloser(t *testing.T) {
+	if err := (&arena{}).Close(); err != nil {
+		t.Fatalf("nil-closer Close: %v", err)
+	}
+}
