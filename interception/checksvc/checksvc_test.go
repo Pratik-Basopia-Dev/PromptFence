@@ -1,0 +1,440 @@
+package checksvc
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/promptfence/s0/internal/logger"
+	"github.com/promptfence/s0/model"
+)
+
+// fakeClient is a test double for transport.Client that returns canned verdicts.
+type fakeClient struct {
+	verdict model.Verdict
+	err     error
+}
+
+func (f *fakeClient) Evaluate(ctx context.Context, ir model.InterceptRequest) (model.Verdict, error) {
+	if f.err != nil {
+		return model.Verdict{}, f.err
+	}
+	return f.verdict, nil
+}
+
+func (f *fakeClient) Close() error { return nil }
+
+// response is the JSON shape returned by the checksvc endpoint.
+type response struct {
+	Action     string `json:"action"`
+	Reason     string `json:"reason"`
+	Notice     string `json:"notice"`
+	Redactions []struct {
+		Offset int `json:"offset"`
+		Len    int `json:"len"`
+	} `json:"redactions"`
+}
+
+func TestCheckService_Actions(t *testing.T) {
+	tests := []struct {
+		name           string
+		verdict        model.Verdict
+		wantStatus     int
+		wantAction     string
+		wantRedactions int
+	}{
+		{
+			name: "allow",
+			verdict: model.Verdict{
+				Action: model.ActionAllow,
+				Reason: "looks good",
+			},
+			wantStatus: http.StatusOK,
+			wantAction: "allow",
+		},
+		{
+			name: "warn",
+			verdict: model.Verdict{
+				Action: model.ActionWarn,
+				Reason: "potential PII",
+			},
+			wantStatus: http.StatusOK,
+			wantAction: "warn",
+		},
+		{
+			name: "redact",
+			verdict: model.Verdict{
+				Action: model.ActionRedact,
+				Reason: "found secrets",
+				Redactions: []model.Redaction{
+					{Span: model.Span{Offset: 10, Len: 5}},
+					{Span: model.Span{Offset: 20, Len: 8}},
+				},
+			},
+			wantStatus:     http.StatusOK,
+			wantAction:     "redact",
+			wantRedactions: 2,
+		},
+		{
+			name: "block",
+			verdict: model.Verdict{
+				Action: model.ActionBlock,
+				Reason: "policy violation",
+			},
+			wantStatus: http.StatusForbidden,
+			wantAction: "block",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := &fakeClient{verdict: tt.verdict}
+			handler := New(client, Options{Logger: logger.Nop()})
+			srv := httptest.NewServer(handler)
+			defer srv.Close()
+
+			body := `{"model":"gpt-4","messages":[{"role":"user","content":"test"}]}`
+			req, _ := http.NewRequest("POST", srv.URL+"/v1/promptfence/check", strings.NewReader(body))
+			req.Header.Set("X-PromptFence-Target", "openai")
+
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatalf("request failed: %v", err)
+			}
+			defer resp.Body.Close()
+
+			if resp.StatusCode != tt.wantStatus {
+				t.Errorf("status = %d, want %d", resp.StatusCode, tt.wantStatus)
+			}
+
+			var result response
+			if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+				t.Fatalf("decode failed: %v", err)
+			}
+
+			if result.Action != tt.wantAction {
+				t.Errorf("action = %q, want %q", result.Action, tt.wantAction)
+			}
+
+			if len(result.Redactions) != tt.wantRedactions {
+				t.Errorf("redactions count = %d, want %d", len(result.Redactions), tt.wantRedactions)
+			}
+
+			if tt.verdict.Action == model.ActionRedact && len(result.Redactions) > 0 {
+				for i, red := range result.Redactions {
+					if red.Offset != tt.verdict.Redactions[i].Span.Offset {
+						t.Errorf("redaction[%d].offset = %d, want %d", i, red.Offset, tt.verdict.Redactions[i].Span.Offset)
+					}
+					if red.Len != tt.verdict.Redactions[i].Span.Len {
+						t.Errorf("redaction[%d].len = %d, want %d", i, red.Len, tt.verdict.Redactions[i].Span.Len)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestCheckService_MalformedJSON(t *testing.T) {
+	client := &fakeClient{verdict: model.Verdict{Action: model.ActionAllow}}
+	handler := New(client, Options{Logger: logger.Nop()})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	// Send invalid JSON
+	req, _ := http.NewRequest("POST", srv.URL+"/v1/promptfence/check", strings.NewReader("{invalid json"))
+	req.Header.Set("X-PromptFence-Target", "openai")
+
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	// Should fail-closed with 400
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
+	}
+
+	var result response
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+
+	if result.Action != "block" {
+		t.Errorf("action = %q, want %q", result.Action, "block")
+	}
+}
+
+func TestCheckService_OverLimit(t *testing.T) {
+	client := &fakeClient{verdict: model.Verdict{Action: model.ActionAllow}}
+	handler := New(client, Options{
+		MaxBodyBytes: 100, // very small limit
+		Logger:       logger.Nop(),
+	})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	// Send body larger than limit
+	largeBody := strings.Repeat("x", 200)
+	req, _ := http.NewRequest("POST", srv.URL+"/v1/promptfence/check", strings.NewReader(largeBody))
+	req.Header.Set("X-PromptFence-Target", "openai")
+
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusRequestEntityTooLarge)
+	}
+
+	var result response
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+
+	if result.Action != "block" {
+		t.Errorf("action = %q, want %q", result.Action, "block")
+	}
+}
+
+func TestCheckService_WrongMethod(t *testing.T) {
+	client := &fakeClient{verdict: model.Verdict{Action: model.ActionAllow}}
+	handler := New(client, Options{Logger: logger.Nop()})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	methods := []string{"GET", "PUT", "DELETE", "PATCH"}
+	for _, method := range methods {
+		t.Run(method, func(t *testing.T) {
+			req, _ := http.NewRequest(method, srv.URL+"/v1/promptfence/check", nil)
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatalf("request failed: %v", err)
+			}
+			defer resp.Body.Close()
+
+			if resp.StatusCode != http.StatusMethodNotAllowed {
+				t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusMethodNotAllowed)
+			}
+		})
+	}
+}
+
+func TestCheckService_WrongPath(t *testing.T) {
+	client := &fakeClient{verdict: model.Verdict{Action: model.ActionAllow}}
+	handler := New(client, Options{Logger: logger.Nop()})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	paths := []string{"/", "/v1/promptfence", "/v1/promptfence/check/extra", "/wrong"}
+	for _, path := range paths {
+		t.Run(path, func(t *testing.T) {
+			req, _ := http.NewRequest("POST", srv.URL+path, strings.NewReader("{}"))
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatalf("request failed: %v", err)
+			}
+			defer resp.Body.Close()
+
+			if resp.StatusCode != http.StatusNotFound {
+				t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusNotFound)
+			}
+		})
+	}
+}
+
+func TestCheckService_EvaluateError(t *testing.T) {
+	client := &fakeClient{err: io.EOF} // simulate transport error
+	handler := New(client, Options{Logger: logger.Nop()})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	body := `{"model":"gpt-4","messages":[{"role":"user","content":"test"}]}`
+	req, _ := http.NewRequest("POST", srv.URL+"/v1/promptfence/check", strings.NewReader(body))
+	req.Header.Set("X-PromptFence-Target", "openai")
+
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusBadGateway)
+	}
+
+	var result response
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+
+	if result.Action != "block" {
+		t.Errorf("action = %q, want %q", result.Action, "block")
+	}
+}
+
+func TestCheckService_NoPromptLeak(t *testing.T) {
+	const sentinel = "SECRET_PROMPT_CONTENT_12345"
+
+	client := &fakeClient{verdict: model.Verdict{
+		Action: model.ActionBlock,
+		Reason: "blocked",
+	}}
+	handler := New(client, Options{Logger: logger.Nop()})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	body := `{"model":"gpt-4","messages":[{"role":"user","content":"` + sentinel + `"}]}`
+	req, _ := http.NewRequest("POST", srv.URL+"/v1/promptfence/check", strings.NewReader(body))
+	req.Header.Set("X-PromptFence-Target", "openai")
+
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	respBody, _ := io.ReadAll(resp.Body)
+	if bytes.Contains(respBody, []byte(sentinel)) {
+		t.Errorf("response body contains sentinel prompt text: %q", sentinel)
+	}
+}
+
+func TestCheckService_TargetHeader(t *testing.T) {
+	tests := []struct {
+		name         string
+		targetHeader string
+		hostHeader   string
+		wantTarget   model.Target
+	}{
+		{
+			name:         "openai",
+			targetHeader: "openai",
+			wantTarget:   model.TargetOpenAI,
+		},
+		{
+			name:         "anthropic",
+			targetHeader: "anthropic",
+			wantTarget:   model.TargetAnthropic,
+		},
+		{
+			name:       "unknown without host",
+			wantTarget: model.TargetUnknown,
+		},
+		{
+			name:       "unknown with host",
+			hostHeader: "api.openai.com",
+			wantTarget: model.TargetOpenAI, // detected from host
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Use a capturing fake client
+			capturer := &capturingClient{verdict: model.Verdict{Action: model.ActionAllow}}
+
+			handler := New(capturer, Options{Logger: logger.Nop()})
+			srv := httptest.NewServer(handler)
+			defer srv.Close()
+
+			body := `{"model":"gpt-4","messages":[{"role":"user","content":"test"}]}`
+			req, _ := http.NewRequest("POST", srv.URL+"/v1/promptfence/check", strings.NewReader(body))
+			if tt.targetHeader != "" {
+				req.Header.Set("X-PromptFence-Target", tt.targetHeader)
+			}
+			if tt.hostHeader != "" {
+				req.Header.Set("X-PromptFence-Host", tt.hostHeader)
+			}
+
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatalf("request failed: %v", err)
+			}
+			resp.Body.Close()
+
+			if capturer.lastIR.Target != tt.wantTarget {
+				t.Errorf("target = %q, want %q", capturer.lastIR.Target, tt.wantTarget)
+			}
+		})
+	}
+}
+
+// capturingClient captures the last InterceptRequest.
+type capturingClient struct {
+	verdict model.Verdict
+	err     error
+	lastIR  model.InterceptRequest
+}
+
+func (c *capturingClient) Evaluate(ctx context.Context, ir model.InterceptRequest) (model.Verdict, error) {
+	c.lastIR = ir
+	if c.err != nil {
+		return model.Verdict{}, c.err
+	}
+	return c.verdict, nil
+}
+
+func (c *capturingClient) Close() error { return nil }
+
+func TestCheckService_Concurrent(t *testing.T) {
+	client := &fakeClient{verdict: model.Verdict{Action: model.ActionAllow}}
+	handler := New(client, Options{Logger: logger.Nop()})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	const concurrency = 50
+	var wg sync.WaitGroup
+	wg.Add(concurrency)
+
+	for i := 0; i < concurrency; i++ {
+		go func() {
+			defer wg.Done()
+			body := `{"model":"gpt-4","messages":[{"role":"user","content":"test"}]}`
+			req, _ := http.NewRequest("POST", srv.URL+"/v1/promptfence/check", strings.NewReader(body))
+			req.Header.Set("X-PromptFence-Target", "openai")
+
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				t.Errorf("request failed: %v", err)
+				return
+			}
+			defer resp.Body.Close()
+
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+			}
+		}()
+	}
+
+	wg.Wait()
+}
+
+func TestCheckService_DefaultMaxBodyBytes(t *testing.T) {
+	client := &fakeClient{verdict: model.Verdict{Action: model.ActionAllow}}
+	handler := New(client, Options{Logger: logger.Nop()}) // no MaxBodyBytes set
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	// Default should be 8 MiB, so a body just under that should work
+	body := `{"model":"gpt-4","messages":[{"role":"user","content":"` + strings.Repeat("x", 1000) + `"}]}`
+	req, _ := http.NewRequest("POST", srv.URL+"/v1/promptfence/check", strings.NewReader(body))
+	req.Header.Set("X-PromptFence-Target", "openai")
+
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+}
