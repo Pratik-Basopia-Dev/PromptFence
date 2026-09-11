@@ -10,7 +10,7 @@
 
 ## Global Constraints
 
-- Module path: `github.com/promptfence/s0`; Go 1.25.
+- Module path: `github.com/promptfence/s0`; Go 1.26 (bumped from 1.25: `golang.org/x/sys` requires Go ≥ 1.26; toolchain auto-downloads).
 - Two transport modes only: `shared_memory` (default) | `grpc`. No `inprocess` mode.
 - **Fail-closed:** any transport error surfaces as a Go error to the gateway, which refuses (502). Never partially forward.
 - **Leak-free:** logs and error strings never contain prompt/attachment/token bytes. Reasons are short and content-free.
