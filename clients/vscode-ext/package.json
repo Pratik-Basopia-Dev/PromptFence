@@ -1,0 +1,59 @@
+{
+  "name": "promptfence",
+  "displayName": "PromptFence",
+  "description": "Pre-send prompt security checks for VS Code and Cursor",
+  "version": "0.1.0",
+  "publisher": "promptfence",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["Other"],
+  "main": "./dist/extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "commands": [
+      {
+        "command": "promptfence.checkSelection",
+        "title": "PromptFence: Check Selection"
+      },
+      {
+        "command": "promptfence.checkClipboard",
+        "title": "PromptFence: Check Clipboard"
+      }
+    ],
+    "configuration": {
+      "title": "PromptFence",
+      "properties": {
+        "promptfence.endpoint": {
+          "type": "string",
+          "default": "http://127.0.0.1:8788",
+          "description": "PromptFence checksvc endpoint URL"
+        },
+        "promptfence.target": {
+          "type": "string",
+          "enum": ["auto", "openai", "anthropic"],
+          "default": "auto",
+          "description": "Target AI provider"
+        },
+        "promptfence.timeoutMs": {
+          "type": "number",
+          "default": 3000,
+          "description": "Request timeout in milliseconds"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
+    "lint": "tsc --noEmit -p ./"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "^1.85.0",
+    "@vitest/coverage-v8": "^1.0.0",
+    "typescript": "^5.3.0",
+    "vitest": "^1.0.0"
+  }
+}
