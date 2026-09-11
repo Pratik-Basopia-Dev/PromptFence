@@ -1,8 +1,8 @@
-# PromptFence — Architecture & Design (Phase 1)
+# PromptFence — Architecture & Design
 
 **Status:** Design (validated)
 **Date:** 2026-09-04
-**Scope:** Phase 1 — local-first DLP for AI coding workflows
+**Scope:** local-first DLP for AI coding workflows
 **This is the single source of truth.** It covers the goals, the service topology, the
 detection design (with worked examples), the model choices, and the open items.
 
@@ -27,7 +27,7 @@ Two hard product commitments drive every decision:
 source/IP; enforce ALLOW/WARN/REDACT/BLOCK locally; SaaS control plane for policy, signed
 rule-packs, dashboard, billing.
 
-**Non-goals (Phase 1):** no cloud inspection of raw content; no network-gateway deployment
+**Non-goals:** no cloud inspection of raw content; no network-gateway deployment
 (endpoint-local only); no custom model training (we consume off-the-shelf models + ported
 rule data).
 
@@ -610,7 +610,7 @@ live** — that is where async-UX, chunking, parallelism, and quantization go.
 3. **Kingfisher subset:** identify + FFI-wrap/port only the needed rules + detection code;
    pin commit; document exactly what was taken.
 4. **Vectorscan:** use the BSD-3 5.4 fork (not closed Hyperscan 5.5+); cache the compiled DB.
-5. **Source-code / IP leakage detector:** a stated Phase-1 goal, approach not yet designed
+5. **Source-code / IP leakage detector:** a stated product goal, approach not yet designed
    (structural/similarity vs. classifier) — needs its own mini-design.
 6. **Transport:** benchmark shared-memory vs gRPC on the document path to set the default
    `large_payload_threshold_bytes`.
