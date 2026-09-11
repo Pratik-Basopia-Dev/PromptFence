@@ -30,12 +30,14 @@ interception/    S0 — Interception & Enforcement (Go), the implemented data-pl
 | # | Service | Language | Responsibility | Status |
 |---|---------|----------|----------------|--------|
 | **S0** | Interception & Enforcement | Go | capture AI-bound traffic; apply ALLOW/WARN/REDACT/BLOCK | **implemented** |
-| **S1** | Main Core | Go | policy engine, findings → decision | stubbed (see `interception/engine`) |
+| **S1** | Main Core | Go | policy engine, findings → decision | **stub running in separate process** |
 | **S2** | Text Extraction + OCR | C++ | extract text from files/documents | designed |
 | **S3** | Deterministic Engine | C++ | Vectorscan + Kingfisher + validators (structured PII/PCI/secrets) | designed |
 | **S4** | NER Engine | C++ | ONNX Runtime + GLiNER2-PII (fuzzy PII/PHI) | designed |
 
-Only **S0** exists in code today; S1 is a throwaway stub so S0 can be exercised
+**S0** and a throwaway **S1** stub exist in code today; S0↔S1 communicate over a configurable
+transport (`shared_memory` default, or `grpc` local/remote). The stub engine runs in a
+separate process (`interception/cmd/s1`) so the whole S0↔S1 data path can be exercised
 end-to-end. S2–S4 are described in [docs/architecture.md](docs/architecture.md).
 
 ## Quick start (S0)
