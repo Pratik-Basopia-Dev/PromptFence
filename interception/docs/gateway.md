@@ -3,12 +3,13 @@
 **Status:** Implemented
 **Parent:** [interception-enforcement-design.md](interception-enforcement-design.md)
 **Scope:** the loopback capture gateway that makes the S0 pure core (`model`,
-`normalize`, `enforce`) runnable end-to-end, wired to an in-process stub S1.
+`normalize`, `enforce`) runnable end-to-end.
 
-This document reflects what is actually built today. S0 currently runs S1
-**in-process**: the gateway calls a `Verdicter` directly, with no serialization
-and no separate S1 process. Splitting S1 into its own process (over a socket or
-the network) is future work — see §7.
+This document reflects what is actually built today. S0 and S1 run in **separate
+processes**, communicating over a configurable transport (`shared_memory` default,
+or `grpc` local/remote). The gateway depends only on the `Verdicter` interface;
+the transport client (`transport.NewClient`) satisfies it and handles the
+cross-process serialization/RPC behind that seam.
 
 ---
 
@@ -43,9 +44,10 @@ type Verdicter interface {
 }
 ```
 
-The gateway depends only on this interface. `engine.NewStub()` satisfies it
-directly, so no transport layer sits between them today. A future out-of-process
-S1 slots in behind the same seam without touching gateway code.
+The gateway depends only on this interface. The transport client
+(`transport.NewClient(cfg)`) satisfies it, handling cross-process serialization
+and RPC (shared_memory or grpc) behind the seam. `engine.NewStub()` also satisfies
+it directly for in-process testing.
 
 ## 3. Request lifecycle
 
@@ -93,7 +95,6 @@ scrubs the wire and BLOCK never reaches the upstream.
 
 ## 7. Out of scope (deferred, not gaps)
 
-An out-of-process S1 (over a Unix socket or TLS network transport), a document /
-streaming tier, attachment byte transfer to S1, CA/MITM proxy capture, CLI/IDE
-capture hooks, and the real detection engine (S1). All of these sit behind the
-`Verdicter` seam, so none requires changing the gateway.
+A document / streaming tier, attachment byte transfer to S1, CA/MITM proxy capture,
+CLI/IDE capture hooks, and the real detection engine (S1). The out-of-process
+transport (shared_memory + grpc) is now implemented behind the `Verdicter` seam.

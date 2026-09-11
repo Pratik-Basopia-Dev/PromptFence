@@ -396,10 +396,11 @@ flowchart TB
 ## 8. Interface to S1 Core
 
 > **Implemented:** the S0↔S1 interface ships as a `gateway.Verdicter` seam
-> (`Evaluate(ctx, InterceptRequest) → Verdict`), satisfied in-process by the stub
-> engine — see [gateway.md](gateway.md). The protobuf/gRPC sketch below is retained
-> as illustrative of the message shape (which maps 1:1 to package `model`); no
-> out-of-process wire encoding ships today.
+> (`Evaluate(ctx, InterceptRequest) → Verdict`). The transport layer
+> (`transport.NewClient`) satisfies it, handling cross-process communication via
+> `shared_memory` (default) or `grpc` (local/remote). The protobuf schema
+> (`proto/s1.proto`) is implemented and carries `InterceptRequest` + `Verdict`
+> across the process boundary — see [transport.md](transport.md).
 
 Transport per parent §9 (configurable shared-mem / gRPC over UDS / named pipe). Sketch:
 

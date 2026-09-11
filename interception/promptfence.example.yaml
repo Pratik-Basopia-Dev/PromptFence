@@ -32,14 +32,15 @@ transport:
     call_timeout_ms: 5000
   grpc:
     address: "unix:///run/promptfence/s1.sock"   # unix:// local | tcp://host:port remote
-    auth_token_env: ""
+    auth_token_env: ""                # shared token (env var name); or use mTLS for auth
     dial_timeout_ms: 5000
     call_timeout_ms: 5000
     keepalive_ms: 30000
-    tls:                              # required + auth mandatory for tcp:// remote
+    tls:                              # tcp:// remote requires: tls.enabled=true, insecure_skip_verify=false,
+                                       # and auth via auth_token_env OR full mTLS (ca_file + cert_file + key_file)
       enabled: false
-      insecure_skip_verify: false
+      insecure_skip_verify: false     # MUST be false for tcp:// remote
       server_name: ""
-      ca_file: ""
-      cert_file: ""
+      ca_file: ""                     # for mTLS: CA that signed client certs (server-side) or server cert (client-side)
+      cert_file: ""                   # for mTLS: set with key_file
       key_file: ""

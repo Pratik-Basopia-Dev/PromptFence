@@ -5,7 +5,7 @@ asks S1 for a `Verdict`, and enforces **ALLOW / WARN / REDACT / BLOCK** on the
 outbound request *before* it reaches the AI provider. S0 never classifies content —
 it only enforces the decision S1 returns.
 
-Module: `github.com/promptfence/s0` · Go 1.25.
+Module: `github.com/promptfence/s0` · Go 1.26.
 
 Invariants S0 upholds everywhere:
 

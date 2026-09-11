@@ -71,7 +71,7 @@ Implemented in [`config/config.go`](../config/config.go) `Validate()`:
   - If `tcp` (remote):
     - `tls.enabled` **MUST** be `true`.
     - `insecure_skip_verify` **MUST** be `false`.
-    - Authentication required: `auth_token_env` set **and/or** mTLS `cert_file`/`key_file`.
+    - Authentication required: `auth_token_env`, **or** full mTLS (`tls.ca_file` + `cert_file` + `key_file`). A remote endpoint with an empty `auth_token_env` REQUIRES all three mTLS files; a cert without CA is rejected.
   - `cert_file` and `key_file` must be set together.
 
 Invalid configs fail at startup (`config.Load` errors), never mid-request.
@@ -96,23 +96,23 @@ Invalid configs fail at startup (`config.Load` errors), never mid-request.
 
 1. **Handshake:**
    - Client → `Hello{version, token}`
-   - Server → `HelloAck{status, slot_index, arena_path, geometry}`
+   - Server → `HelloAck{status, slot_index, arena_path}`
    - `status` ∈ {ok, unauthorized, version-mismatch}
-   - Token compared constant-time (SHA-256 over configured secret); empty configured token
-     disables auth (trusted local socket only).
+   - Token compared constant-time; empty configured token disables auth (trusted local socket only).
+   - Handshake is bounded by `dial_timeout_ms` so a peer that accepts and then stalls cannot hang startup forever.
 
 2. **Per call:**
-   - Client writes proto `InterceptRequest` bytes into slot *i*'s request region.
-   - Client sends control frame `{len}` (one byte signal + u32 length).
-   - Server reads `len` (bounds-checked ≤ `slot_bytes` **before** arena read).
-   - Server decodes from arena, evaluates, writes proto `Verdict` into response region.
-   - Server replies control frame `{len}`.
-   - Client reads `Verdict` from arena.
+   - Client writes proto `InterceptRequest` bytes into slot *i*'s request region (with a u32 length prefix in the slot header).
+   - Client sends one-byte signal `sigRequest` (value 1).
+   - Server reads `sigRequest`, then reads the request from the arena slot (the u32 length in the slot header is bounds-checked ≤ `slot_bytes` before reading payload).
+   - Server decodes from arena, evaluates, writes proto `Verdict` into the slot's response region (with u32 length prefix).
+   - Server replies one-byte signal: `sigOK` (0) on success, `sigErr` (1) on error.
+   - Client reads the signal; if `sigOK`, reads `Verdict` from arena slot.
+   - A connection that hits an error or timeout mid-call is **discarded** (closed) and replaced with a freshly dialed connection; it is never recycled to avoid control-channel desync.
 
 3. **Fail-closed:**
-   - Every declared length is validated against `slot_bytes` before any arena access.
-   - Malformed/oversized control frame or arena length > slot capacity → connection dropped,
-     call errors → gateway 502.
+   - Every arena slot length (read from the slot's u32 header) is validated against `slot_bytes` before any arena access.
+   - Oversized arena length > slot capacity, malformed signal, or I/O error → connection dropped, call errors → gateway 502.
    - Corrupted verdict (bad protobuf) → call errors → gateway 502.
 
 **Portability:** [`transport/arena_unix.go`](../transport/arena_unix.go) (POSIX `mmap` via

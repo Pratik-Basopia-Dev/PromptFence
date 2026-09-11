@@ -44,7 +44,7 @@ bytes out. That seam is exactly where the proxy, local gateway, CLI shim and IDE
 ## 2. Package layout
 
 ```
-go.mod                        module github.com/promptfence/s0   (Go 1.25)
+go.mod                        module github.com/promptfence/s0   (Go 1.26)
 model/     model.go           types only; no dependencies on other packages
 normalize/ normalize.go       Normalize(): host→target, dispatch, endpoint class
            anthropic.go       Anthropic Messages parser (text spans + attachments)
