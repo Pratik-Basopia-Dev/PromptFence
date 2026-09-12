@@ -1,17 +1,15 @@
 // Package checksvc exposes a verdict-only HTTP service: the shared, cert-free
 // ingest endpoint for the capture surfaces that enforce client-side — the
-// browser extension, the AI coding-tool hooks, and the MCP redirect. It
-// normalizes provider-shaped request bodies, evaluates them via the S0→S1
-// transport, and returns the verdict as JSON. It never forwards to providers.
+// browser extension and the MCP redirect. It normalizes provider-shaped request
+// bodies, evaluates them via the S0→S1 transport, and returns the verdict as
+// JSON. It never forwards to providers.
 //
 // Each request self-identifies its surface with the X-PromptFence-Source header
 // (see model.SourceFromString). The host gates surfaces via Options.AllowSource,
 // so a request tagged for a disabled surface is refused before evaluation. An
-// unknown tag always fails closed; a missing tag fails closed too unless the
-// host configures a DefaultSource or leaves RequireSource false (the legacy
-// single-client default attributes a header-less request to SourceIDE). The
-// multiplexed host (cmd/pfcapture) sets RequireSource so a header-less request
-// is always refused.
+// unknown tag always fails closed; a missing tag fails closed too, unless the
+// host configures an explicit DefaultSource to attribute header-less requests
+// to a specific surface.
 package checksvc
 
 import (
@@ -37,17 +35,10 @@ type Options struct {
 
 	// DefaultSource is the surface tag used when a request omits the
 	// X-PromptFence-Source header. Zero value means "no default": a request
-	// with no source header then fails closed. Kept for backward compatibility
-	// with the original IDE client, which posts no source header — hosts set it
-	// to SourceIDE for that endpoint.
+	// with no source header then fails closed (the secure default). Hosts that
+	// want to attribute header-less requests to a specific surface set it
+	// explicitly.
 	DefaultSource model.Source
-
-	// RequireSource, when true, disables the backward-compatible SourceIDE
-	// default: a request that omits X-PromptFence-Source fails closed (400).
-	// The multiplexed capture host (cmd/pfcapture) sets this so a header-less
-	// request can never be silently attributed to a surface. It has no effect
-	// when DefaultSource is set explicitly.
-	RequireSource bool
 
 	// AllowSource gates which surfaces may post. It is called with the resolved
 	// Source; returning false refuses the request (fail-closed) before it is
@@ -74,13 +65,6 @@ func New(v transport.Client, opts Options) http.Handler {
 	}
 	if opts.Logger == nil {
 		opts.Logger = logger.Nop()
-	}
-	if opts.DefaultSource == "" && !opts.RequireSource {
-		// Backward compatibility: the original IDE client posts no source header.
-		// Attribute a header-less request to the IDE surface rather than
-		// rejecting it. Callers wanting strict attribution set RequireSource
-		// (multiplexed host) so a header-less request fails closed instead.
-		opts.DefaultSource = model.SourceIDE
 	}
 	return &handler{
 		client:        v,
@@ -125,9 +109,9 @@ func (h *handler) handleCheck(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	// Resolve the capture surface. An explicit tag must be recognized; a missing
-	// tag falls back to the configured default (SourceIDE for the legacy IDE
-	// endpoint). Both an unknown tag and a missing tag with no default fail
-	// closed — we never evaluate a request we cannot attribute to a surface.
+	// tag falls back to the configured default, if any. Both an unknown tag and
+	// a missing tag with no default fail closed — we never evaluate a request we
+	// cannot attribute to a surface.
 	src, ok := h.resolveSource(r.Header.Get("X-PromptFence-Source"))
 	if !ok {
 		h.log.Warn("rejected request with unrecognized source", zap.String("id", id))

@@ -8,8 +8,8 @@ provider-agnostic `InterceptRequest` (with zero-copy spans + attachment refs), a
 `Verdict` (`ALLOW / WARN / REDACT / BLOCK`) to produce the bytes that go on the wire.
 
 This slice has **no network, no TLS, no OS trust stores, no gRPC**. It is `body []byte` in →
-bytes out. That seam is exactly where the five capture surfaces (base-URL gateway, scoped
-MITM proxy, and the cert-free browser/hooks/MCP ingest) plug in.
+bytes out. That seam is exactly where the four capture surfaces (base-URL gateway, scoped
+MITM proxy, and the cert-free browser/MCP ingest) plug in.
 
 ---
 
@@ -36,8 +36,8 @@ MITM proxy, and the cert-free browser/hooks/MCP ingest) plug in.
 - `mmap`/disk-spill tiering for >2 MB bodies, `sync.Pool` buffer reuse, `GOMEMLIMIT`/`GOGC`
   tuning, backpressure caps (parent §9, §12.8 — these are benchmark-tuning, not correctness).
 - Large-document async / progress lifecycle (parent §6).
-- Populating `Path` attachments from a client-side hook (the *model* supports it now; the
-  hook capture layer is a later slice).
+- Populating `Path` attachments from a client-side capture surface (the *model* supports it
+  now; the browser/MCP capture layer is a later slice).
 
 ---
 
@@ -76,11 +76,8 @@ type Source string
 const (
     SourceLocalGateway Source = "local_gateway" // base-URL surface (reverse-proxy gateway)
     SourceProxy        Source = "proxy"          // MITM surface
-    SourceBrowser      Source = "browser"        // browser-extension ingest
-    SourceHook         Source = "hook"           // coding-tool hook ingest
-    SourceMCP          Source = "mcp"            // MCP-proxy ingest
-    SourceIDE          Source = "ide"            // legacy (vscode-ext); retained for compatibility
-    SourceCLI          Source = "cli"            // legacy; retained for compatibility
+    SourceBrowser      Source = "browser"        // browser-extension ingest (cert-free)
+    SourceMCP          Source = "mcp"            // MCP-proxy ingest (cert-free)
 )
 type Target string
 const (
@@ -277,6 +274,6 @@ Table-driven tests per package; every error branch exercised; `go test -cover` a
 
 ## 8. Open questions carried forward (not blockers for this slice)
 - Exact per-target endpoint→class mapping (parent §12.7).
-- Client-side hook capture payload shape that populates `Path` attachments (later slice).
+- Client-side capture payload shape that populates `Path` attachments (later slice).
 - Whether unknown-target LLM-shaped bodies get a best-effort generic parser (parent §5) or are
   passed opaque; this slice treats them as opaque (no spans), which is the safe default.

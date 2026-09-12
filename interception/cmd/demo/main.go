@@ -101,7 +101,6 @@ func run(out io.Writer) error {
 		Capture: config.CaptureConfig{
 			IngestListen: "127.0.0.1:0",
 			Browser:      config.SurfaceConfig{Enabled: off()},
-			Hooks:        config.SurfaceConfig{Enabled: off()},
 			MCP:          config.SurfaceConfig{Enabled: off()},
 			BaseURL:      config.SurfaceConfig{Enabled: off()},
 			MITM:         config.MITMConfig{Enabled: off(), Listen: "127.0.0.1:0"},

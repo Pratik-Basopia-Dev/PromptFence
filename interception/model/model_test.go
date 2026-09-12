@@ -41,10 +41,7 @@ func TestSourceValues(t *testing.T) {
 		SourceLocalGateway: "local_gateway",
 		SourceProxy:        "proxy",
 		SourceBrowser:      "browser",
-		SourceHook:         "hook",
 		SourceMCP:          "mcp",
-		SourceIDE:          "ide",
-		SourceCLI:          "cli",
 	}
 	for src, s := range want {
 		if string(src) != s {
@@ -57,8 +54,7 @@ func TestSourceValues(t *testing.T) {
 // fail-closed path for an unknown tag.
 func TestSourceFromString(t *testing.T) {
 	known := []Source{
-		SourceLocalGateway, SourceProxy, SourceBrowser, SourceHook, SourceMCP,
-		SourceIDE, SourceCLI,
+		SourceLocalGateway, SourceProxy, SourceBrowser, SourceMCP,
 	}
 	for _, src := range known {
 		got, ok := SourceFromString(string(src))
@@ -66,7 +62,9 @@ func TestSourceFromString(t *testing.T) {
 			t.Errorf("SourceFromString(%q) = (%q, %v), want (%q, true)", src, got, ok, src)
 		}
 	}
-	for _, bad := range []string{"", "unknown", "Browser", "http", "gateway"} {
+	// The retired hook/ide/cli surface tags must no longer be recognized: a
+	// request carrying one fails closed rather than being attributed to a surface.
+	for _, bad := range []string{"", "unknown", "Browser", "http", "gateway", "hook", "ide", "cli"} {
 		if got, ok := SourceFromString(bad); ok || got != "" {
 			t.Errorf("SourceFromString(%q) = (%q, %v), want (\"\", false)", bad, got, ok)
 		}

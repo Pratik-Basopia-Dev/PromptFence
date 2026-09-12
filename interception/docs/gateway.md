@@ -98,7 +98,7 @@ scrubs the wire and BLOCK never reaches the upstream.
 The `gateway` package is only the **base-URL surface** (the reverse proxy a client
 is pointed at explicitly). The other capture surfaces live in sibling packages and
 reuse the same verdict core: the scoped MITM proxy + CA in [`mitm/`](../mitm/)
-(hosted by [`cmd/pfproxy`](../cmd/pfproxy/)), and the cert-free browser/hooks/MCP
+(hosted by [`cmd/pfproxy`](../cmd/pfproxy/)), and the cert-free browser/MCP
 ingest in [`checksvc`](../checksvc/). The unified host
 [`cmd/pfcapture`](../cmd/pfcapture/) starts whichever surfaces `capture.*` enables.
 Still genuinely deferred: a document / streaming tier, attachment byte transfer to

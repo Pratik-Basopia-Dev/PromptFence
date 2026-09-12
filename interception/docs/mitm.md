@@ -1,6 +1,6 @@
 # The MITM surface — local CA, MITM proxy, CLI shim
 
-S0 captures AI-bound traffic across **five surfaces** (see
+S0 captures AI-bound traffic across **four surfaces** (see
 [interception-enforcement-design.md](interception-enforcement-design.md) §4 and
 the [README](../README.md)). This document covers the **MITM surface** — the only
 surface that terminates TLS and therefore the only one that needs a trusted CA.
@@ -24,8 +24,8 @@ token, or secret content).
 | Local root CA | [`mitm/ca`](../mitm/ca/) | — | Mints per-host leaf certs; MDM-pushed in production |
 | CLI shim | [`cmd/pfshim`](../cmd/pfshim/) | *(sets env only)* | Injects proxy + CA env vars, then `exec`s the child |
 
-> **The four cert-free surfaces (browser, hooks, MCP, base-URL) are documented
-> elsewhere** — they never touch a CA. The browser/hooks/MCP surfaces share the
+> **The three cert-free surfaces (browser, MCP, base-URL) are documented
+> elsewhere** — they never touch a CA. The browser/MCP surfaces share the
 > loopback [ingest endpoint](#4-shared-ingest-endpoint-checksvc) (`checksvc`, §4);
 > base-URL points a runtime at the reverse-proxy [`gateway`](../gateway/). The
 > unified host [`cmd/pfcapture`](../cmd/pfcapture/) starts whichever surfaces are
@@ -89,7 +89,7 @@ Install it where your clients look for trust roots:
 ## 2. HTTPS MITM proxy ([`cmd/pfproxy`](../cmd/pfproxy/))
 
 `pfproxy` runs an [`elazarl/goproxy`](https://github.com/elazarl/goproxy) forward
-proxy wired to the verdict pipeline, plus the optional IDE check service (§4).
+proxy wired to the verdict pipeline, plus the optional shared ingest endpoint (§4).
 
 ```sh
 # Terminal 1 — the S1 host
@@ -167,7 +167,7 @@ child's traffic — that is the proxy's job.
 
 ## 4. Shared ingest endpoint ([`checksvc`](../checksvc/))
 
-The three cert-free client-side surfaces — **browser**, **hooks**, and **MCP** —
+The two cert-free client-side surfaces — **browser** and **MCP** —
 never terminate TLS. Instead of transparent interception they perform an
 **explicit pre-send check** against one shared loopback ingest endpoint that
 `cmd/pfproxy` can co-host (`-check-listen`) and that `cmd/pfcapture` runs when any
@@ -176,7 +176,7 @@ of those surfaces is enabled. `checksvc` exposes one endpoint:
 ```
 POST /v1/promptfence/check
   Content-Type: application/json
-  X-PromptFence-Source: browser | hook | mcp  (required; unknown/omitted fails closed)
+  X-PromptFence-Source: browser | mcp  (required; unknown/omitted fails closed)
   X-PromptFence-Target: openai | anthropic    (optional; auto-detected otherwise)
   X-PromptFence-Host:   <origin host>          (optional)
   body: a provider-shaped JSON request
@@ -193,15 +193,12 @@ from `X-PromptFence-Source`, **gates each surface by its `capture.*` toggle**, a
 
 The cert-free client artifacts that post here live under
 [`clients/`](../../clients/): the [browser extension](../../clients/browser-ext/)
-(`X-PromptFence-Source: browser`), the [coding-tool hooks](../../clients/hooks/)
-(`hook`), the [MCP proxy](../../clients/mcp-proxy/) (`mcp`), and the
-[VS Code / Cursor extension](../../clients/vscode-ext/). Each fails closed to
-BLOCK on any network error, timeout, or malformed response, and never logs prompt
-text — only the action and reason. Redaction spans are applied over the **UTF-8
-byte encoding** of the text (matching what the server saw), so multibyte
-characters are handled correctly. The VS Code extension configures via
-`promptfence.endpoint` (default `http://127.0.0.1:8788`), `promptfence.target`,
-and `promptfence.timeoutMs`.
+(`X-PromptFence-Source: browser`) and the [MCP proxy](../../clients/mcp-proxy/)
+(`mcp`). Each fails closed
+to BLOCK on any network error, timeout, or malformed response, and never logs
+prompt text — only the action and reason. Redaction spans are applied over the
+**UTF-8 byte encoding** of the text (matching what the server saw), so multibyte
+characters are handled correctly.
 
 ---
 

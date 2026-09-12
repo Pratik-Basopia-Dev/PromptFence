@@ -72,28 +72,29 @@ func TestEnabledSources(t *testing.T) {
 		{
 			name:    "all on (defaults)",
 			cap:     config.CaptureConfig{},
-			allowed: []model.Source{model.SourceBrowser, model.SourceHook, model.SourceIDE, model.SourceCLI, model.SourceMCP},
+			allowed: []model.Source{model.SourceBrowser, model.SourceMCP},
+			// Retired surface tags are never admitted, even with everything on.
+			denied: []model.Source{model.Source("hook"), model.Source("ide"), model.Source("cli")},
 		},
 		{
 			name:    "only browser",
-			cap:     config.CaptureConfig{Hooks: config.SurfaceConfig{Enabled: off()}, MCP: config.SurfaceConfig{Enabled: off()}},
+			cap:     config.CaptureConfig{MCP: config.SurfaceConfig{Enabled: off()}},
 			allowed: []model.Source{model.SourceBrowser},
-			denied:  []model.Source{model.SourceHook, model.SourceMCP, model.SourceIDE},
+			denied:  []model.Source{model.SourceMCP},
 		},
 		{
-			name:    "hooks admits legacy ide/cli tags",
-			cap:     config.CaptureConfig{Browser: config.SurfaceConfig{Enabled: off()}, MCP: config.SurfaceConfig{Enabled: off()}},
-			allowed: []model.Source{model.SourceHook, model.SourceIDE, model.SourceCLI},
-			denied:  []model.Source{model.SourceBrowser, model.SourceMCP},
+			name:    "only mcp",
+			cap:     config.CaptureConfig{Browser: config.SurfaceConfig{Enabled: off()}},
+			allowed: []model.Source{model.SourceMCP},
+			denied:  []model.Source{model.SourceBrowser},
 		},
 		{
 			name: "all cert-free off denies everything",
 			cap: config.CaptureConfig{
 				Browser: config.SurfaceConfig{Enabled: off()},
-				Hooks:   config.SurfaceConfig{Enabled: off()},
 				MCP:     config.SurfaceConfig{Enabled: off()},
 			},
-			denied: []model.Source{model.SourceBrowser, model.SourceHook, model.SourceMCP, model.SourceIDE, model.SourceCLI},
+			denied: []model.Source{model.SourceBrowser, model.SourceMCP},
 		},
 	}
 	for _, tc := range tests {
@@ -173,7 +174,7 @@ func TestBuildServersSelectsEnabledSurfaces(t *testing.T) {
 	})
 
 	t.Run("no ingest when all cert-free surfaces disabled", func(t *testing.T) {
-		cfg := loadCap(t, "capture:\n  browser:\n    enabled: false\n  hooks:\n    enabled: false\n  mcp:\n    enabled: false\n  mitm:\n    enabled: false\n")
+		cfg := loadCap(t, "capture:\n  browser:\n    enabled: false\n  mcp:\n    enabled: false\n  mitm:\n    enabled: false\n")
 		servers, err := buildServers(cfg, fakeClient{}, caDir, log)
 		if err != nil {
 			t.Fatal(err)
@@ -188,7 +189,7 @@ func TestBuildServersSelectsEnabledSurfaces(t *testing.T) {
 	})
 
 	t.Run("all disabled yields zero servers", func(t *testing.T) {
-		cfg := loadCap(t, "capture:\n  browser:\n    enabled: false\n  hooks:\n    enabled: false\n  mcp:\n    enabled: false\n  base_url:\n    enabled: false\n  mitm:\n    enabled: false\n")
+		cfg := loadCap(t, "capture:\n  browser:\n    enabled: false\n  mcp:\n    enabled: false\n  base_url:\n    enabled: false\n  mitm:\n    enabled: false\n")
 		servers, err := buildServers(cfg, fakeClient{}, caDir, log)
 		if err != nil {
 			t.Fatal(err)
@@ -206,7 +207,6 @@ func TestBuildServersSelectsEnabledSurfaces(t *testing.T) {
 		cfg := loadCap(t, "capture:\n"+
 			"  base_url:\n    enabled: false\n"+
 			"  browser:\n    enabled: false\n"+
-			"  hooks:\n    enabled: false\n"+
 			"  mcp:\n    enabled: false\n"+
 			"  mitm:\n    enabled: true\n    ca_dir: "+override+"\n")
 		servers, err := buildServers(cfg, fakeClient{}, hostCADir, log)
@@ -243,9 +243,9 @@ func ingestHandler(t *testing.T, servers []*namedServer) http.Handler {
 // TestIngestRequiresSourceHeader is the composed-path regression for the review
 // finding: a request reaching the multiplexed host's ingest handler WITHOUT an
 // X-PromptFence-Source header must fail closed (400), never be silently
-// attributed to the legacy IDE surface and evaluated. buildServers wires the
-// handler with RequireSource, so the header-less request is refused even though
-// the hooks surface (which admits the legacy IDE/CLI tags) is enabled.
+// attributed to a surface and evaluated. buildServers wires the handler with no
+// DefaultSource, so a header-less request is refused while a valid explicit tag
+// is accepted.
 func TestIngestRequiresSourceHeader(t *testing.T) {
 	dir := t.TempDir()
 	cfg, err := config.Load(writeConfig(t, dir, freeAddr(t),
@@ -275,17 +275,17 @@ func TestIngestRequiresSourceHeader(t *testing.T) {
 		}
 	})
 
-	t.Run("valid hook source is accepted", func(t *testing.T) {
+	t.Run("valid browser source is accepted", func(t *testing.T) {
 		req, _ := http.NewRequest("POST", srv.URL+"/v1/promptfence/check", strings.NewReader(body))
 		req.Header.Set("X-PromptFence-Target", "openai")
-		req.Header.Set("X-PromptFence-Source", string(model.SourceHook))
+		req.Header.Set("X-PromptFence-Source", string(model.SourceBrowser))
 		resp, err := srv.Client().Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			t.Errorf("hook request status = %d, want 200", resp.StatusCode)
+			t.Errorf("browser request status = %d, want 200", resp.StatusCode)
 		}
 	})
 }
@@ -427,7 +427,6 @@ func TestRunNoSurfacesEnabled(t *testing.T) {
 	dir := t.TempDir()
 	block := "capture:\n" +
 		"  browser:\n    enabled: false\n" +
-		"  hooks:\n    enabled: false\n" +
 		"  mcp:\n    enabled: false\n" +
 		"  base_url:\n    enabled: false\n" +
 		"  mitm:\n    enabled: false\n"

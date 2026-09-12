@@ -17,19 +17,13 @@ const (
 type Source string
 
 const (
-	// The five capture surfaces (see docs/architecture.md §3). Every surface
+	// The four capture surfaces (see docs/architecture.md §3). Every surface
 	// feeds the same normalize -> Evaluate -> enforce core; Source only tags
 	// which surface a request arrived on, for routing config and logs.
 	SourceLocalGateway Source = "local_gateway" // base_url redirect -> loopback reverse-proxy gateway
 	SourceProxy        Source = "proxy"         // scoped HTTPS MITM proxy (the only surface needing a CA)
 	SourceBrowser      Source = "browser"       // browser extension -> cert-free ingest endpoint
-	SourceHook         Source = "hook"          // AI coding-tool hooks -> cert-free ingest endpoint
 	SourceMCP          Source = "mcp"           // MCP client redirect -> cert-free ingest endpoint
-
-	// Legacy tags kept for wire/log stability. SourceIDE/SourceCLI predate the
-	// consolidated hook surface; new callers should prefer SourceHook.
-	SourceIDE Source = "ide"
-	SourceCLI Source = "cli"
 )
 
 // SourceFromString maps a capture-surface tag (e.g. an X-PromptFence-Source
@@ -37,7 +31,7 @@ const (
 // can fail closed rather than silently mislabel a request.
 func SourceFromString(s string) (src Source, ok bool) {
 	switch Source(s) {
-	case SourceLocalGateway, SourceProxy, SourceBrowser, SourceHook, SourceMCP, SourceIDE, SourceCLI:
+	case SourceLocalGateway, SourceProxy, SourceBrowser, SourceMCP:
 		return Source(s), true
 	default:
 		return "", false

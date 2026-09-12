@@ -36,6 +36,7 @@
 
 const { spawn } = require("child_process");
 const http = require("http");
+const { extractLeaves, rewriteWithRedactions } = require("./redact");
 
 // ---- Ingest contract ------------------------------------------------------
 
@@ -43,6 +44,10 @@ const INGEST_URL =
   process.env.PROMPTFENCE_INGEST_URL ||
   "http://127.0.0.1:8788/v1/promptfence/check";
 const SOURCE = "mcp";
+// The body we POST below is OpenAI-shaped, so the ingest normalizer must be told
+// to parse it with the OpenAI parser. Without this header the normalizer picks
+// no parser, extracts no prompt spans, and every message is ALLOWed.
+const TARGET = "openai";
 const TIMEOUT_MS = Number(process.env.PROMPTFENCE_TIMEOUT_MS || 3000);
 const DEBUG = process.env.PROMPTFENCE_DEBUG === "1";
 
@@ -135,6 +140,7 @@ function checkText(text) {
           "Content-Type": "application/json",
           "Content-Length": Buffer.byteLength(body),
           "X-PromptFence-Source": SOURCE,
+          "X-PromptFence-Target": TARGET,
         },
       },
       (res) => {
@@ -182,45 +188,6 @@ function normalizeVerdict(data) {
     notice: typeof data.notice === "string" ? data.notice : "",
     redactions: Array.isArray(data.redactions) ? data.redactions : [],
   };
-}
-
-// ---- Content extraction ----------------------------------------------------
-
-/**
- * Pull the checkable text out of a gated JSON-RPC request. We concatenate all
- * string-valued leaves of the params (tool arguments, prompt arguments). This
- * is deliberately broad: better to over-check than to miss an exfil channel.
- * Returns "" when there is nothing to check.
- */
-function extractText(msg) {
-  const params = msg && msg.params;
-  if (!params) return "";
-  const parts = [];
-  collectStrings(params.arguments, parts);
-  // prompts/get and some tools nest content differently; sweep the whole
-  // params object as a fallback but skip obviously non-content keys.
-  if (parts.length === 0) collectStrings(params, parts);
-  return parts.join("\n");
-}
-
-function collectStrings(node, out, depth) {
-  depth = depth || 0;
-  if (depth > 8 || node == null) return; // bound recursion
-  if (typeof node === "string") {
-    if (node.length > 0) out.push(node);
-    return;
-  }
-  if (Array.isArray(node)) {
-    for (const v of node) collectStrings(v, out, depth + 1);
-    return;
-  }
-  if (typeof node === "object") {
-    for (const k of Object.keys(node)) {
-      // Skip pure identifiers/metadata that are never user content.
-      if (k === "name" || k === "uri" || k === "mimeType") continue;
-      collectStrings(node[k], out, depth + 1);
-    }
-  }
 }
 
 // ---- JSON-RPC line framing -------------------------------------------------
@@ -313,7 +280,8 @@ const onClientLine = makeLineReader((line) => {
     return;
   }
 
-  const text = extractText(msg);
+  const leaves = extractLeaves(msg);
+  const text = leaves.map((l) => l.value).join("\n");
   if (!text) {
     // Gated method but no extractable content => nothing to check.
     writeLineToChild(line);
@@ -336,12 +304,24 @@ const onClientLine = makeLineReader((line) => {
           if (verdict.notice) log("WARN:", verdict.notice);
           writeLineToChild(line);
           break;
-        case "redact":
-          // Byte-span redactions target the JSON body we posted, not the live
-          // JSON-RPC message; applying them safely is not possible here. Per
-          // contract we fail closed and block the request.
-          if (isRequest) respondBlocked(msg.id, verdict);
+        case "redact": {
+          // Map the checker's byte spans back onto the live message and rewrite
+          // the sensitive leaves in place, then forward the redacted request.
+          // If the spans cannot be applied safely, fail closed and block.
+          const rewritten = rewriteWithRedactions(
+            msg,
+            leaves,
+            text,
+            verdict.redactions
+          );
+          if (rewritten !== null) {
+            if (verdict.notice) log("REDACT:", verdict.notice);
+            writeLineToChild(rewritten);
+          } else if (isRequest) {
+            respondBlocked(msg.id, verdict);
+          }
           break;
+        }
         case "block":
         default:
           if (isRequest) respondBlocked(msg.id, verdict);

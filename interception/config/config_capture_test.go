@@ -26,7 +26,6 @@ gateway:
 		on   bool
 	}{
 		{"browser", cap.Browser.IsEnabled()},
-		{"hooks", cap.Hooks.IsEnabled()},
 		{"mcp", cap.MCP.IsEnabled()},
 		{"base_url", cap.BaseURL.IsEnabled()},
 		{"mitm", cap.MITM.IsEnabled()},
@@ -61,7 +60,7 @@ capture:
 		t.Error("browser explicitly disabled but IsEnabled() = true")
 	}
 	// Untouched surfaces stay on.
-	if !c.Capture.Hooks.IsEnabled() || !c.Capture.MCP.IsEnabled() || !c.Capture.BaseURL.IsEnabled() {
+	if !c.Capture.MCP.IsEnabled() || !c.Capture.BaseURL.IsEnabled() {
 		t.Error("unspecified surfaces should remain ON")
 	}
 }
@@ -189,7 +188,6 @@ func TestCapturePortCollision(t *testing.T) {
 			mutate: func(c *Config) {
 				c.Capture.IngestListen = "127.0.0.1:8080"
 				c.Capture.Browser.Enabled = boolPtr(false)
-				c.Capture.Hooks.Enabled = boolPtr(false)
 				c.Capture.MCP.Enabled = boolPtr(false)
 			},
 			wantErr: false,
@@ -214,7 +212,6 @@ func TestCapturePortCollision(t *testing.T) {
 			mutate: func(c *Config) {
 				c.Capture.IngestListen = "127.0.0.1:8080"
 				c.Capture.Browser.Enabled = boolPtr(false)
-				c.Capture.Hooks.Enabled = boolPtr(false)
 				// mcp left ON => ingest binds => collides with mitm
 			},
 			wantErr: true,

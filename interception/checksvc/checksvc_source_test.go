@@ -47,8 +47,8 @@ func postWithSource(t *testing.T, h http.Handler, srcHeader string) *http.Respon
 // transport as ir.Source.
 func TestSourceHeaderPropagates(t *testing.T) {
 	for _, src := range []model.Source{
-		model.SourceBrowser, model.SourceHook, model.SourceMCP,
-		model.SourceLocalGateway, model.SourceProxy, model.SourceIDE, model.SourceCLI,
+		model.SourceBrowser, model.SourceMCP,
+		model.SourceLocalGateway, model.SourceProxy,
 	} {
 		t.Run(string(src), func(t *testing.T) {
 			client := &recordingClient{verdict: model.Verdict{Action: model.ActionAllow}}
@@ -77,40 +77,12 @@ func TestUnknownSourceFailsClosed(t *testing.T) {
 	}
 }
 
-// TestMissingSourceUsesDefault checks the header-less legacy path attributes to
-// the configured default (SourceIDE via New's backward-compat default).
-func TestMissingSourceUsesDefault(t *testing.T) {
+// TestMissingSourceFailsClosed checks that a header-less request fails closed
+// (400) when no DefaultSource is configured — the secure default — and never
+// reaches the transport.
+func TestMissingSourceFailsClosed(t *testing.T) {
 	client := &recordingClient{verdict: model.Verdict{Action: model.ActionAllow}}
 	resp := postWithSource(t, New(client, Options{Logger: logger.Nop()}), "")
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200", resp.StatusCode)
-	}
-	if client.gotSource != model.SourceIDE {
-		t.Errorf("default source = %q, want %q", client.gotSource, model.SourceIDE)
-	}
-}
-
-// TestExplicitDefaultSource checks a caller-set DefaultSource overrides the tag
-// used for a header-less request.
-func TestExplicitDefaultSource(t *testing.T) {
-	client := &recordingClient{verdict: model.Verdict{Action: model.ActionAllow}}
-	h := New(client, Options{Logger: logger.Nop(), DefaultSource: model.SourceHook})
-	resp := postWithSource(t, h, "")
-	defer resp.Body.Close()
-	if client.gotSource != model.SourceHook {
-		t.Errorf("default source = %q, want %q", client.gotSource, model.SourceHook)
-	}
-}
-
-// TestRequireSourceFailsClosed checks that with RequireSource set (the
-// multiplexed capture host's mode) a header-less request fails closed (400)
-// instead of falling back to the legacy SourceIDE default, and never reaches
-// the transport.
-func TestRequireSourceFailsClosed(t *testing.T) {
-	client := &recordingClient{verdict: model.Verdict{Action: model.ActionAllow}}
-	h := New(client, Options{Logger: logger.Nop(), RequireSource: true})
-	resp := postWithSource(t, h, "")
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Errorf("status = %d, want 400", resp.StatusCode)
@@ -120,18 +92,36 @@ func TestRequireSourceFailsClosed(t *testing.T) {
 	}
 }
 
-// TestRequireSourceStillAcceptsExplicitTag confirms RequireSource only rejects
-// the missing-header case, not a valid explicit tag.
-func TestRequireSourceStillAcceptsExplicitTag(t *testing.T) {
+// TestExplicitDefaultSource checks a caller-set DefaultSource attributes a
+// header-less request to that surface instead of failing closed.
+func TestExplicitDefaultSource(t *testing.T) {
 	client := &recordingClient{verdict: model.Verdict{Action: model.ActionAllow}}
-	h := New(client, Options{Logger: logger.Nop(), RequireSource: true})
-	resp := postWithSource(t, h, string(model.SourceBrowser))
+	h := New(client, Options{Logger: logger.Nop(), DefaultSource: model.SourceMCP})
+	resp := postWithSource(t, h, "")
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
-	if client.gotSource != model.SourceBrowser {
-		t.Errorf("ir.Source = %q, want browser", client.gotSource)
+	if client.gotSource != model.SourceMCP {
+		t.Errorf("default source = %q, want %q", client.gotSource, model.SourceMCP)
+	}
+}
+
+// TestRetiredSourceTagFailsClosed confirms that a request carrying one of the
+// removed hook/ide/cli surface tags is refused (400) rather than evaluated.
+func TestRetiredSourceTagFailsClosed(t *testing.T) {
+	for _, tag := range []string{"hook", "ide", "cli"} {
+		t.Run(tag, func(t *testing.T) {
+			client := &recordingClient{verdict: model.Verdict{Action: model.ActionAllow}}
+			resp := postWithSource(t, New(client, Options{Logger: logger.Nop()}), tag)
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Errorf("status = %d, want 400", resp.StatusCode)
+			}
+			if client.gotSource != "" {
+				t.Errorf("retired tag %q reached transport as %q; must fail closed", tag, client.gotSource)
+			}
+		})
 	}
 }
 

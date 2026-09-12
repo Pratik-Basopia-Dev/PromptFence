@@ -95,7 +95,7 @@ func TestCheckService_Actions(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			client := &fakeClient{verdict: tt.verdict}
-			handler := New(client, Options{Logger: logger.Nop()})
+			handler := New(client, Options{Logger: logger.Nop(), DefaultSource: model.SourceBrowser})
 			srv := httptest.NewServer(handler)
 			defer srv.Close()
 
@@ -142,7 +142,7 @@ func TestCheckService_Actions(t *testing.T) {
 
 func TestCheckService_MalformedJSON(t *testing.T) {
 	client := &fakeClient{verdict: model.Verdict{Action: model.ActionAllow}}
-	handler := New(client, Options{Logger: logger.Nop()})
+	handler := New(client, Options{Logger: logger.Nop(), DefaultSource: model.SourceBrowser})
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
 
@@ -174,8 +174,9 @@ func TestCheckService_MalformedJSON(t *testing.T) {
 func TestCheckService_OverLimit(t *testing.T) {
 	client := &fakeClient{verdict: model.Verdict{Action: model.ActionAllow}}
 	handler := New(client, Options{
-		MaxBodyBytes: 100, // very small limit
-		Logger:       logger.Nop(),
+		MaxBodyBytes:  100, // very small limit
+		Logger:        logger.Nop(),
+		DefaultSource: model.SourceBrowser,
 	})
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
@@ -207,7 +208,7 @@ func TestCheckService_OverLimit(t *testing.T) {
 
 func TestCheckService_WrongMethod(t *testing.T) {
 	client := &fakeClient{verdict: model.Verdict{Action: model.ActionAllow}}
-	handler := New(client, Options{Logger: logger.Nop()})
+	handler := New(client, Options{Logger: logger.Nop(), DefaultSource: model.SourceBrowser})
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
 
@@ -230,7 +231,7 @@ func TestCheckService_WrongMethod(t *testing.T) {
 
 func TestCheckService_WrongPath(t *testing.T) {
 	client := &fakeClient{verdict: model.Verdict{Action: model.ActionAllow}}
-	handler := New(client, Options{Logger: logger.Nop()})
+	handler := New(client, Options{Logger: logger.Nop(), DefaultSource: model.SourceBrowser})
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
 
@@ -253,7 +254,7 @@ func TestCheckService_WrongPath(t *testing.T) {
 
 func TestCheckService_EvaluateError(t *testing.T) {
 	client := &fakeClient{err: io.EOF} // simulate transport error
-	handler := New(client, Options{Logger: logger.Nop()})
+	handler := New(client, Options{Logger: logger.Nop(), DefaultSource: model.SourceBrowser})
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
 
@@ -291,7 +292,7 @@ func (panicClient) Close() error { return nil }
 
 func TestCheckService_PanicFailsClosed(t *testing.T) {
 	const sentinel = "SECRET_PROMPT_CONTENT_PANIC"
-	handler := New(panicClient{}, Options{Logger: logger.Nop()})
+	handler := New(panicClient{}, Options{Logger: logger.Nop(), DefaultSource: model.SourceBrowser})
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
 
@@ -328,7 +329,7 @@ func TestCheckService_NoPromptLeak(t *testing.T) {
 		Action: model.ActionBlock,
 		Reason: "blocked",
 	}}
-	handler := New(client, Options{Logger: logger.Nop()})
+	handler := New(client, Options{Logger: logger.Nop(), DefaultSource: model.SourceBrowser})
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
 
@@ -381,7 +382,7 @@ func TestCheckService_TargetHeader(t *testing.T) {
 			// Use a capturing fake client
 			capturer := &capturingClient{verdict: model.Verdict{Action: model.ActionAllow}}
 
-			handler := New(capturer, Options{Logger: logger.Nop()})
+			handler := New(capturer, Options{Logger: logger.Nop(), DefaultSource: model.SourceBrowser})
 			srv := httptest.NewServer(handler)
 			defer srv.Close()
 
@@ -426,7 +427,7 @@ func (c *capturingClient) Close() error { return nil }
 
 func TestCheckService_Concurrent(t *testing.T) {
 	client := &fakeClient{verdict: model.Verdict{Action: model.ActionAllow}}
-	handler := New(client, Options{Logger: logger.Nop()})
+	handler := New(client, Options{Logger: logger.Nop(), DefaultSource: model.SourceBrowser})
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
 
@@ -459,7 +460,7 @@ func TestCheckService_Concurrent(t *testing.T) {
 
 func TestCheckService_DefaultMaxBodyBytes(t *testing.T) {
 	client := &fakeClient{verdict: model.Verdict{Action: model.ActionAllow}}
-	handler := New(client, Options{Logger: logger.Nop()}) // no MaxBodyBytes set
+	handler := New(client, Options{Logger: logger.Nop(), DefaultSource: model.SourceBrowser}) // no MaxBodyBytes set
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
 

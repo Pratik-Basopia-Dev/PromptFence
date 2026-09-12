@@ -56,23 +56,21 @@ transport:
 # Every surface defaults ON; set `enabled: false` to turn one off. An omitted
 # `enabled:` key means on (only an explicit false disables). All listeners are
 # loopback-only (validated at load), and no two enabled surfaces may share a
-# port. Four surfaces are certificate-free; only `mitm` terminates TLS and needs
+# port. Three surfaces are certificate-free; only `mitm` terminates TLS and needs
 # a trusted CA (installed via MDM in production).
 capture:
-  # Shared cert-free ingest endpoint for the browser/hooks/mcp surfaces. They
+  # Shared cert-free ingest endpoint for the browser/mcp surfaces. They
   # POST plaintext here and enforce the returned verdict client-side.
   ingest_listen: "127.0.0.1:8788"
 
   browser:                # Web AI via the browser extension (ChatGPT, Claude.ai, Gemini, …)
-    enabled: true
-  hooks:                  # AI coding tools via native hooks (Claude Code, Cursor, Copilot)
     enabled: true
   mcp:                    # MCP clients via mcp.json redirect (Claude Desktop, Cursor, …)
     enabled: true
   base_url:               # Local model servers / config-URL apps via the reverse-proxy gateway (see gateway.listen)
     enabled: true
 
-  mitm:                   # Native no-hook chat apps via scoped HTTPS MITM (the only surface needing a CA)
+  mitm:                   # Native chat apps that cannot be reconfigured, via scoped HTTPS MITM (the only surface needing a CA)
     enabled: true
     listen: "127.0.0.1:8080"
     ca_dir: ""            # empty => cmd/pfcapture -ca-dir default (per-user config dir)

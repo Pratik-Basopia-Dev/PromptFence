@@ -23,9 +23,9 @@ Two hard product commitments drive every decision:
 
 **Target buyer:** CTO / CISO at 20–200-developer teams. **Fail-closed for secrets.**
 
-**Goals:** intercept AI-bound traffic across five capture surfaces (browser
-extension, AI-coding-tool hooks, MCP redirect, local base-URL / reverse-proxy,
-and a scoped HTTPS MITM for no-hook native apps); detect secrets/PCI/PII/PHI +
+**Goals:** intercept AI-bound traffic across four capture surfaces (browser
+extension, MCP redirect, local base-URL / reverse-proxy, and a scoped HTTPS MITM
+for native apps); detect secrets/PCI/PII/PHI +
 source/IP; enforce ALLOW/WARN/REDACT/BLOCK locally; SaaS control plane for
 policy, signed rule-packs, dashboard, billing.
 
@@ -42,7 +42,7 @@ enforcement; C++ owns the heavy native detection work.
 
 | # | Service | Language | Responsibility | Timing |
 |---|---|---|---|---|
-| **S0** | Interception & Enforcement | **Go** (+ JS/TS clients) | five capture surfaces (browser · hooks · MCP · base-URL · scoped MITM); apply ALLOW/WARN/REDACT/BLOCK on the outbound request | inline |
+| **S0** | Interception & Enforcement | **Go** (+ JS/TS clients) | four capture surfaces (browser · MCP · base-URL · scoped MITM); apply ALLOW/WARN/REDACT/BLOCK on the outbound request | inline |
 | **S1** | Main Core | **Go** | API, orchestration, routing, policy engine, findings+score → decision, dashboard, config, policy cache | — |
 | **S2** | Text Extraction + OCR | **C++** | xberg/Kreuzberg wrapper; extract text from files/documents | on demand |
 | **S3** | Deterministic Engine | **C++** | Vectorscan (structured PII/PCI/PHI) + Kingfisher (secrets) + validators | **synchronous (~5 ms)** |
@@ -59,7 +59,6 @@ enforcement; C++ owns the heavy native detection work.
 flowchart TB
     subgraph EDGE["S0 — Interception & Enforcement (Go)"]
         BROWSER["Browser extension<br/>(web AI apps)"]
-        HOOKS["AI coding-tool hooks<br/>(Claude Code / Cursor / Copilot)"]
         MCP["MCP client redirect<br/>(mcp.json)"]
         BASEURL["Base-URL / reverse-proxy<br/>(Ollama, LM Studio, config-URL apps)"]
         PROXY["Scoped HTTPS MITM proxy<br/>(elazarl/goproxy) — no-hook native apps"]
@@ -80,7 +79,6 @@ flowchart TB
     end
 
     BROWSER --> ROUTER
-    HOOKS --> ROUTER
     MCP --> ROUTER
     BASEURL --> ROUTER
     PROXY --> ROUTER
@@ -95,23 +93,22 @@ flowchart TB
     CFG --> POLICY
 ```
 
-> **Implementation status (S0 capture surfaces).** S0 exposes **five capture
+> **Implementation status (S0 capture surfaces).** S0 exposes **four capture
 > surfaces**, all config-driven (`capture.*` in `promptfence.yaml`), all
 > default-on, all bound to loopback, and all sharing one fail-closed verdict
 > pipeline (`normalize → S1 Evaluate → enforce`). The unified host
-> `cmd/pfcapture` starts only the enabled surfaces. Four surfaces are
+> `cmd/pfcapture` starts only the enabled surfaces. Three surfaces are
 > **certificate-free**; only the MITM surface terminates TLS and needs a trusted
 > CA.
 >
 > | Surface | Mechanism | Config key | Default | CA? |
 > |---|---|---|---|---|
 > | **Web AI** (ChatGPT, Claude.ai, Gemini, Copilot, Perplexity, any site) | Browser extension → cert-free ingest endpoint (`checksvc`) | `capture.browser.enabled` | on | No |
-> | **AI coding tools** (Claude Code, Cursor, Copilot) | Native hooks (`UserPromptSubmit`, `beforeSubmitPrompt`) → cert-free ingest | `capture.hooks.enabled` | on | No |
 > | **MCP clients** (Claude Desktop, Cursor, …) | `mcp.json` stdio redirect → cert-free ingest | `capture.mcp.enabled` | on | No |
 > | **Local model servers** (Ollama, LM Studio) + config-URL apps | Base-URL redirect → reverse-proxy gateway (`gateway`) | `capture.base_url.enabled` | on | No |
 > | **Native chat apps** (ChatGPT / Claude desktop, other no-hook clients) | Scoped HTTPS MITM (`mitm/proxy` + local CA in `mitm/ca`) + MDM-pushed CA | `capture.mitm.enabled` | on | **Yes** |
 >
-> The certificate-free surfaces (browser/hooks/mcp) POST plaintext to a single
+> The certificate-free surfaces (browser and MCP) POST plaintext to a single
 > shared loopback **ingest endpoint** (`checksvc`, `capture.ingest_listen`) and
 > enforce the returned verdict client-side; each self-identifies via the
 > `X-PromptFence-Source` header and is gated per-surface. The base-URL surface
@@ -543,7 +540,7 @@ transport:
 | **BLOCK** | refuse to forward, visible reason | secrets (fail-closed), PCI, policy-blocked |
 
 - Enforcement lives in **S0 (Go)** and acts on the **outbound request** captured by any
-  of the five surfaces (browser / hooks / MCP / base-URL / MITM). The
+  of the four surfaces (browser / MCP / base-URL / MITM). The
   certificate-free surfaces enforce client-side on the verdict S0 returns; the
   base-URL and MITM surfaces enforce inline before forwarding.
 - **Fail-closed for secrets:** any confirmed secret → BLOCK, even offline, even while an
@@ -588,9 +585,7 @@ flowchart LR
 |---|---|---|---|
 | Interception + enforcement (S0) | Go + `elazarl/goproxy` (MITM surface only) | BSD | Martian/gomitmproxy rejected |
 | Browser extension | Vanilla JS (Manifest V3) | — | cert-free; posts to the loopback ingest endpoint |
-| AI coding-tool hooks | Shell / Node (Claude Code, Cursor) | — | cert-free; `UserPromptSubmit` / `beforeSubmitPrompt` |
 | MCP redirect | Node stdio wrapper | — | cert-free; `mcp.json` |
-| IDE extension client | TypeScript (VS Code/Cursor) | — | thin client to the ingest endpoint |
 | Core / orchestration / policy (S1) | Go | BSD | |
 | Text extraction (S2) | C++ wrapper of xberg/Kreuzberg | check + pin | pin version |
 | Deterministic engine (S3) | **C++** + Vectorscan | Vectorscan BSD-3 (5.4 fork) | Hyperscan 5.5+ is closed |

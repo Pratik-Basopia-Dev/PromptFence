@@ -192,6 +192,9 @@ func TestRunChecksvcEndpoint(t *testing.T) {
 	body := `{"model":"m","messages":[{"role":"user","content":"hello"}]}`
 	req, _ := http.NewRequest(http.MethodPost, "http://"+checkListen+"/v1/promptfence/check", strings.NewReader(body))
 	req.Header.Set("X-PromptFence-Target", "openai")
+	// A source header is required now that checksvc has no default surface: a
+	// header-less request fails closed. Real cert-free clients always send one.
+	req.Header.Set("X-PromptFence-Source", "browser")
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := http.DefaultClient.Do(req)

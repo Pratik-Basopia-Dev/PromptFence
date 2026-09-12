@@ -7,19 +7,18 @@
 ALLOW / WARN / REDACT / BLOCK on the outbound request.
 
 **Decisions locked for this component:**
-- Capture through **five config-driven surfaces**, all default-on, all loopback,
-  all sharing one verdict pipeline. Four are **certificate-free**; only the MITM
+- Capture through **four config-driven surfaces**, all default-on, all loopback,
+  all sharing one verdict pipeline. Three are **certificate-free**; only the MITM
   surface needs a trusted CA:
 
   | Surface | Config key | Mechanism | CA? |
   |---|---|---|---|
   | Web AI (browser) | `capture.browser.enabled` | browser extension → ingest endpoint | No |
-  | AI coding tools | `capture.hooks.enabled` | native hooks (`UserPromptSubmit`/`beforeSubmitPrompt`) → ingest endpoint | No |
   | MCP clients | `capture.mcp.enabled` | `mcp.json` stdio redirect → ingest endpoint | No |
   | Local model servers / config-URL apps | `capture.base_url.enabled` | base-URL redirect → reverse-proxy gateway | No |
   | Native no-hook chat apps | `capture.mitm.enabled` | scoped HTTPS MITM + MDM-pushed CA | **Yes** |
 
-- The certificate-free surfaces (browser/hooks/mcp) POST plaintext to a single
+- The certificate-free surfaces (browser/mcp) POST plaintext to a single
   shared loopback **ingest endpoint** (`checksvc`) and enforce the returned
   verdict client-side; each self-identifies via `X-PromptFence-Source` and is
   gated per-surface.
@@ -61,7 +60,6 @@ requires cannot be obtained** (e.g. S1 unreachable → block), and **never act s
 flowchart TB
     subgraph CLIENTS["Cert-free client surfaces (JS/TS/shell)"]
         BROWSER["Browser extension"]
-        HOOKS["AI coding-tool hooks"]
         MCPW["MCP stdio wrapper"]
     end
 
@@ -80,7 +78,6 @@ flowchart TB
     S1["S1 — Main Core"]
 
     BROWSER -->|POST + X-PromptFence-Source| INGEST
-    HOOKS -->|POST + X-PromptFence-Source| INGEST
     MCPW -->|POST + X-PromptFence-Source| INGEST
     INGEST --> NORM
     GW --> NORM
@@ -98,13 +95,13 @@ flowchart TB
 
 | Sub-component | Lang | Role |
 |---|---|---|
-| Ingest endpoint (`checksvc`) | Go | Shared **cert-free** entry point for the browser/hooks/mcp surfaces: verdict-only `POST /v1/promptfence/check`, source-aware (`X-PromptFence-Source`), gated per-surface, fail-closed. Clients enforce the returned verdict. |
+| Ingest endpoint (`checksvc`) | Go | Shared **cert-free** entry point for the browser/mcp surfaces: verdict-only `POST /v1/promptfence/check`, source-aware (`X-PromptFence-Source`), gated per-surface, fail-closed. Clients enforce the returned verdict. |
 | Reverse-proxy gateway | Go | The **base-URL** surface: loopback reverse proxy in front of a local model port or config-URL app (plain HTTP, no TLS/CA) — normalize → verdict → enforce → forward inline (§4.1). |
 | Scoped MITM proxy | Go | The **MITM** surface: terminates TLS via the local CA for no-hook native apps, decrypting known providers only and tunneling the rest. The only surface needing a CA. |
 | TLS & CA manager | Go | Generates/stores the root CA, mints per-host leaf certs, installs trust (MDM in production). Used only by the MITM surface. |
 | Request normalizer | Go | Provider-specific parsers → one `InterceptRequest` (extract prompt text + attachments). |
 | Enforcer | Go | Applies the verdict; synthesizes block responses; rewrites bodies for redaction. Inline for gateway/MITM; returned as JSON spans for client-side surfaces. |
-| Client artifacts | JS/TS/shell | Browser extension, coding-tool hooks, MCP wrapper (under `clients/`); capture the prompt, call the ingest endpoint, and apply the verdict client-side. |
+| Client artifacts | JS/TS/shell | Browser extension, MCP wrapper (under `clients/`); capture the prompt, call the ingest endpoint, and apply the verdict client-side. |
 
 ---
 
@@ -117,7 +114,7 @@ their HTTPS to inspect it. The model: a **PromptFence root CA**, trusted locally
 (pushed via MDM in production), used to mint **per-host leaf certificates** on
 the fly, decrypting only known providers and tunneling all other TLS opaquely.
 Every other surface is certificate-free and never touches this path — the
-browser, hooks, and MCP surfaces read plaintext client-side, and the base-URL
+browser and MCP surfaces read plaintext client-side, and the base-URL
 surface proxies plain HTTP.
 
 ```mermaid
@@ -182,7 +179,7 @@ single biggest risk to coverage.
 - Maintain a **known-pinning host list** per target (validated during the target-integration
   spike) so behavior is predictable, not discovered at runtime.
 - This is why the MITM surface is a **scoped last resort**, not the default: where a client can
-  be captured cert-free (browser extension, native hook, or MCP redirect — all pre-send), we
+  be captured cert-free (browser extension or MCP redirect — all pre-send), we
   prefer that surface and never rely on MITM'ing a pinned client.
 
 ### 3.4 Selective interception — only decrypt AI traffic
@@ -226,25 +223,23 @@ the handshake cost is amortized across many requests instead of repeated cold.
 ## 4. Target interception matrix (Phase 1)
 
 **Certificate-free capture over MITM is a hard rule, not a preference:** **use a
-cert-free surface whenever the target exposes one (browser, cooperative hook,
-MCP redirect, or a configurable base URL); use MITM only when none is
+cert-free surface whenever the target exposes one (browser, MCP redirect, or a
+configurable base URL); use MITM only when none is
 available.** A cert-free surface has no TLS to terminate, no CA to trust, no
 socket held, and typically runs pre-send — the lowest-latency, lowest-memory
-path, and it sidesteps cert pinning entirely. (E.g. Claude Code exposes a
-`UserPromptSubmit` hook; Cursor exposes `beforeSubmitPrompt`; web apps are
+path, and it sidesteps cert pinning entirely. (E.g. web apps are
 covered by the browser extension; MCP clients by an `mcp.json` stdio redirect.)
-MITM is the **scoped last resort** for native apps with no hook and no
+MITM is the **scoped last resort** for native apps with no
 configurable base URL.
 
 | Target | Surface | Config key | CA? | Why |
 |---|---|---|---|---|
 | **Web AI** (ChatGPT, Claude.ai, Gemini, Copilot, Perplexity, any site) | Browser extension → ingest | `capture.browser` | No | Reads the prompt in-page pre-send; covers arbitrary web AI |
-| **Claude Code / Cursor / Copilot** | Native hooks → ingest | `capture.hooks` | No | Pre-submit hook is earliest + lowest overhead |
 | **MCP clients** (Claude Desktop, Cursor, …) | `mcp.json` stdio redirect → ingest | `capture.mcp` | No | Wrapper inspects tool-call/prompt content in the stdio stream |
 | **Local models** (Ollama, LM Studio, llama.cpp, vLLM, LocalAI, Jan …) + config-URL apps | Base-URL redirect → reverse-proxy gateway | `capture.base_url` | No | Plain HTTP on loopback; no MITM/CA; lowest overhead (§4.1) |
-| **Native no-hook chat apps** (standalone ChatGPT / Claude desktop, …) | Scoped HTTPS MITM | `capture.mitm` | **Yes** | Only path when no hook and no base URL exist |
+| **Native no-hook chat apps** (standalone ChatGPT / Claude desktop, …) | Scoped HTTPS MITM | `capture.mitm` | **Yes** | Only path when no base URL exists |
 
-**Footprint implication:** because four of the five surfaces are certificate-free
+**Footprint implication:** because three of the four surfaces are certificate-free
 and most targets are captured through them, the set of hosts that actually need
 MITM (§3.4 allowlist) shrinks to the **no-hook native apps** — so the double-TLS
 crypto cost is paid for very few connections on low-end devices.
@@ -307,7 +302,7 @@ InterceptRequest {
   `prompt_text` + S1 copy + rewritten collapses toward just the raw body), and the same span
   offsets drive REDACT rewriting (§7). This is the single biggest memory win and should be done
   before implementation.
-- **Zero/min-copy fast path.** For the common small-request case (native hook → normalize → S1
+- **Zero/min-copy fast path.** For the common small-request case (browser/MCP client → normalize → S1
   → ALLOW), S0 must use **borrowed/slice-based representations** and **avoid converting request
   bytes to Go strings** unless a parser genuinely requires it — no `memcpy` chains, no JSON
   reconstruction on the happy path. Borrow a buffer, hand S1 slices, release on completion. This
@@ -348,8 +343,8 @@ S0 holds the outbound request until it has a verdict. This must honor the two-ph
 from the parent design.
 
 **Two hold modes (per capture surface, §4):**
-- **Client-side capture (browser / hooks / MCP — cert-free, primary for most targets):** the
-  extension, native hook, or MCP redirect POSTs the pre-submit content to the ingest endpoint,
+- **Client-side capture (browser / MCP — cert-free, primary for most targets):** the
+  extension or MCP redirect POSTs the pre-submit content to the ingest endpoint,
   awaits the verdict, then lets the client send (or blocks/redacts it). No socket is held open
   on S0 and no TLS decrypt happens — lowest overhead.
 - **In-path proxy (base-URL gateway / scoped MITM):** the request is already on the wire, so S0
@@ -394,7 +389,7 @@ flowchart TB
   measure p99, not just p50.
 - **Document-sized input (large attachment):** the full verdict takes seconds–minutes →
   **cannot block the socket that long**. Handling:
-  - **Client-side path (browser / hooks / MCP):** show "Scanning large document… X%" and hold
+  - **Client-side path (browser / MCP):** show "Scanning large document… X%" and hold
     the send in the client UI until the async job resolves (best UX — a reason the cert-free
     client-side surfaces exist alongside the proxy surfaces).
   - **Proxy-only path (base-URL / MITM, no client UI):** hold with a bounded timeout; on exceed, **fail-closed**
@@ -408,7 +403,7 @@ flowchart TB
 | Verdict | On the wire | Developer sees |
 |---|---|---|
 | **ALLOW** | forward original body unchanged | nothing (optional audit log) |
-| **WARN** | forward original body | non-blocking notice (client-side notice via extension/hook/MCP, or proxy-injected header where visible) |
+| **WARN** | forward original body | non-blocking notice (client-side notice via extension/MCP, or proxy-injected header where visible) |
 | **REDACT** | forward a **rewritten body** with flagged spans replaced (e.g. `██`/token), re-serialized to the provider's exact schema | notice listing what was redacted |
 | **BLOCK** | do **not** forward; return a **synthesized error** to the client | clear reason: which category/rule blocked it |
 
@@ -481,9 +476,9 @@ client spikes latency. These are first-class, not afterthoughts.
 | `chat` | fast + inline full verdict (~0.1–0.6 s) | measured at **p99** |
 | `document` | held with progress UI / bounded timeout | see §6 |
 
-50 ms is the **ceiling, not the goal**. For client-side capture (native hook) the S0-added overhead
+50 ms is the **ceiling, not the goal**. For client-side capture (browser/MCP) the S0-added overhead
 should budget roughly: capture < 1–2 ms, normalize < 1 ms, IPC < 1–2 ms, fast verdict < 3–5 ms
-→ **S0 total p50 < 5 ms, p95 < 10 ms**. Sub-10 ms p95 on native hooks is the real product goal.
+→ **S0 total p50 < 5 ms, p95 < 10 ms**. Sub-10 ms p95 on client-side capture is the real product goal.
 
 **Memory budgets & backpressure:**
 - **Max in-memory body size** — bodies above the cap **spill to mmap/temp file**, not RAM.
@@ -532,7 +527,7 @@ buffers — drives idle RSS. Make these explicit or the "small idle RSS" target 
 | Situation | Behavior |
 |---|---|
 | S1 Core unreachable | **Fail-closed on missing verdict:** the required authoritative verdict is unavailable → **block** AI egress until Core is back (configurable grace for non-secret categories). S0 does **not** run any embedded classifier — it blocks because it can't get a verdict, not because it detected anything. |
-| Certificate pinning blocks MITM | Surface + apply pinned-host policy (default block); prefer a cert-free surface (browser / hooks / MCP) for that client where one exists. |
+| Certificate pinning blocks MITM | Surface + apply pinned-host policy (default block); prefer a cert-free surface (browser / MCP) for that client where one exists. |
 | Large-doc scan exceeds timeout (proxy path) | Fail-closed: reject with retry message; never forward unscanned. |
 | Malformed / unknown provider body | Treat as inspectable; if unparseable and policy requires, block with reason. |
 | Unknown / omitted ingest source tag | Fail-closed: the ingest endpoint blocks a request whose `X-PromptFence-Source` is missing or unrecognized, or whose surface is disabled in config. |

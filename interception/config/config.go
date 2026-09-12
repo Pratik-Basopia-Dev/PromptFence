@@ -45,7 +45,7 @@ const (
 	defaultGRPCAddress  = "unix:///run/promptfence/s1.sock"
 
 	// Capture-surface defaults. The ingest endpoint is the cert-free entry point
-	// shared by the browser, hooks, and MCP surfaces; MITM binds its own port.
+	// shared by the browser and MCP surfaces; MITM binds its own port.
 	defaultIngestListen = "127.0.0.1:8788"
 	defaultMITMListen   = "127.0.0.1:8080"
 )
@@ -58,22 +58,21 @@ type Config struct {
 }
 
 // CaptureConfig selects which capture surfaces S0 runs. Every surface defaults
-// ON; set its `enabled: false` to turn it off. The browser, hooks, and MCP
-// surfaces are certificate-free — they post plaintext to the shared loopback
-// ingest endpoint and enforce the returned verdict client-side. base_url reuses
-// the loopback reverse-proxy gateway. mitm is the only surface that needs a
-// trusted CA, and it is scoped to applications that expose no cooperative hook
-// (standalone ChatGPT/Claude desktop and other no-hook clients).
+// ON; set its `enabled: false` to turn it off. The browser and MCP surfaces are
+// certificate-free — they post plaintext to the shared loopback ingest endpoint
+// and enforce the returned verdict client-side. base_url reuses the loopback
+// reverse-proxy gateway. mitm is the only surface that needs a trusted CA, and
+// it is scoped to applications that cannot be reconfigured to a base URL
+// (standalone ChatGPT/Claude desktop and other native clients).
 //
 // All listeners are loopback-only (validated at load) so S0 never exposes a
 // capture port off-device.
 type CaptureConfig struct {
 	// IngestListen is the loopback address of the shared verdict-only endpoint
-	// that the certificate-free surfaces (browser/hooks/mcp) post to.
+	// that the certificate-free surfaces (browser/mcp) post to.
 	IngestListen string `yaml:"ingest_listen"`
 
 	Browser SurfaceConfig `yaml:"browser"`
-	Hooks   SurfaceConfig `yaml:"hooks"`
 	MCP     SurfaceConfig `yaml:"mcp"`
 	BaseURL SurfaceConfig `yaml:"base_url"`
 	MITM    MITMConfig    `yaml:"mitm"`
@@ -221,7 +220,6 @@ func (c *Config) applyDefaults() {
 	// Make every surface's default-on explicit so validation and all call sites
 	// see a concrete bool rather than a nil pointer.
 	setDefaultBool(&cap.Browser.Enabled, true)
-	setDefaultBool(&cap.Hooks.Enabled, true)
 	setDefaultBool(&cap.MCP.Enabled, true)
 	setDefaultBool(&cap.BaseURL.Enabled, true)
 	setDefaultBool(&cap.MITM.Enabled, true)
@@ -266,9 +264,9 @@ func (c CaptureConfig) validate(gatewayListen string) error {
 			return err
 		}
 	}
-	// The ingest listener is shared by browser/hooks/mcp, so it binds when ANY of
+	// The ingest listener is shared by browser/mcp, so it binds when ANY of
 	// those cert-free surfaces is enabled.
-	if c.Browser.IsEnabled() || c.Hooks.IsEnabled() || c.MCP.IsEnabled() {
+	if c.Browser.IsEnabled() || c.MCP.IsEnabled() {
 		if err := claim("ingest_listen", c.IngestListen); err != nil {
 			return err
 		}

@@ -1,6 +1,6 @@
 # PromptFence S0 — Interception & Enforcement
 
-S0 is the local data-plane edge: it captures AI-bound traffic across **five
+S0 is the local data-plane edge: it captures AI-bound traffic across **four
 capture surfaces** (all on loopback), asks S1 for a `Verdict`, and enforces
 **ALLOW / WARN / REDACT / BLOCK** on the outbound request *before* it reaches the
 AI provider. S0 never classifies content — it only enforces the decision S1
@@ -31,7 +31,7 @@ optional TLS/mTLS). See [Transports](#transports) and [docs/transport.md](docs/t
 | [gateway/](gateway/) | The loopback reverse proxy: capture → normalize → Evaluate → enforce → forward. |
 | [mitm/ca/](mitm/ca/) | Local root CA + on-demand per-host leaf minting for the MITM surface. |
 | [mitm/proxy/](mitm/proxy/) | `elazarl/goproxy` MITM handler bound to the verdict pipeline; decrypts known providers only, tunnels the rest. The **only** surface needing a CA. |
-| [checksvc/](checksvc/) | The shared, cert-free **ingest endpoint** (`POST /v1/promptfence/check`) for the browser, hooks, and MCP surfaces; source-aware (`X-PromptFence-Source`) and gated per-surface. |
+| [checksvc/](checksvc/) | The shared, cert-free **ingest endpoint** (`POST /v1/promptfence/check`) for the browser and MCP surfaces; source-aware (`X-PromptFence-Source`) and gated per-surface. |
 | [engine/](engine/) | **Throwaway** stub of S1 (fixed rule set) so S0 runs end-to-end. Real detection is a separate component. |
 | [proto/](proto/) | S0↔S1 wire schema (protobuf): `InterceptRequest` + `Verdict`; generated code committed. |
 | [transport/](transport/) | S0↔S1 transport layer: `shared_memory` (mmap arena + UDS) and `grpc` (UDS/TCP + TLS/mTLS). |
@@ -41,7 +41,7 @@ optional TLS/mTLS). See [Transports](#transports) and [docs/transport.md](docs/t
 | [cmd/pfcapture/](cmd/pfcapture/) | **Unified capture host**: starts only the surfaces enabled in `capture.*` (base-URL gateway, shared cert-free ingest, scoped MITM), all loopback. |
 | [cmd/pfproxy/](cmd/pfproxy/) | Standalone MITM-surface host + optional ingest endpoint; capture via `HTTP(S)_PROXY`. |
 | [cmd/pfshim/](cmd/pfshim/) | CLI shim: injects proxy + CA-trust env vars, then `exec`s the wrapped command. |
-| [clients/](../clients/) | Cert-free client artifacts: [browser-ext](../clients/browser-ext/), [hooks](../clients/hooks/), [mcp-proxy](../clients/mcp-proxy/), and the [vscode-ext](../clients/vscode-ext/) — all post to the ingest endpoint. |
+| [clients/](../clients/) | Cert-free client artifacts: [browser-ext](../clients/browser-ext/) and [mcp-proxy](../clients/mcp-proxy/) — all post to the ingest endpoint. |
 
 ## Build, test, run
 
@@ -82,23 +82,22 @@ real gateway configuration.
 
 ## Capture surfaces
 
-S0 captures AI-bound traffic through **five surfaces**, all configured under
+S0 captures AI-bound traffic through **four surfaces**, all configured under
 `capture.*` in `promptfence.yaml`, all default-on, all loopback-bound, and all
 sharing the same fail-closed / leak-free / ALLOW · WARN · REDACT · BLOCK
-contract. `cmd/pfcapture` starts only the enabled ones. Four are
+contract. `cmd/pfcapture` starts only the enabled ones. Three are
 **certificate-free**; only the MITM surface terminates TLS.
 
 | Surface | Config key | Mechanism | CA? |
 |---|---|---|---|
 | **Web AI** (browser) | `capture.browser.enabled` | [browser extension](../clients/browser-ext/) → ingest endpoint | No |
-| **AI coding tools** | `capture.hooks.enabled` | [native hooks](../clients/hooks/) (`UserPromptSubmit`/`beforeSubmitPrompt`) → ingest endpoint | No |
 | **MCP clients** | `capture.mcp.enabled` | [`mcp.json` redirect](../clients/mcp-proxy/) → ingest endpoint | No |
 | **Local model servers / config-URL apps** | `capture.base_url.enabled` | base-URL redirect → reverse-proxy `gateway` (`gateway.listen`) | No |
 | **Native no-hook chat apps** | `capture.mitm.enabled` | scoped HTTPS MITM (`mitm/proxy`) + MDM-pushed CA | **Yes** |
 
-The three certificate-free surfaces share one loopback **ingest endpoint**
+The two certificate-free surfaces share one loopback **ingest endpoint**
 (`checksvc`, at `capture.ingest_listen`, default `127.0.0.1:8788`): each POSTs
-the provider-shaped body with `X-PromptFence-Source: browser|hook|mcp`, receives
+the provider-shaped body with `X-PromptFence-Source: browser|mcp`, receives
 the verdict as JSON, and enforces it client-side. `checksvc` gates each surface
 by its config toggle and fails closed on an unknown/omitted source.
 

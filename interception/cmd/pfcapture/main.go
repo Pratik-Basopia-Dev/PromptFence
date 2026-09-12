@@ -4,7 +4,7 @@
 // BLOCK:
 //
 //   - base_url        -> reverse-proxy gateway (config.gateway.listen)
-//   - browser/hooks/mcp -> shared cert-free ingest endpoint (capture.ingest_listen)
+//   - browser/mcp     -> shared cert-free ingest endpoint (capture.ingest_listen)
 //   - mitm            -> scoped HTTPS MITM proxy (capture.mitm.listen; needs a CA)
 //
 // A disabled surface binds no socket. Pair pfcapture with a running `s1` host.
@@ -151,16 +151,15 @@ func buildServers(cfg config.Config, client transport.Client, caDir string, log 
 		servers = append(servers, newSrv("base_url", cfg.Gateway.Listen, g))
 	}
 
-	// browser/hooks/mcp: the shared cert-free ingest endpoint. It binds once and
+	// browser/mcp: the shared cert-free ingest endpoint. It binds once and
 	// admits only the enabled cert-free surfaces via the AllowSource gate.
-	if cfg.Capture.Browser.IsEnabled() || cfg.Capture.Hooks.IsEnabled() || cfg.Capture.MCP.IsEnabled() {
+	if cfg.Capture.Browser.IsEnabled() || cfg.Capture.MCP.IsEnabled() {
 		h := checksvc.New(client, checksvc.Options{
 			MaxBodyBytes: cfg.Gateway.MaxBodyBytes,
 			Logger:       log,
-			// Strict attribution: on the multiplexed host a header-less request
-			// must fail closed rather than be silently attributed to a surface.
-			RequireSource: true,
-			AllowSource:   enabledSources(cfg.Capture),
+			// Strict attribution: with no DefaultSource, a header-less request
+			// fails closed rather than being silently attributed to a surface.
+			AllowSource: enabledSources(cfg.Capture),
 		})
 		servers = append(servers, newSrv("ingest", cfg.Capture.IngestListen, h))
 	}
@@ -192,17 +191,11 @@ func buildServers(cfg config.Config, client transport.Client, caDir string, log 
 }
 
 // enabledSources returns the AllowSource gate for the ingest endpoint. Each
-// config surface maps to its Source tag(s): the hooks surface also admits the
-// legacy IDE/CLI tags, which name the same AI-coding-tool surface.
+// config surface maps to its Source tag.
 func enabledSources(cap config.CaptureConfig) func(model.Source) bool {
 	allowed := map[model.Source]bool{}
 	if cap.Browser.IsEnabled() {
 		allowed[model.SourceBrowser] = true
-	}
-	if cap.Hooks.IsEnabled() {
-		allowed[model.SourceHook] = true
-		allowed[model.SourceIDE] = true
-		allowed[model.SourceCLI] = true
 	}
 	if cap.MCP.IsEnabled() {
 		allowed[model.SourceMCP] = true
