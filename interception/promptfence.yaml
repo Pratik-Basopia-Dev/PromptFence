@@ -1,0 +1,78 @@
+# PromptFence S0 gateway configuration.
+#
+# The gateway captures AI-bound traffic on a loopback port, asks the S1 host
+# for a verdict over the configured transport (see the `transport:` block
+# below), and enforces it on the wire.
+#
+# The unified capture host (cmd/pfcapture) reads this same file. It starts only
+# the capture surfaces enabled under `capture:` below, all bound to loopback,
+# each running the same verdict pipeline (ALLOW/WARN/REDACT/BLOCK). The
+# standalone MITM host (cmd/pfproxy) also reuses this file unchanged. See
+# docs/mitm.md and ../docs/architecture.md §3.
+
+gateway:
+  listen: "127.0.0.1:8787"            # loopback only (validated)
+  upstream: "http://127.0.0.1:11434"  # real AI endpoint (e.g. Ollama / OpenAI-compatible)
+  max_body_bytes: 8388608             # 8 MiB; larger requests fail closed
+
+  # HTTP server / upstream client tuning (milliseconds). The upstream client
+  # deliberately has no total timeout so streamed responses are not truncated;
+  # it bounds connection setup instead.
+  read_header_timeout_ms: 10000
+  idle_timeout_ms: 120000
+  shutdown_timeout_ms: 10000
+  upstream_dial_timeout_ms: 5000
+  upstream_response_header_timeout_ms: 30000
+  upstream_tls_handshake_timeout_ms: 10000
+
+# S0↔S1 transport — shared_memory (default, local-only) or grpc (local/remote)
+transport:
+  mode: shared_memory                 # shared_memory (default) | grpc
+  shared_memory:                      # local-only
+    control_socket: "unix:///tmp/pf-demo/s1-control.sock"
+    arena_path:     "/tmp/pf-demo/s1-arena"
+    slots: 8
+    slot_bytes: 16777216              # must be >= gateway.max_body_bytes + envelope
+    auth_token_env: ""
+    dial_timeout_ms: 2000
+    call_timeout_ms: 5000
+  grpc:
+    address: "unix:///run/promptfence/s1.sock"   # unix:// local | tcp://host:port remote
+    auth_token_env: ""                # shared token (env var name); or use mTLS for auth
+    dial_timeout_ms: 5000
+    call_timeout_ms: 5000
+    keepalive_ms: 30000
+    tls:                              # tcp:// remote requires: tls.enabled=true, insecure_skip_verify=false,
+                                       # and auth via auth_token_env OR full mTLS (ca_file + cert_file + key_file)
+      enabled: false
+      insecure_skip_verify: false     # MUST be false for tcp:// remote
+      server_name: ""
+      ca_file: ""                     # for mTLS: CA that signed client certs (server-side) or server cert (client-side)
+      cert_file: ""                   # for mTLS: set with key_file
+      key_file: ""
+
+# Capture surfaces — which entry points S0 runs (cmd/pfcapture).
+#
+# Every surface defaults ON; set `enabled: false` to turn one off. An omitted
+# `enabled:` key means on (only an explicit false disables). All listeners are
+# loopback-only (validated at load), and no two enabled surfaces may share a
+# port. Four surfaces are certificate-free; only `mitm` terminates TLS and needs
+# a trusted CA (installed via MDM in production).
+capture:
+  # Shared cert-free ingest endpoint for the browser/hooks/mcp surfaces. They
+  # POST plaintext here and enforce the returned verdict client-side.
+  ingest_listen: "127.0.0.1:8788"
+
+  browser:                # Web AI via the browser extension (ChatGPT, Claude.ai, Gemini, …)
+    enabled: true
+  hooks:                  # AI coding tools via native hooks (Claude Code, Cursor, Copilot)
+    enabled: true
+  mcp:                    # MCP clients via mcp.json redirect (Claude Desktop, Cursor, …)
+    enabled: true
+  base_url:               # Local model servers / config-URL apps via the reverse-proxy gateway (see gateway.listen)
+    enabled: true
+
+  mitm:                   # Native no-hook chat apps via scoped HTTPS MITM (the only surface needing a CA)
+    enabled: true
+    listen: "127.0.0.1:8080"
+    ca_dir: ""            # empty => cmd/pfcapture -ca-dir default (per-user config dir)

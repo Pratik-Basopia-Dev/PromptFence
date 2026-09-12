@@ -1,0 +1,154 @@
+/**
+ * background.js - PromptFence MV3 service worker.
+ *
+ * Sole responsibility: relay a plaintext prompt from a content script to the
+ * S0 loopback ingest endpoint and return the verdict. The service worker is
+ * the only component with host permission for 127.0.0.1, which keeps the
+ * cross-origin POST out of the page's own fetch context (and out of reach of
+ * page scripts).
+ *
+ * SECURITY / PRIVACY:
+ *   - Fail-closed: any network error, timeout, non-200 status, or unparseable
+ *     body yields a BLOCK verdict. The page must never send on our failure.
+ *   - We never log prompt content. Only the action string and coarse metadata
+ *     (length as a number, never the text) may be logged, and even that is off
+ *     by default.
+ */
+
+// ---- Ingest contract ------------------------------------------------------
+
+const INGEST_URL = "http://127.0.0.1:8788/v1/promptfence/check";
+const SOURCE = "browser"; // X-PromptFence-Source value for this surface.
+const REQUEST_TIMEOUT_MS = 3000;
+
+// A synthetic block verdict used on every failure path. Kept as a factory so
+// callers get a fresh object (no shared-mutable-state surprises).
+function failClosed(reason) {
+  return {
+    action: "block",
+    reason: reason || "PromptFence check failed",
+    notice:
+      "PromptFence could not verify this prompt, so it was blocked. Is the local PromptFence service running?",
+    redactions: [],
+  };
+}
+
+/**
+ * Maps a supported host to the provider hint the ingest endpoint understands.
+ * Returns null when unknown (the header is then omitted; the server treats it
+ * as unknown and normalizes best-effort).
+ */
+function targetForHost(host) {
+  if (!host) return null;
+  if (host === "chatgpt.com" || host === "chat.openai.com") return "openai";
+  if (host === "claude.ai") return "anthropic";
+  // Gemini / Copilot / Perplexity have no first-class provider mapping in the
+  // ingest normalizer yet; omit the hint and let the server treat as unknown.
+  return null;
+}
+
+/**
+ * Posts an OpenAI-style body carrying the raw prompt text to the ingest
+ * endpoint and returns a normalized verdict. Never throws.
+ *
+ * @param {string} promptText - the exact text the user is about to submit.
+ * @param {string} host       - the page hostname (for the optional target hint).
+ */
+async function checkPrompt(promptText, host) {
+  // Guard: an empty prompt is nothing to send; treat as allow so the extension
+  // never wedges a legitimately empty affordance. (The page still validates.)
+  if (typeof promptText !== "string" || promptText.length === 0) {
+    return { action: "allow", reason: "", notice: "", redactions: [] };
+  }
+
+  const body = JSON.stringify({
+    model: "unknown",
+    messages: [{ role: "user", content: promptText }],
+  });
+
+  const headers = {
+    "Content-Type": "application/json",
+    "X-PromptFence-Source": SOURCE,
+  };
+  const target = targetForHost(host);
+  if (target) headers["X-PromptFence-Target"] = target;
+  if (host) headers["X-PromptFence-Host"] = host;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+  let resp;
+  try {
+    resp = await fetch(INGEST_URL, {
+      method: "POST",
+      headers,
+      body,
+      signal: controller.signal,
+      // Loopback POST; no credentials, no cache.
+      credentials: "omit",
+      cache: "no-store",
+      mode: "cors",
+    });
+  } catch (_e) {
+    // Network error, DNS, refused connection, or abort (timeout).
+    return failClosed("PromptFence service unreachable");
+  } finally {
+    clearTimeout(timer);
+  }
+
+  // 403 is an explicit block; any other non-200 is a failure => fail closed.
+  if (resp.status === 403) {
+    // Still parse the body to surface reason/notice if present.
+    const v = await safeParseVerdict(resp);
+    return v.action === "block" ? v : failClosed("Blocked by policy");
+  }
+  if (resp.status !== 200) {
+    return failClosed(`PromptFence returned HTTP ${resp.status}`);
+  }
+
+  return await safeParseVerdict(resp);
+}
+
+/**
+ * Parses a Response into a verdict, coercing to fail-closed on any surprise.
+ * Only a well-formed object with a known action is trusted.
+ */
+async function safeParseVerdict(resp) {
+  let data;
+  try {
+    data = await resp.json();
+  } catch (_e) {
+    return failClosed("PromptFence returned an unreadable response");
+  }
+  if (!data || typeof data.action !== "string") {
+    return failClosed("PromptFence returned a malformed verdict");
+  }
+  const action = data.action;
+  if (
+    action !== "allow" &&
+    action !== "warn" &&
+    action !== "redact" &&
+    action !== "block"
+  ) {
+    return failClosed("PromptFence returned an unknown action");
+  }
+  return {
+    action,
+    reason: typeof data.reason === "string" ? data.reason : "",
+    notice: typeof data.notice === "string" ? data.notice : "",
+    redactions: Array.isArray(data.redactions) ? data.redactions : [],
+  };
+}
+
+// ---- Message plumbing -----------------------------------------------------
+
+// The content script sends { type: "pf-check", text, host }. We reply with the
+// verdict object. Returning true keeps the sendResponse channel open for the
+// async fetch.
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (!msg || msg.type !== "pf-check") return false;
+  checkPrompt(msg.text, msg.host)
+    .then((verdict) => sendResponse(verdict))
+    .catch(() => sendResponse(failClosed("PromptFence internal error")));
+  return true; // async response
+});

@@ -8,8 +8,8 @@ provider-agnostic `InterceptRequest` (with zero-copy spans + attachment refs), a
 `Verdict` (`ALLOW / WARN / REDACT / BLOCK`) to produce the bytes that go on the wire.
 
 This slice has **no network, no TLS, no OS trust stores, no gRPC**. It is `body []byte` in →
-bytes out. That seam is exactly where the proxy, local gateway, CLI shim and IDE client
-(later slices) will plug in.
+bytes out. That seam is exactly where the five capture surfaces (base-URL gateway, scoped
+MITM proxy, and the cert-free browser/hooks/MCP ingest) plug in.
 
 ---
 
@@ -30,14 +30,14 @@ bytes out. That seam is exactly where the proxy, local gateway, CLI shim and IDE
   library `testing`, ~100% coverage, native fuzz on the parsers.
 
 **Non-goals (deferred to later slices, explicitly)**
-- TLS/CA manager, MITM proxy engine, local gateway, CLI shim, IDE client.
+- TLS/CA manager, MITM proxy engine, base-URL gateway, cert-free ingest endpoint + clients.
 - gRPC/shared-memory client to S1 Core (this slice defines the *types* crossing that seam,
   not the transport).
 - `mmap`/disk-spill tiering for >2 MB bodies, `sync.Pool` buffer reuse, `GOMEMLIMIT`/`GOGC`
   tuning, backpressure caps (parent §9, §12.8 — these are benchmark-tuning, not correctness).
 - Large-document async / progress lifecycle (parent §6).
-- Populating `Path` attachments from a CLI/IDE hook (the *model* supports it now; the hook
-  capture layer is a later slice).
+- Populating `Path` attachments from a client-side hook (the *model* supports it now; the
+  hook capture layer is a later slice).
 
 ---
 
@@ -74,10 +74,13 @@ const (
 // Source, Target, EndpointClass are string-typed enums: readable in logs, cheap to compare.
 type Source string
 const (
-    SourceProxy        Source = "proxy"
-    SourceIDE          Source = "ide"
-    SourceCLI          Source = "cli"
-    SourceLocalGateway Source = "local_gateway"
+    SourceLocalGateway Source = "local_gateway" // base-URL surface (reverse-proxy gateway)
+    SourceProxy        Source = "proxy"          // MITM surface
+    SourceBrowser      Source = "browser"        // browser-extension ingest
+    SourceHook         Source = "hook"           // coding-tool hook ingest
+    SourceMCP          Source = "mcp"            // MCP-proxy ingest
+    SourceIDE          Source = "ide"            // legacy (vscode-ext); retained for compatibility
+    SourceCLI          Source = "cli"            // legacy; retained for compatibility
 )
 type Target string
 const (
@@ -274,6 +277,6 @@ Table-driven tests per package; every error branch exercised; `go test -cover` a
 
 ## 8. Open questions carried forward (not blockers for this slice)
 - Exact per-target endpoint→class mapping (parent §12.7).
-- CLI/IDE hook capture payload shape that populates `Path` attachments (later slice).
+- Client-side hook capture payload shape that populates `Path` attachments (later slice).
 - Whether unknown-target LLM-shaped bodies get a best-effort generic parser (parent §5) or are
   passed opaque; this slice treats them as opaque (no spans), which is the safe default.

@@ -1,0 +1,50 @@
+{
+  "manifest_version": 3,
+  "name": "PromptFence",
+  "version": "0.1.0",
+  "description": "Pre-send DLP checks for prompts typed into web AI apps. Enforces the local PromptFence verdict before a prompt leaves the browser.",
+
+  "// permissions": "scripting is only needed if we ever inject dynamically; we ship a static content script, so we keep the surface minimal. storage holds no prompt content, only the enabled flag and a cached endpoint.",
+  "permissions": ["storage"],
+
+  "// host_permissions": "loopback host is required so the service worker may POST to the S0 ingest endpoint. The web-AI origins are declared so the content script can run there.",
+  "host_permissions": [
+    "http://127.0.0.1:8788/*"
+  ],
+
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+
+  "// content_scripts": "One entry covering every supported web-AI surface. document_idle keeps us out of the critical render path; we hook submit affordances after the app has mounted.",
+  "content_scripts": [
+    {
+      "matches": [
+        "https://chatgpt.com/*",
+        "https://chat.openai.com/*",
+        "https://claude.ai/*",
+        "https://gemini.google.com/*",
+        "https://copilot.microsoft.com/*",
+        "https://www.perplexity.ai/*",
+        "https://perplexity.ai/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+
+  "action": {
+    "default_title": "PromptFence"
+  },
+
+  "icons": {},
+
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "promptfence@promptfence.local",
+      "strict_min_version": "115.0"
+    }
+  }
+}

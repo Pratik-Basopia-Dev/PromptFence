@@ -7,10 +7,28 @@
 ALLOW / WARN / REDACT / BLOCK on the outbound request.
 
 **Decisions locked for this component:**
-- Build **all three** interception paths: HTTPS MITM proxy, IDE extension, CLI shim.
-- Intercept HTTPS via a **local root CA + MITM**.
-- Phase-1 targets: **Claude Code (Anthropic API + CLI), Cursor, GitHub Copilot, OpenAI API,
-  ChatGPT web, `gh` CLI**.
+- Capture through **five config-driven surfaces**, all default-on, all loopback,
+  all sharing one verdict pipeline. Four are **certificate-free**; only the MITM
+  surface needs a trusted CA:
+
+  | Surface | Config key | Mechanism | CA? |
+  |---|---|---|---|
+  | Web AI (browser) | `capture.browser.enabled` | browser extension → ingest endpoint | No |
+  | AI coding tools | `capture.hooks.enabled` | native hooks (`UserPromptSubmit`/`beforeSubmitPrompt`) → ingest endpoint | No |
+  | MCP clients | `capture.mcp.enabled` | `mcp.json` stdio redirect → ingest endpoint | No |
+  | Local model servers / config-URL apps | `capture.base_url.enabled` | base-URL redirect → reverse-proxy gateway | No |
+  | Native no-hook chat apps | `capture.mitm.enabled` | scoped HTTPS MITM + MDM-pushed CA | **Yes** |
+
+- The certificate-free surfaces (browser/hooks/mcp) POST plaintext to a single
+  shared loopback **ingest endpoint** (`checksvc`) and enforce the returned
+  verdict client-side; each self-identifies via `X-PromptFence-Source` and is
+  gated per-surface.
+- MITM is **scoped** — used only for native apps that expose no cooperative hook
+  and no configurable base URL. It intercepts HTTPS via a **local root CA**,
+  decrypting only known providers and tunneling all other TLS opaquely.
+- The unified host `cmd/pfcapture` starts only the enabled surfaces.
+- Phase-1 providers: **Anthropic (Claude), OpenAI (ChatGPT/API)**, and any
+  OpenAI-compatible local runtime; web AI covered by the browser surface.
 
 ---
 
@@ -41,12 +59,17 @@ requires cannot be obtained** (e.g. S1 unreachable → block), and **never act s
 
 ```mermaid
 flowchart TB
-    subgraph S0["S0 — Interception & Enforcement (Go, + TS IDE client)"]
+    subgraph CLIENTS["Cert-free client surfaces (JS/TS/shell)"]
+        BROWSER["Browser extension"]
+        HOOKS["AI coding-tool hooks"]
+        MCPW["MCP stdio wrapper"]
+    end
+
+    subgraph S0["S0 — Interception & Enforcement (Go)"]
         direction TB
-        PROXY["Proxy engine<br/>(elazarl/goproxy)"]
-        GW["Local gateway<br/>(loopback reverse proxy<br/>for on-device models)"]
-        IDE["IDE extension client<br/>(VS Code / Cursor, TS)"]
-        CLI["CLI shim / env injector"]
+        INGEST["Ingest endpoint (checksvc)<br/>verdict-only, source-aware,<br/>per-surface gated"]
+        GW["Reverse-proxy gateway<br/>(base-URL surface;<br/>plain HTTP, no CA)"]
+        PROXY["Scoped MITM proxy<br/>(elazarl/goproxy;<br/>no-hook native apps)"]
         CAM["TLS & CA manager<br/>(root CA, leaf minting, trust install)"]
         NORM["Request normalizer<br/>→ InterceptRequest"]
         HOLD["Hold-for-verdict<br/>(sync prompt / async doc)"]
@@ -56,39 +79,46 @@ flowchart TB
 
     S1["S1 — Main Core"]
 
-    PROXY --> NORM
+    BROWSER -->|POST + X-PromptFence-Source| INGEST
+    HOOKS -->|POST + X-PromptFence-Source| INGEST
+    MCPW -->|POST + X-PromptFence-Source| INGEST
+    INGEST --> NORM
     GW --> NORM
-    IDE --> NORM
-    CLI --> NORM
-    CLI -.->|fallback routing| PROXY
+    PROXY --> NORM
     CAM --> PROXY
     NORM --> HOLD --> CLIENT
     CLIENT <-->|verdict / stream| S1
     HOLD --> ENF
-    ENF --> PROXY
-    ENF --> IDE
+    ENF -->|inline| GW
+    ENF -->|inline| PROXY
+    ENF -->|verdict JSON| INGEST
 ```
 
-**Seven sub-components:**
+**Sub-components:**
 
 | Sub-component | Lang | Role |
 |---|---|---|
-| Proxy engine | Go | Fallback / generic-client path: terminates TLS (MITM) for API/SDK/web targets, reads request bodies, forwards/blocks/rewrites |
-| Local gateway | Go | **Primary** capture for on-device models: loopback reverse proxy in front of the local model port (plain HTTP, no TLS/CA) — normalize → verdict → enforce → forward (§4.1) |
-| IDE extension client | TS | **Primary** capture for IDE targets (pre-send hook) + UX surface (warnings, block dialogs, redaction preview) + workspace trust/proxy config |
-| CLI shim / env injector | Go | **Primary** capture for CLI targets via pre-submit hook (reads prompt pre-send); also routes to the proxy + trusts the CA as fallback |
-| TLS & CA manager | Go | Generates/stores the root CA, mints per-host leaf certs, installs trust into the right stores |
-| Request normalizer | Go | Provider-specific parsers → one `InterceptRequest` (extract prompt text + attachments) |
-| Enforcer | Go | Applies the verdict on the wire; synthesizes block responses; rewrites bodies for redaction |
+| Ingest endpoint (`checksvc`) | Go | Shared **cert-free** entry point for the browser/hooks/mcp surfaces: verdict-only `POST /v1/promptfence/check`, source-aware (`X-PromptFence-Source`), gated per-surface, fail-closed. Clients enforce the returned verdict. |
+| Reverse-proxy gateway | Go | The **base-URL** surface: loopback reverse proxy in front of a local model port or config-URL app (plain HTTP, no TLS/CA) — normalize → verdict → enforce → forward inline (§4.1). |
+| Scoped MITM proxy | Go | The **MITM** surface: terminates TLS via the local CA for no-hook native apps, decrypting known providers only and tunneling the rest. The only surface needing a CA. |
+| TLS & CA manager | Go | Generates/stores the root CA, mints per-host leaf certs, installs trust (MDM in production). Used only by the MITM surface. |
+| Request normalizer | Go | Provider-specific parsers → one `InterceptRequest` (extract prompt text + attachments). |
+| Enforcer | Go | Applies the verdict; synthesizes block responses; rewrites bodies for redaction. Inline for gateway/MITM; returned as JSON spans for client-side surfaces. |
+| Client artifacts | JS/TS/shell | Browser extension, coding-tool hooks, MCP wrapper (under `clients/`); capture the prompt, call the ingest endpoint, and apply the verdict client-side. |
 
 ---
 
-## 3. TLS interception — local root CA + MITM
+## 3. TLS interception — local root CA + MITM (the MITM surface only)
 
-MITM is the **fallback / generic-client** path (§4): the API/SDK and web targets have no
-application hook, so S0 must decrypt their HTTPS. The model: a **PromptFence root CA**,
-trusted locally, used to mint **per-host leaf certificates** on the fly. Targets with a
-source hook (CLI/IDE) avoid this path entirely.
+MITM is the **scoped, last-resort** surface (§4): it exists only for **native
+apps that expose no cooperative hook and no configurable base URL** (standalone
+ChatGPT / Claude desktop and similar no-hook clients), where S0 must decrypt
+their HTTPS to inspect it. The model: a **PromptFence root CA**, trusted locally
+(pushed via MDM in production), used to mint **per-host leaf certificates** on
+the fly, decrypting only known providers and tunneling all other TLS opaquely.
+Every other surface is certificate-free and never touches this path — the
+browser, hooks, and MCP surfaces read plaintext client-side, and the base-URL
+surface proxies plain HTTP.
 
 ```mermaid
 sequenceDiagram
@@ -130,8 +160,9 @@ sequenceDiagram
 - Uninstall removes the root from all trust stores it was added to (tracked in a manifest).
 
 ### 3.2 Trust-store injection is per-target, not one-size-fits-all
-Different clients read trust from different places. The CA manager installs into each, and
-the CLI shim / IDE client set per-process env where a global store isn't honored:
+This applies to the **MITM surface only** — the four cert-free surfaces never touch a trust
+store. Different clients read trust from different places; in production the CA is pushed via
+MDM, but for local/dev use the CA manager installs into each store below:
 
 | Client family | Trusts CA via | Proxy routing via |
 |---|---|---|
@@ -150,8 +181,9 @@ single biggest risk to coverage.
   unmonitored egress can't slip through; configurable to allow-with-warning per policy).
 - Maintain a **known-pinning host list** per target (validated during the target-integration
   spike) so behavior is predictable, not discovered at runtime.
-- This is why we build **all three paths**: where the proxy can't MITM a pinned client, the
-  **IDE extension / CLI shim can capture content at the source** (pre-send) as a fallback.
+- This is why the MITM surface is a **scoped last resort**, not the default: where a client can
+  be captured cert-free (browser extension, native hook, or MCP redirect — all pre-send), we
+  prefer that surface and never rely on MITM'ing a pinned client.
 
 ### 3.4 Selective interception — only decrypt AI traffic
 The proxy sits on all routed traffic, but it must **not** decrypt everything. On the initial
@@ -193,49 +225,47 @@ the handshake cost is amortized across many requests instead of repeated cold.
 
 ## 4. Target interception matrix (Phase 1)
 
-**Source capture over MITM is a hard rule, not a preference:** **use source interception
-whenever the target provides a reliable pre-submit interception point with BLOCK capability;
-use MITM only when source interception is unavailable or insufficient.** A native hook has no
-TLS, no socket held, no HTTP parsing, and no body buffering — the lowest-latency, lowest-memory
-path by a wide margin. It also runs earlier (pre-send) and sidesteps cert pinning. (E.g. Claude
-Code exposes a `UserPromptSubmit` hook that runs before the prompt is processed; Cursor exposes
-pre/post agent-lifecycle hooks — both are ideal pre-submit BLOCK points.) The MITM proxy is the
-**fallback** for hooked targets, and the **primary only** for generic API/SDK/web clients that
-have no application hook.
+**Certificate-free capture over MITM is a hard rule, not a preference:** **use a
+cert-free surface whenever the target exposes one (browser, cooperative hook,
+MCP redirect, or a configurable base URL); use MITM only when none is
+available.** A cert-free surface has no TLS to terminate, no CA to trust, no
+socket held, and typically runs pre-send — the lowest-latency, lowest-memory
+path, and it sidesteps cert pinning entirely. (E.g. Claude Code exposes a
+`UserPromptSubmit` hook; Cursor exposes `beforeSubmitPrompt`; web apps are
+covered by the browser extension; MCP clients by an `mcp.json` stdio redirect.)
+MITM is the **scoped last resort** for native apps with no hook and no
+configurable base URL.
 
-| Target | Primary capture | Fallback | Why |
-|---|---|---|---|
-| **Claude Code CLI** | **CLI Hook** | Local proxy | Hook is earlier + lower overhead; Claude supports pre-submit hooks |
-| **Anthropic API / SDKs** | **Local HTTPS Proxy** | — | No application-specific hook available |
-| **Cursor** | **IDE Hook / Extension** | Local proxy | Better visibility into prompt submission; lower overhead |
-| **GitHub Copilot** | **IDE Extension / Hook** | Local proxy | IDE integration is more targeted than MITM |
-| **OpenAI API / SDKs** | **Local HTTPS Proxy** | — | Generic API clients need network interception |
-| **ChatGPT Web** | **Browser / HTTPS Proxy** | — | Browser extension can be an alternative later |
-| **`gh` CLI** | **CLI Shim / Hook** | Local proxy | Very low overhead |
-| **Copilot CLI** | **CLI Hook / Shim** | Local proxy | Same reason |
-| **Other AI CLIs** | **CLI Shim** | Local proxy | Gives broad CLI coverage |
-| **Local models** (Ollama, LM Studio, llama.cpp, vLLM, LocalAI, Jan …) | **Local Gateway** (reverse proxy on loopback) | CLI shim / env | Traffic never leaves the box and is plain HTTP on `localhost` — no MITM/CA needed; lowest overhead (§4.1) |
+| Target | Surface | Config key | CA? | Why |
+|---|---|---|---|---|
+| **Web AI** (ChatGPT, Claude.ai, Gemini, Copilot, Perplexity, any site) | Browser extension → ingest | `capture.browser` | No | Reads the prompt in-page pre-send; covers arbitrary web AI |
+| **Claude Code / Cursor / Copilot** | Native hooks → ingest | `capture.hooks` | No | Pre-submit hook is earliest + lowest overhead |
+| **MCP clients** (Claude Desktop, Cursor, …) | `mcp.json` stdio redirect → ingest | `capture.mcp` | No | Wrapper inspects tool-call/prompt content in the stdio stream |
+| **Local models** (Ollama, LM Studio, llama.cpp, vLLM, LocalAI, Jan …) + config-URL apps | Base-URL redirect → reverse-proxy gateway | `capture.base_url` | No | Plain HTTP on loopback; no MITM/CA; lowest overhead (§4.1) |
+| **Native no-hook chat apps** (standalone ChatGPT / Claude desktop, …) | Scoped HTTPS MITM | `capture.mitm` | **Yes** | Only path when no hook and no base URL exist |
 
-**Footprint implication:** because most interactive targets capture at the source, the set of
-hosts that actually need MITM (§3.4 allowlist) shrinks to the **generic API/SDK and web**
-paths — so the double-TLS crypto cost is paid for even fewer connections on low-end devices.
+**Footprint implication:** because four of the five surfaces are certificate-free
+and most targets are captured through them, the set of hosts that actually need
+MITM (§3.4 allowlist) shrinks to the **no-hook native apps** — so the double-TLS
+crypto cost is paid for very few connections on low-end devices.
 
 **Target integration = a small spike per target** producing: exact hostnames, whether it
 pins, which trust/proxy knobs work, and request body shape (for the normalizer). Tracked in
 open items.
 
-### 4.1 Local models — local gateway
+### 4.1 Base-URL surface — local models & config-URL apps
 When the model runs **on the same device** (Ollama `:11434`, LM Studio `:1234`, llama.cpp
-`:8080`, vLLM/LocalAI/Jan, etc.), the request goes to a **loopback endpoint over plain
-HTTP** — it never leaves the machine. S0 handles this with a **local gateway**: a small
-reverse proxy that sits in front of the model's port, inspects the request, and forwards to
-the real local endpoint.
+`:8080`, vLLM/LocalAI/Jan, etc.) — or an app lets you set a custom base URL — the request
+goes to a **loopback endpoint over plain HTTP**. This is the **base-URL surface**
+(`capture.base_url`): a small **reverse-proxy gateway** that sits in front of the model's
+port (or the app's configured base URL), inspects the request, and forwards to the real
+endpoint.
 
 - **No MITM, no CA, no TLS decrypt** — it's plaintext loopback, so this is the **lowest-overhead
   and lowest-latency** capture path of all (no handshake, no crypto). Good fit for low-end.
 - **Routing:** either bind the gateway on the model's port and move the real server to an
   internal port, or point clients at the gateway via the tool's base-URL/env (e.g.
-  `OLLAMA_HOST`, `OPENAI_BASE_URL`). The CLI shim / env injector sets this where possible.
+  `OLLAMA_HOST`, `OPENAI_BASE_URL`).
 - **Same pipeline:** normalize → verdict → enforce, identical to the other paths. Most local
   servers speak the **OpenAI-compatible** schema, so the existing OpenAI parser largely
   applies; add a small Ollama-native parser as needed.
@@ -317,12 +347,13 @@ InterceptRequest {
 S0 holds the outbound request until it has a verdict. This must honor the two-phase timing
 from the parent design.
 
-**Two hold modes (per capture path, §4):**
-- **Source capture (CLI/IDE hook — primary for most targets):** the hook intercepts
-  **pre-submit**, awaits the verdict, then lets the tool send. No socket is held open and no
-  TLS decrypt happens — lowest overhead.
-- **Proxy (fallback / generic API/SDK/web):** the request is already on the wire, so S0 holds
-  the socket while awaiting the verdict, subject to the timing rules below.
+**Two hold modes (per capture surface, §4):**
+- **Client-side capture (browser / hooks / MCP — cert-free, primary for most targets):** the
+  extension, native hook, or MCP redirect POSTs the pre-submit content to the ingest endpoint,
+  awaits the verdict, then lets the client send (or blocks/redacts it). No socket is held open
+  on S0 and no TLS decrypt happens — lowest overhead.
+- **In-path proxy (base-URL gateway / scoped MITM):** the request is already on the wire, so S0
+  holds the socket while awaiting the verdict, subject to the timing rules below.
 
 ```mermaid
 flowchart TB
@@ -333,7 +364,7 @@ flowchart TB
     G1 -- "yes" --> BLOCK["BLOCK now (fail-closed)"]
     G1 -- "no" --> SIZE{"prompt or document?"}
     SIZE -- "prompt (KB)" --> NERIN["await full verdict inline (~0.1–0.6s)"]
-    SIZE -- "document (MB)" --> ASYNC["async: hold + progress via IDE;\nproxy path → 'scanning' hold or deferred send"]
+    SIZE -- "document (MB)" --> ASYNC["async: hold + progress via client;\nproxy path → 'scanning' hold or deferred send"]
     NERIN --> VERDICT["final verdict"]
     ASYNC --> VERDICT
     VERDICT --> ENF["enforce: ALLOW / WARN / REDACT / BLOCK"]
@@ -363,9 +394,10 @@ flowchart TB
   measure p99, not just p50.
 - **Document-sized input (large attachment):** the full verdict takes seconds–minutes →
   **cannot block the socket that long**. Handling:
-  - **IDE/CLI path:** show "Scanning large document… X%" and hold the send in the UI until
-    the async job resolves (best UX — this is a reason all three paths exist).
-  - **Proxy-only path (no IDE):** hold with a bounded timeout; on exceed, **fail-closed**
+  - **Client-side path (browser / hooks / MCP):** show "Scanning large document… X%" and hold
+    the send in the client UI until the async job resolves (best UX — a reason the cert-free
+    client-side surfaces exist alongside the proxy surfaces).
+  - **Proxy-only path (base-URL / MITM, no client UI):** hold with a bounded timeout; on exceed, **fail-closed**
     (reject with a "large attachment still scanning, retry" message) rather than forward
     unscanned. Configurable per policy.
 
@@ -376,7 +408,7 @@ flowchart TB
 | Verdict | On the wire | Developer sees |
 |---|---|---|
 | **ALLOW** | forward original body unchanged | nothing (optional audit log) |
-| **WARN** | forward original body | non-blocking notice (IDE toast / desktop notif / proxy-injected header where visible) |
+| **WARN** | forward original body | non-blocking notice (client-side notice via extension/hook/MCP, or proxy-injected header where visible) |
 | **REDACT** | forward a **rewritten body** with flagged spans replaced (e.g. `██`/token), re-serialized to the provider's exact schema | notice listing what was redacted |
 | **BLOCK** | do **not** forward; return a **synthesized error** to the client | clear reason: which category/rule blocked it |
 
@@ -449,7 +481,7 @@ client spikes latency. These are first-class, not afterthoughts.
 | `chat` | fast + inline full verdict (~0.1–0.6 s) | measured at **p99** |
 | `document` | held with progress UI / bounded timeout | see §6 |
 
-50 ms is the **ceiling, not the goal**. For source capture (native hook) the S0-added overhead
+50 ms is the **ceiling, not the goal**. For client-side capture (native hook) the S0-added overhead
 should budget roughly: capture < 1–2 ms, normalize < 1 ms, IPC < 1–2 ms, fast verdict < 3–5 ms
 → **S0 total p50 < 5 ms, p95 < 10 ms**. Sub-10 ms p95 on native hooks is the real product goal.
 
@@ -500,10 +532,11 @@ buffers — drives idle RSS. Make these explicit or the "small idle RSS" target 
 | Situation | Behavior |
 |---|---|
 | S1 Core unreachable | **Fail-closed on missing verdict:** the required authoritative verdict is unavailable → **block** AI egress until Core is back (configurable grace for non-secret categories). S0 does **not** run any embedded classifier — it blocks because it can't get a verdict, not because it detected anything. |
-| Certificate pinning blocks MITM | Surface + apply pinned-host policy (default block); fallback to IDE/CLI source capture. |
+| Certificate pinning blocks MITM | Surface + apply pinned-host policy (default block); prefer a cert-free surface (browser / hooks / MCP) for that client where one exists. |
 | Large-doc scan exceeds timeout (proxy path) | Fail-closed: reject with retry message; never forward unscanned. |
 | Malformed / unknown provider body | Treat as inspectable; if unparseable and policy requires, block with reason. |
-| CA trust not installed for a client | Detect on handshake failure; prompt install via IDE/CLI; don't silently pass through. |
+| Unknown / omitted ingest source tag | Fail-closed: the ingest endpoint blocks a request whose `X-PromptFence-Source` is missing or unrecognized, or whose surface is disabled in config. |
+| CA trust not installed (MITM surface) | Detect on handshake failure; the CA is MDM-pushed in production; don't silently pass through. |
 
 **Principle:** every failure resolves to a **visible** action; secrets never leak due to a
 degraded component.
@@ -529,8 +562,8 @@ degraded component.
    Anthropic API, Cursor, Copilot, OpenAI, ChatGPT web, `gh` CLI.
 2. **System-proxy vs. transparent-proxy** on each OS (macOS/Windows/Linux) — decide default
    routing mechanism and how the agent sets it.
-3. **Large-document proxy UX** — finalize the hold/timeout/deferred-send behavior when there's
-   no IDE surface to show progress.
+3. **Large-document proxy UX** — finalize the hold/timeout/deferred-send behavior on the
+   proxy surfaces (base-URL / MITM) where there's no client UI to show progress.
 4. **BLOCK response templates** per target so each tool renders the reason cleanly.
 5. **CA rotation & enterprise pre-provisioning** — allow orgs to push a managed CA via MDM
    instead of per-machine generation.
