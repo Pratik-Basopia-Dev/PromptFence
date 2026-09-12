@@ -157,7 +157,10 @@ func buildServers(cfg config.Config, client transport.Client, caDir string, log 
 		h := checksvc.New(client, checksvc.Options{
 			MaxBodyBytes: cfg.Gateway.MaxBodyBytes,
 			Logger:       log,
-			AllowSource:  enabledSources(cfg.Capture),
+			// Strict attribution: on the multiplexed host a header-less request
+			// must fail closed rather than be silently attributed to a surface.
+			RequireSource: true,
+			AllowSource:   enabledSources(cfg.Capture),
 		})
 		servers = append(servers, newSrv("ingest", cfg.Capture.IngestListen, h))
 	}
@@ -236,18 +239,22 @@ func serveAll(servers []*namedServer, stop <-chan os.Signal, shutdownTimeout tim
 	}
 
 	var firstErr error
+	consumed := 0 // results already read from errc before the drain loop
 	select {
 	case err := <-errc:
 		// A server exited on its own (bind failure or crash): tear the rest down.
 		firstErr = err
+		consumed = 1
 		shutdownAll()
 	case <-stop:
 		log.Info("pfcapture: shutting down")
 		shutdownAll()
 	}
 
-	// Drain the remaining results so no goroutine leaks; keep the first error.
-	for i := 0; i < len(servers)-1; i++ {
+	// Drain every remaining result so no goroutine leaks and no late error is
+	// dropped — including a non-ErrServerClosed error surfacing during graceful
+	// shutdown on the signal path (consumed == 0 there, so all results remain).
+	for i := consumed; i < len(servers); i++ {
 		if err := <-errc; err != nil && firstErr == nil {
 			firstErr = err
 		}

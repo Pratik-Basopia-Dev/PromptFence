@@ -7,7 +7,11 @@
 // Each request self-identifies its surface with the X-PromptFence-Source header
 // (see model.SourceFromString). The host gates surfaces via Options.AllowSource,
 // so a request tagged for a disabled surface is refused before evaluation. An
-// unknown or (when a default is not configured) missing tag fails closed.
+// unknown tag always fails closed; a missing tag fails closed too unless the
+// host configures a DefaultSource or leaves RequireSource false (the legacy
+// single-client default attributes a header-less request to SourceIDE). The
+// multiplexed host (cmd/pfcapture) sets RequireSource so a header-less request
+// is always refused.
 package checksvc
 
 import (
@@ -38,6 +42,13 @@ type Options struct {
 	// to SourceIDE for that endpoint.
 	DefaultSource model.Source
 
+	// RequireSource, when true, disables the backward-compatible SourceIDE
+	// default: a request that omits X-PromptFence-Source fails closed (400).
+	// The multiplexed capture host (cmd/pfcapture) sets this so a header-less
+	// request can never be silently attributed to a surface. It has no effect
+	// when DefaultSource is set explicitly.
+	RequireSource bool
+
 	// AllowSource gates which surfaces may post. It is called with the resolved
 	// Source; returning false refuses the request (fail-closed) before it is
 	// evaluated. A nil AllowSource allows every recognized source, so a
@@ -64,10 +75,11 @@ func New(v transport.Client, opts Options) http.Handler {
 	if opts.Logger == nil {
 		opts.Logger = logger.Nop()
 	}
-	if opts.DefaultSource == "" {
+	if opts.DefaultSource == "" && !opts.RequireSource {
 		// Backward compatibility: the original IDE client posts no source header.
 		// Attribute a header-less request to the IDE surface rather than
-		// rejecting it. Callers wanting strict attribution gate via AllowSource.
+		// rejecting it. Callers wanting strict attribution set RequireSource
+		// (multiplexed host) so a header-less request fails closed instead.
 		opts.DefaultSource = model.SourceIDE
 	}
 	return &handler{

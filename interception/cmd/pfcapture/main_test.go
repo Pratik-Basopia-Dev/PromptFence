@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -194,6 +195,97 @@ func TestBuildServersSelectsEnabledSurfaces(t *testing.T) {
 		}
 		if len(servers) != 0 {
 			t.Errorf("expected zero servers, got %v", serverNames(servers))
+		}
+	})
+
+	t.Run("mitm ca_dir overrides the -ca-dir default", func(t *testing.T) {
+		// A per-surface capture.mitm.ca_dir must take precedence over the host's
+		// caDir argument: the CA is minted under the override dir, not caDir.
+		override := t.TempDir()
+		hostCADir := t.TempDir() // fresh, so the shared caDir's earlier CA can't pollute
+		cfg := loadCap(t, "capture:\n"+
+			"  base_url:\n    enabled: false\n"+
+			"  browser:\n    enabled: false\n"+
+			"  hooks:\n    enabled: false\n"+
+			"  mcp:\n    enabled: false\n"+
+			"  mitm:\n    enabled: true\n    ca_dir: "+override+"\n")
+		servers, err := buildServers(cfg, fakeClient{}, hostCADir, log)
+		if err != nil {
+			t.Fatalf("buildServers: %v", err)
+		}
+		if _, ok := serverNames(servers)["mitm"]; !ok {
+			t.Fatalf("expected mitm server, got %v", serverNames(servers))
+		}
+		// ca.Load writes ca-cert.pem into the store it was handed. It must land
+		// under the override dir and not under the host default caDir.
+		if _, err := os.Stat(filepath.Join(override, "ca-cert.pem")); err != nil {
+			t.Errorf("expected CA minted under override dir %q: %v", override, err)
+		}
+		if _, err := os.Stat(filepath.Join(hostCADir, "ca-cert.pem")); err == nil {
+			t.Errorf("CA should not have been minted under host caDir %q", hostCADir)
+		}
+	})
+}
+
+// ingestHandler extracts the "ingest" server's http.Handler from buildServers
+// output, failing the test if no ingest surface was built.
+func ingestHandler(t *testing.T, servers []*namedServer) http.Handler {
+	t.Helper()
+	for _, s := range servers {
+		if s.name == "ingest" {
+			return s.srv.Handler
+		}
+	}
+	t.Fatal("no ingest server built")
+	return nil
+}
+
+// TestIngestRequiresSourceHeader is the composed-path regression for the review
+// finding: a request reaching the multiplexed host's ingest handler WITHOUT an
+// X-PromptFence-Source header must fail closed (400), never be silently
+// attributed to the legacy IDE surface and evaluated. buildServers wires the
+// handler with RequireSource, so the header-less request is refused even though
+// the hooks surface (which admits the legacy IDE/CLI tags) is enabled.
+func TestIngestRequiresSourceHeader(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := config.Load(writeConfig(t, dir, freeAddr(t),
+		"capture:\n  base_url:\n    enabled: false\n  mitm:\n    enabled: false\n"))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	servers, err := buildServers(cfg, fakeClient{}, t.TempDir(), logger.Nop())
+	if err != nil {
+		t.Fatalf("buildServers: %v", err)
+	}
+	srv := httptest.NewServer(ingestHandler(t, servers))
+	defer srv.Close()
+
+	body := `{"model":"gpt-4","messages":[{"role":"user","content":"hi"}]}`
+
+	t.Run("missing source header is refused", func(t *testing.T) {
+		req, _ := http.NewRequest("POST", srv.URL+"/v1/promptfence/check", strings.NewReader(body))
+		req.Header.Set("X-PromptFence-Target", "openai")
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("header-less request status = %d, want 400 (fail-closed)", resp.StatusCode)
+		}
+	})
+
+	t.Run("valid hook source is accepted", func(t *testing.T) {
+		req, _ := http.NewRequest("POST", srv.URL+"/v1/promptfence/check", strings.NewReader(body))
+		req.Header.Set("X-PromptFence-Target", "openai")
+		req.Header.Set("X-PromptFence-Source", string(model.SourceHook))
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("hook request status = %d, want 200", resp.StatusCode)
 		}
 	})
 }

@@ -103,6 +103,38 @@ func TestExplicitDefaultSource(t *testing.T) {
 	}
 }
 
+// TestRequireSourceFailsClosed checks that with RequireSource set (the
+// multiplexed capture host's mode) a header-less request fails closed (400)
+// instead of falling back to the legacy SourceIDE default, and never reaches
+// the transport.
+func TestRequireSourceFailsClosed(t *testing.T) {
+	client := &recordingClient{verdict: model.Verdict{Action: model.ActionAllow}}
+	h := New(client, Options{Logger: logger.Nop(), RequireSource: true})
+	resp := postWithSource(t, h, "")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("status = %d, want 400", resp.StatusCode)
+	}
+	if client.gotSource != "" {
+		t.Errorf("header-less request reached transport as %q; must fail closed", client.gotSource)
+	}
+}
+
+// TestRequireSourceStillAcceptsExplicitTag confirms RequireSource only rejects
+// the missing-header case, not a valid explicit tag.
+func TestRequireSourceStillAcceptsExplicitTag(t *testing.T) {
+	client := &recordingClient{verdict: model.Verdict{Action: model.ActionAllow}}
+	h := New(client, Options{Logger: logger.Nop(), RequireSource: true})
+	resp := postWithSource(t, h, string(model.SourceBrowser))
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if client.gotSource != model.SourceBrowser {
+		t.Errorf("ir.Source = %q, want browser", client.gotSource)
+	}
+}
+
 // TestAllowSourceGate verifies the per-surface gate refuses a disabled surface
 // (403) while permitting an enabled one, and never evaluates the refused one.
 func TestAllowSourceGate(t *testing.T) {
