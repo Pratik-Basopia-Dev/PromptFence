@@ -33,3 +33,42 @@ func TestEnumValues(t *testing.T) {
 		t.Fatalf("attachment kind value changed unexpectedly")
 	}
 }
+
+// TestSourceValues pins the capture-surface tags. They are part of the S0->S1
+// wire and appear in audit logs, so a silent rename would break both.
+func TestSourceValues(t *testing.T) {
+	want := map[Source]string{
+		SourceLocalGateway: "local_gateway",
+		SourceProxy:        "proxy",
+		SourceBrowser:      "browser",
+		SourceHook:         "hook",
+		SourceMCP:          "mcp",
+		SourceIDE:          "ide",
+		SourceCLI:          "cli",
+	}
+	for src, s := range want {
+		if string(src) != s {
+			t.Errorf("Source %q = %q, want %q", s, string(src), s)
+		}
+	}
+}
+
+// TestSourceFromString covers the round-trip for every known surface plus the
+// fail-closed path for an unknown tag.
+func TestSourceFromString(t *testing.T) {
+	known := []Source{
+		SourceLocalGateway, SourceProxy, SourceBrowser, SourceHook, SourceMCP,
+		SourceIDE, SourceCLI,
+	}
+	for _, src := range known {
+		got, ok := SourceFromString(string(src))
+		if !ok || got != src {
+			t.Errorf("SourceFromString(%q) = (%q, %v), want (%q, true)", src, got, ok, src)
+		}
+	}
+	for _, bad := range []string{"", "unknown", "Browser", "http", "gateway"} {
+		if got, ok := SourceFromString(bad); ok || got != "" {
+			t.Errorf("SourceFromString(%q) = (%q, %v), want (\"\", false)", bad, got, ok)
+		}
+	}
+}

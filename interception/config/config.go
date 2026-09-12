@@ -43,13 +43,64 @@ const (
 	defaultControlSock  = "unix:///run/promptfence/s1-control.sock"
 	defaultArenaPath    = "/run/promptfence/s1-arena"
 	defaultGRPCAddress  = "unix:///run/promptfence/s1.sock"
+
+	// Capture-surface defaults. The ingest endpoint is the cert-free entry point
+	// shared by the browser, hooks, and MCP surfaces; MITM binds its own port.
+	defaultIngestListen = "127.0.0.1:8788"
+	defaultMITMListen   = "127.0.0.1:8080"
 )
 
 // Config is the whole configuration tree.
 type Config struct {
 	Gateway   GatewayConfig   `yaml:"gateway"`
 	Transport TransportConfig `yaml:"transport"`
+	Capture   CaptureConfig   `yaml:"capture"`
 }
+
+// CaptureConfig selects which capture surfaces S0 runs. Every surface defaults
+// ON; set its `enabled: false` to turn it off. The browser, hooks, and MCP
+// surfaces are certificate-free — they post plaintext to the shared loopback
+// ingest endpoint and enforce the returned verdict client-side. base_url reuses
+// the loopback reverse-proxy gateway. mitm is the only surface that needs a
+// trusted CA, and it is scoped to applications that expose no cooperative hook
+// (standalone ChatGPT/Claude desktop and other no-hook clients).
+//
+// All listeners are loopback-only (validated at load) so S0 never exposes a
+// capture port off-device.
+type CaptureConfig struct {
+	// IngestListen is the loopback address of the shared verdict-only endpoint
+	// that the certificate-free surfaces (browser/hooks/mcp) post to.
+	IngestListen string `yaml:"ingest_listen"`
+
+	Browser SurfaceConfig `yaml:"browser"`
+	Hooks   SurfaceConfig `yaml:"hooks"`
+	MCP     SurfaceConfig `yaml:"mcp"`
+	BaseURL SurfaceConfig `yaml:"base_url"`
+	MITM    MITMConfig    `yaml:"mitm"`
+}
+
+// SurfaceConfig is the per-surface toggle. Enabled is a pointer so an omitted
+// key means "default on": nil (unset) is treated as enabled, and only an
+// explicit `enabled: false` disables the surface. A plain bool cannot express
+// this because its zero value (false) is indistinguishable from "unset".
+type SurfaceConfig struct {
+	Enabled *bool `yaml:"enabled"`
+}
+
+// IsEnabled reports whether the surface runs. Unset (nil) defaults to on.
+func (s SurfaceConfig) IsEnabled() bool { return s.Enabled == nil || *s.Enabled }
+
+// MITMConfig configures the scoped HTTPS MITM surface. Unlike the cert-free
+// surfaces it terminates TLS, so it needs a local CA whose certificate is
+// trusted by the target apps (installed via MDM in production).
+type MITMConfig struct {
+	Enabled *bool  `yaml:"enabled"`
+	Listen  string `yaml:"listen"`
+	CADir   string `yaml:"ca_dir"`
+}
+
+// IsEnabled reports whether the MITM surface runs. Unset (nil) defaults to on.
+func (m MITMConfig) IsEnabled() bool { return m.Enabled == nil || *m.Enabled }
 
 // GatewayConfig configures the loopback capture gateway and its upstream client.
 type GatewayConfig struct {
@@ -159,6 +210,21 @@ func (c *Config) applyDefaults() {
 	setDefaultInt(&t.GRPC.DialTimeoutMS, defaultDialMS)
 	setDefaultInt(&t.GRPC.CallTimeoutMS, defaultCallMS)
 	setDefaultInt(&t.GRPC.KeepaliveMS, defaultKeepaliveMS)
+
+	cap := &c.Capture
+	if cap.IngestListen == "" {
+		cap.IngestListen = defaultIngestListen
+	}
+	if cap.MITM.Listen == "" {
+		cap.MITM.Listen = defaultMITMListen
+	}
+	// Make every surface's default-on explicit so validation and all call sites
+	// see a concrete bool rather than a nil pointer.
+	setDefaultBool(&cap.Browser.Enabled, true)
+	setDefaultBool(&cap.Hooks.Enabled, true)
+	setDefaultBool(&cap.MCP.Enabled, true)
+	setDefaultBool(&cap.BaseURL.Enabled, true)
+	setDefaultBool(&cap.MITM.Enabled, true)
 }
 
 // Validate enforces required fields and the loopback security invariant.
@@ -166,7 +232,65 @@ func (c Config) Validate() error {
 	if err := c.Gateway.validate(); err != nil {
 		return err
 	}
-	return c.Transport.validate(c.Gateway.MaxBodyBytes)
+	if err := c.Transport.validate(c.Gateway.MaxBodyBytes); err != nil {
+		return err
+	}
+	return c.Capture.validate(c.Gateway.Listen)
+}
+
+// validate checks the capture surfaces: every listener must be loopback, and no
+// two enabled listeners (ingest, MITM, base_url gateway) may share an address —
+// a silent port clash would make one surface fail to start. gatewayListen is the
+// already-validated base_url reverse-proxy address so we can detect a clash with
+// it without re-parsing the gateway block.
+func (c CaptureConfig) validate(gatewayListen string) error {
+	if err := requireLoopbackAddr("capture.ingest_listen", c.IngestListen); err != nil {
+		return err
+	}
+	if err := requireLoopbackAddr("capture.mitm.listen", c.MITM.Listen); err != nil {
+		return err
+	}
+
+	// Collect the addresses of the surfaces that will actually bind a socket, so
+	// a clash is only an error when both clashing surfaces are enabled.
+	bound := map[string]string{} // address -> owning surface key
+	claim := func(surface, addr string) error {
+		if other, ok := bound[addr]; ok {
+			return fmt.Errorf("config: capture %s address %q collides with %s (each enabled surface needs its own loopback port)", surface, addr, other)
+		}
+		bound[addr] = surface
+		return nil
+	}
+	if c.BaseURL.IsEnabled() {
+		if err := claim("base_url (gateway.listen)", gatewayListen); err != nil {
+			return err
+		}
+	}
+	// The ingest listener is shared by browser/hooks/mcp, so it binds when ANY of
+	// those cert-free surfaces is enabled.
+	if c.Browser.IsEnabled() || c.Hooks.IsEnabled() || c.MCP.IsEnabled() {
+		if err := claim("ingest_listen", c.IngestListen); err != nil {
+			return err
+		}
+	}
+	if c.MITM.IsEnabled() {
+		if err := claim("mitm.listen", c.MITM.Listen); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// requireLoopbackAddr checks that addr is a host:port whose host is loopback.
+func requireLoopbackAddr(key, addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("config: %s %q is not host:port: %w", key, addr, err)
+	}
+	if !isLoopbackHost(host) {
+		return fmt.Errorf("config: %s host %q must be loopback (127.0.0.1, ::1, or localhost)", key, host)
+	}
+	return nil
 }
 
 // validate checks the gateway: a valid http(s) upstream, a non-negative body cap,
@@ -185,14 +309,7 @@ func (g GatewayConfig) validate() error {
 	if g.MaxBodyBytes < 0 {
 		return fmt.Errorf("config: gateway.max_body_bytes must be >= 0")
 	}
-	host, _, err := net.SplitHostPort(g.Listen)
-	if err != nil {
-		return fmt.Errorf("config: gateway.listen %q is not host:port: %w", g.Listen, err)
-	}
-	if !isLoopbackHost(host) {
-		return fmt.Errorf("config: gateway.listen host %q must be loopback (127.0.0.1, ::1, or localhost)", host)
-	}
-	return nil
+	return requireLoopbackAddr("gateway.listen", g.Listen)
 }
 
 // isLoopbackHost reports whether host is a loopback name or IP.
@@ -327,5 +444,14 @@ func setDefaultInt(p *int, def int) {
 func setDefaultInt64(p *int64, def int64) {
 	if *p == 0 {
 		*p = def
+	}
+}
+
+// setDefaultBool points *p at def when it is unset (nil). A nil *bool is how an
+// omitted yaml key reaches here, so this is what makes surfaces "default on"
+// while still letting an explicit `enabled: false` win.
+func setDefaultBool(p **bool, def bool) {
+	if *p == nil {
+		*p = &def
 	}
 }

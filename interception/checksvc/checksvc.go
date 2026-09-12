@@ -1,6 +1,13 @@
-// Package checksvc exposes a verdict-only HTTP service for IDE clients. It
+// Package checksvc exposes a verdict-only HTTP service: the shared, cert-free
+// ingest endpoint for the capture surfaces that enforce client-side — the
+// browser extension, the AI coding-tool hooks, and the MCP redirect. It
 // normalizes provider-shaped request bodies, evaluates them via the S0→S1
 // transport, and returns the verdict as JSON. It never forwards to providers.
+//
+// Each request self-identifies its surface with the X-PromptFence-Source header
+// (see model.SourceFromString). The host gates surfaces via Options.AllowSource,
+// so a request tagged for a disabled surface is refused before evaluation. An
+// unknown or (when a default is not configured) missing tag fails closed.
 package checksvc
 
 import (
@@ -21,15 +28,30 @@ import (
 
 // Options configures the checksvc HTTP handler.
 type Options struct {
-	MaxBodyBytes int64           // max request body size; default 8 MiB
-	Logger       *logger.Logger  // logger; defaults to logger.Nop()
+	MaxBodyBytes int64          // max request body size; default 8 MiB
+	Logger       *logger.Logger // logger; defaults to logger.Nop()
+
+	// DefaultSource is the surface tag used when a request omits the
+	// X-PromptFence-Source header. Zero value means "no default": a request
+	// with no source header then fails closed. Kept for backward compatibility
+	// with the original IDE client, which posts no source header — hosts set it
+	// to SourceIDE for that endpoint.
+	DefaultSource model.Source
+
+	// AllowSource gates which surfaces may post. It is called with the resolved
+	// Source; returning false refuses the request (fail-closed) before it is
+	// evaluated. A nil AllowSource allows every recognized source, so a
+	// standalone checksvc keeps working without per-surface config.
+	AllowSource func(model.Source) bool
 }
 
 // handler implements http.Handler for the checksvc endpoint.
 type handler struct {
-	client       transport.Client
-	maxBodyBytes int64
-	log          *logger.Logger
+	client        transport.Client
+	maxBodyBytes  int64
+	log           *logger.Logger
+	defaultSource model.Source
+	allowSource   func(model.Source) bool
 }
 
 // New returns an http.Handler that serves POST /v1/promptfence/check. It
@@ -42,10 +64,18 @@ func New(v transport.Client, opts Options) http.Handler {
 	if opts.Logger == nil {
 		opts.Logger = logger.Nop()
 	}
+	if opts.DefaultSource == "" {
+		// Backward compatibility: the original IDE client posts no source header.
+		// Attribute a header-less request to the IDE surface rather than
+		// rejecting it. Callers wanting strict attribution gate via AllowSource.
+		opts.DefaultSource = model.SourceIDE
+	}
 	return &handler{
-		client:       v,
-		maxBodyBytes: opts.MaxBodyBytes,
-		log:          opts.Logger,
+		client:        v,
+		maxBodyBytes:  opts.MaxBodyBytes,
+		log:           opts.Logger,
+		defaultSource: opts.DefaultSource,
+		allowSource:   opts.AllowSource,
 	}
 }
 
@@ -82,6 +112,26 @@ func (h *handler) handleCheck(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	// Resolve the capture surface. An explicit tag must be recognized; a missing
+	// tag falls back to the configured default (SourceIDE for the legacy IDE
+	// endpoint). Both an unknown tag and a missing tag with no default fail
+	// closed — we never evaluate a request we cannot attribute to a surface.
+	src, ok := h.resolveSource(r.Header.Get("X-PromptFence-Source"))
+	if !ok {
+		h.log.Warn("rejected request with unrecognized source", zap.String("id", id))
+		h.respondBlock(w, http.StatusBadRequest, model.TargetUnknown, "unknown capture source")
+		return
+	}
+	// Per-surface gate: refuse a surface the host has disabled.
+	if h.allowSource != nil && !h.allowSource(src) {
+		h.log.Warn("rejected request from disabled surface",
+			zap.String("id", id),
+			zap.String("source", string(src)),
+		)
+		h.respondBlock(w, http.StatusForbidden, model.TargetUnknown, "capture source disabled")
+		return
+	}
+
 	// Parse target from header
 	targetStr := r.Header.Get("X-PromptFence-Target")
 	var target model.Target
@@ -114,7 +164,7 @@ func (h *handler) handleCheck(w http.ResponseWriter, r *http.Request) {
 	bodySize := len(body)
 
 	// Normalize
-	ir, err := normalize.Normalize(id, model.SourceIDE, target, host, "/v1/promptfence/check", body)
+	ir, err := normalize.Normalize(id, src, target, host, "/v1/promptfence/check", body)
 	if err != nil {
 		h.log.Warn("normalize failed",
 			zap.String("id", id),
@@ -150,6 +200,19 @@ func (h *handler) handleCheck(w http.ResponseWriter, r *http.Request) {
 
 	// Map verdict to JSON response
 	h.respondVerdict(w, ir.Target, verdict)
+}
+
+// resolveSource maps the X-PromptFence-Source header to a Source. An empty
+// header uses the configured default (ok=false if none is set); a non-empty
+// header must be a recognized surface tag.
+func (h *handler) resolveSource(header string) (model.Source, bool) {
+	if header == "" {
+		if h.defaultSource == "" {
+			return "", false
+		}
+		return h.defaultSource, true
+	}
+	return model.SourceFromString(header)
 }
 
 // respondBlock returns a fail-closed block response.

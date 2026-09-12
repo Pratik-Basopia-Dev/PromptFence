@@ -4,11 +4,11 @@
 # for a verdict over the configured transport (see the `transport:` block
 # below), and enforces it on the wire.
 #
-# The MITM proxy host (cmd/pfproxy) reuses this same file unchanged — it reads
-# gateway.max_body_bytes and the gateway.*_timeout_ms knobs, and the transport
-# block, exactly as the gateway does. Its own listen ports and CA directory are
-# command-line flags (-listen, -check-listen, -ca-dir), not config keys. See
-# docs/mitm.md.
+# The unified capture host (cmd/pfcapture) reads this same file. It starts only
+# the capture surfaces enabled under `capture:` below, all bound to loopback,
+# each running the same verdict pipeline (ALLOW/WARN/REDACT/BLOCK). The
+# standalone MITM host (cmd/pfproxy) also reuses this file unchanged. See
+# docs/mitm.md and ../docs/architecture.md §3.
 
 gateway:
   listen: "127.0.0.1:8787"            # loopback only (validated)
@@ -50,3 +50,29 @@ transport:
       ca_file: ""                     # for mTLS: CA that signed client certs (server-side) or server cert (client-side)
       cert_file: ""                   # for mTLS: set with key_file
       key_file: ""
+
+# Capture surfaces — which entry points S0 runs (cmd/pfcapture).
+#
+# Every surface defaults ON; set `enabled: false` to turn one off. An omitted
+# `enabled:` key means on (only an explicit false disables). All listeners are
+# loopback-only (validated at load), and no two enabled surfaces may share a
+# port. Four surfaces are certificate-free; only `mitm` terminates TLS and needs
+# a trusted CA (installed via MDM in production).
+capture:
+  # Shared cert-free ingest endpoint for the browser/hooks/mcp surfaces. They
+  # POST plaintext here and enforce the returned verdict client-side.
+  ingest_listen: "127.0.0.1:8788"
+
+  browser:                # Web AI via the browser extension (ChatGPT, Claude.ai, Gemini, …)
+    enabled: true
+  hooks:                  # AI coding tools via native hooks (Claude Code, Cursor, Copilot)
+    enabled: true
+  mcp:                    # MCP clients via mcp.json redirect (Claude Desktop, Cursor, …)
+    enabled: true
+  base_url:               # Local model servers / config-URL apps via the reverse-proxy gateway (see gateway.listen)
+    enabled: true
+
+  mitm:                   # Native no-hook chat apps via scoped HTTPS MITM (the only surface needing a CA)
+    enabled: true
+    listen: "127.0.0.1:8080"
+    ca_dir: ""            # empty => cmd/pfcapture -ca-dir default (per-user config dir)

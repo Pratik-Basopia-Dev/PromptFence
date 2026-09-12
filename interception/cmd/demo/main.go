@@ -84,6 +84,11 @@ func run(out io.Writer) error {
 	sock := "unix://" + filepath.Join(dir, "ctl.sock")
 	arena := filepath.Join(dir, "arena")
 
+	// This demo exercises only the in-process gateway + transport, so it runs no
+	// capture surfaces. Disable them explicitly: a hand-built Config skips
+	// config.Load's applyDefaults, so their listener addresses would otherwise be
+	// empty and fail capture validation.
+	off := func() *bool { b := false; return &b }
 	cfg := config.Config{
 		Gateway: config.GatewayConfig{Listen: "127.0.0.1:0", Upstream: upstream.URL, MaxBodyBytes: 1 << 20},
 		Transport: config.TransportConfig{
@@ -92,6 +97,14 @@ func run(out io.Writer) error {
 				ControlSocket: sock, ArenaPath: arena, Slots: 4, SlotBytes: 1 << 20,
 				DialTimeoutMS: 1000, CallTimeoutMS: 2000,
 			},
+		},
+		Capture: config.CaptureConfig{
+			IngestListen: "127.0.0.1:0",
+			Browser:      config.SurfaceConfig{Enabled: off()},
+			Hooks:        config.SurfaceConfig{Enabled: off()},
+			MCP:          config.SurfaceConfig{Enabled: off()},
+			BaseURL:      config.SurfaceConfig{Enabled: off()},
+			MITM:         config.MITMConfig{Enabled: off(), Listen: "127.0.0.1:0"},
 		},
 	}
 	if err := cfg.Validate(); err != nil {
