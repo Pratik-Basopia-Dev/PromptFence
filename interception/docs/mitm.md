@@ -4,7 +4,8 @@ S0 captures AI-bound traffic across **four surfaces** (see
 [interception-enforcement-design.md](interception-enforcement-design.md) §4 and
 the [README](../README.md)). This document covers the **MITM surface** — the only
 surface that terminates TLS and therefore the only one that needs a trusted CA.
-It exists for **native no-hook chat apps** that cannot be captured cert-free.
+It exists for **native chat apps that cannot be captured any other way** — no
+browser extension, not MCP, and no configurable base URL.
 
 The MITM surface reuses the exact same verdict core as every other surface,
 without changing the S0→S1 pipeline or the ALLOW / WARN / REDACT / BLOCK

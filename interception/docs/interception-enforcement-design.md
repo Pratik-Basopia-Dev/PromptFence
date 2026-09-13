@@ -16,14 +16,15 @@ ALLOW / WARN / REDACT / BLOCK on the outbound request.
   | Web AI (browser) | `capture.browser.enabled` | browser extension → ingest endpoint | No |
   | MCP clients | `capture.mcp.enabled` | `mcp.json` stdio redirect → ingest endpoint | No |
   | Local model servers / config-URL apps | `capture.base_url.enabled` | base-URL redirect → reverse-proxy gateway | No |
-  | Native no-hook chat apps | `capture.mitm.enabled` | scoped HTTPS MITM + MDM-pushed CA | **Yes** |
+  | Native chat apps (no other capture path) | `capture.mitm.enabled` | scoped HTTPS MITM + MDM-pushed CA | **Yes** |
 
 - The certificate-free surfaces (browser/mcp) POST plaintext to a single
   shared loopback **ingest endpoint** (`checksvc`) and enforce the returned
   verdict client-side; each self-identifies via `X-PromptFence-Source` and is
   gated per-surface.
-- MITM is **scoped** — used only for native apps that expose no cooperative hook
-  and no configurable base URL. It intercepts HTTPS via a **local root CA**,
+- MITM is **scoped** — used only for native apps that cannot be captured any
+  other way (no browser extension, not MCP, no configurable base URL). It
+  intercepts HTTPS via a **local root CA**,
   decrypting only known providers and tunneling all other TLS opaquely.
 - The unified host `cmd/pfcapture` starts only the enabled surfaces.
 - Phase-1 providers: **Anthropic (Claude), OpenAI (ChatGPT/API)**, and any
@@ -67,7 +68,7 @@ flowchart TB
         direction TB
         INGEST["Ingest endpoint (checksvc)<br/>verdict-only, source-aware,<br/>per-surface gated"]
         GW["Reverse-proxy gateway<br/>(base-URL surface;<br/>plain HTTP, no CA)"]
-        PROXY["Scoped MITM proxy<br/>(elazarl/goproxy;<br/>no-hook native apps)"]
+        PROXY["Scoped MITM proxy<br/>(elazarl/goproxy;<br/>native apps, no other path)"]
         CAM["TLS & CA manager<br/>(root CA, leaf minting, trust install)"]
         NORM["Request normalizer<br/>→ InterceptRequest"]
         HOLD["Hold-for-verdict<br/>(sync prompt / async doc)"]
@@ -97,7 +98,7 @@ flowchart TB
 |---|---|---|
 | Ingest endpoint (`checksvc`) | Go | Shared **cert-free** entry point for the browser/mcp surfaces: verdict-only `POST /v1/promptfence/check`, source-aware (`X-PromptFence-Source`), gated per-surface, fail-closed. Clients enforce the returned verdict. |
 | Reverse-proxy gateway | Go | The **base-URL** surface: loopback reverse proxy in front of a local model port or config-URL app (plain HTTP, no TLS/CA) — normalize → verdict → enforce → forward inline (§4.1). |
-| Scoped MITM proxy | Go | The **MITM** surface: terminates TLS via the local CA for no-hook native apps, decrypting known providers only and tunneling the rest. The only surface needing a CA. |
+| Scoped MITM proxy | Go | The **MITM** surface: terminates TLS via the local CA for native apps with no other capture path, decrypting known providers only and tunneling the rest. The only surface needing a CA. |
 | TLS & CA manager | Go | Generates/stores the root CA, mints per-host leaf certs, installs trust (MDM in production). Used only by the MITM surface. |
 | Request normalizer | Go | Provider-specific parsers → one `InterceptRequest` (extract prompt text + attachments). |
 | Enforcer | Go | Applies the verdict; synthesizes block responses; rewrites bodies for redaction. Inline for gateway/MITM; returned as JSON spans for client-side surfaces. |
@@ -108,9 +109,9 @@ flowchart TB
 ## 3. TLS interception — local root CA + MITM (the MITM surface only)
 
 MITM is the **scoped, last-resort** surface (§4): it exists only for **native
-apps that expose no cooperative hook and no configurable base URL** (standalone
-ChatGPT / Claude desktop and similar no-hook clients), where S0 must decrypt
-their HTTPS to inspect it. The model: a **PromptFence root CA**, trusted locally
+apps with no other capture path** — no browser extension, not MCP, and no
+configurable base URL (standalone ChatGPT / Claude desktop and similar native
+clients), where S0 must decrypt their HTTPS to inspect it. The model: a **PromptFence root CA**, trusted locally
 (pushed via MDM in production), used to mint **per-host leaf certificates** on
 the fly, decrypting only known providers and tunneling all other TLS opaquely.
 Every other surface is certificate-free and never touches this path — the
@@ -237,11 +238,11 @@ configurable base URL.
 | **Web AI** (ChatGPT, Claude.ai, Gemini, Copilot, Perplexity, any site) | Browser extension → ingest | `capture.browser` | No | Reads the prompt in-page pre-send; covers arbitrary web AI |
 | **MCP clients** (Claude Desktop, Cursor, …) | `mcp.json` stdio redirect → ingest | `capture.mcp` | No | Wrapper inspects tool-call/prompt content in the stdio stream |
 | **Local models** (Ollama, LM Studio, llama.cpp, vLLM, LocalAI, Jan …) + config-URL apps | Base-URL redirect → reverse-proxy gateway | `capture.base_url` | No | Plain HTTP on loopback; no MITM/CA; lowest overhead (§4.1) |
-| **Native no-hook chat apps** (standalone ChatGPT / Claude desktop, …) | Scoped HTTPS MITM | `capture.mitm` | **Yes** | Only path when no base URL exists |
+| **Native chat apps** (standalone ChatGPT / Claude desktop, …) | Scoped HTTPS MITM | `capture.mitm` | **Yes** | Only path when no other capture path exists |
 
 **Footprint implication:** because three of the four surfaces are certificate-free
 and most targets are captured through them, the set of hosts that actually need
-MITM (§3.4 allowlist) shrinks to the **no-hook native apps** — so the double-TLS
+MITM (§3.4 allowlist) shrinks to the **native apps with no other capture path** — so the double-TLS
 crypto cost is paid for very few connections on low-end devices.
 
 **Target integration = a small spike per target** producing: exact hostnames, whether it

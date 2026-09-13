@@ -61,7 +61,7 @@ flowchart TB
         BROWSER["Browser extension<br/>(web AI apps)"]
         MCP["MCP client redirect<br/>(mcp.json)"]
         BASEURL["Base-URL / reverse-proxy<br/>(Ollama, LM Studio, config-URL apps)"]
-        PROXY["Scoped HTTPS MITM proxy<br/>(elazarl/goproxy) — no-hook native apps"]
+        PROXY["Scoped HTTPS MITM proxy<br/>(elazarl/goproxy) — native apps, no other path"]
         ENF["Enforcer<br/>ALLOW / WARN / REDACT / BLOCK"]
     end
 
@@ -106,7 +106,7 @@ flowchart TB
 > | **Web AI** (ChatGPT, Claude.ai, Gemini, Copilot, Perplexity, any site) | Browser extension → cert-free ingest endpoint (`checksvc`) | `capture.browser.enabled` | on | No |
 > | **MCP clients** (Claude Desktop, Cursor, …) | `mcp.json` stdio redirect → cert-free ingest | `capture.mcp.enabled` | on | No |
 > | **Local model servers** (Ollama, LM Studio) + config-URL apps | Base-URL redirect → reverse-proxy gateway (`gateway`) | `capture.base_url.enabled` | on | No |
-> | **Native chat apps** (ChatGPT / Claude desktop, other no-hook clients) | Scoped HTTPS MITM (`mitm/proxy` + local CA in `mitm/ca`) + MDM-pushed CA | `capture.mitm.enabled` | on | **Yes** |
+> | **Native chat apps** (ChatGPT / Claude desktop, and similar) | Scoped HTTPS MITM (`mitm/proxy` + local CA in `mitm/ca`) + MDM-pushed CA | `capture.mitm.enabled` | on | **Yes** |
 >
 > The certificate-free surfaces (browser and MCP) POST plaintext to a single
 > shared loopback **ingest endpoint** (`checksvc`, `capture.ingest_listen`) and

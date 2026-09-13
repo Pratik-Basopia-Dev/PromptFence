@@ -93,7 +93,7 @@ contract. `cmd/pfcapture` starts only the enabled ones. Three are
 | **Web AI** (browser) | `capture.browser.enabled` | [browser extension](../clients/browser-ext/) → ingest endpoint | No |
 | **MCP clients** | `capture.mcp.enabled` | [`mcp.json` redirect](../clients/mcp-proxy/) → ingest endpoint | No |
 | **Local model servers / config-URL apps** | `capture.base_url.enabled` | base-URL redirect → reverse-proxy `gateway` (`gateway.listen`) | No |
-| **Native no-hook chat apps** | `capture.mitm.enabled` | scoped HTTPS MITM (`mitm/proxy`) + MDM-pushed CA | **Yes** |
+| **Native chat apps (no other capture path)** | `capture.mitm.enabled` | scoped HTTPS MITM (`mitm/proxy`) + MDM-pushed CA | **Yes** |
 
 The two certificate-free surfaces share one loopback **ingest endpoint**
 (`checksvc`, at `capture.ingest_listen`, default `127.0.0.1:8788`): each POSTs
