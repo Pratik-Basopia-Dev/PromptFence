@@ -86,6 +86,42 @@ gateway:
 	}
 }
 
+func TestValidateRejectsMaxBodyOverCeiling(t *testing.T) {
+	if _, err := Load(writeTemp(t, `
+gateway:
+  upstream: "http://127.0.0.1:11434"
+  max_body_bytes: 1073741824
+`)); err == nil { // 1 GiB > 512 MiB ceiling
+		t.Fatal("expected error for max_body_bytes above ceiling")
+	}
+}
+
+func TestValidateRejectsNegativeTimeouts(t *testing.T) {
+	for _, field := range []string{
+		"read_header_timeout_ms", "read_timeout_ms", "idle_timeout_ms",
+		"shutdown_timeout_ms", "max_conns", "upstream_dial_timeout_ms",
+		"upstream_response_header_timeout_ms", "upstream_tls_handshake_timeout_ms",
+	} {
+		src := "gateway:\n  upstream: \"http://127.0.0.1:11434\"\n  " + field + ": -1\n"
+		if _, err := Load(writeTemp(t, src)); err == nil {
+			t.Errorf("expected error for negative gateway.%s", field)
+		}
+	}
+}
+
+func TestLoadAppliesReadTimeoutAndMaxConnsDefaults(t *testing.T) {
+	c, err := Load(writeTemp(t, "gateway:\n  upstream: \"http://127.0.0.1:11434\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Gateway.ReadTimeoutMS != defaultReadTimeoutMS {
+		t.Errorf("read_timeout_ms default = %d, want %d", c.Gateway.ReadTimeoutMS, defaultReadTimeoutMS)
+	}
+	if c.Gateway.MaxConns != defaultMaxConns {
+		t.Errorf("max_conns default = %d, want %d", c.Gateway.MaxConns, defaultMaxConns)
+	}
+}
+
 func TestValidateRejectsNonLoopbackListen(t *testing.T) {
 	if _, err := Load(writeTemp(t, `
 gateway:
@@ -118,6 +154,7 @@ func TestLoadAcceptsLoopbackVariants(t *testing.T) {
 func TestDurationAccessors(t *testing.T) {
 	g := GatewayConfig{
 		ReadHeaderTimeoutMS:             1500,
+		ReadTimeoutMS:                   7000,
 		ShutdownTimeoutMS:               2000,
 		IdleTimeoutMS:                   3000,
 		UpstreamDialTimeoutMS:           400,
@@ -129,6 +166,7 @@ func TestDurationAccessors(t *testing.T) {
 		want time.Duration
 	}{
 		{g.ReadHeaderTimeout(), 1500 * time.Millisecond},
+		{g.ReadTimeout(), 7 * time.Second},
 		{g.ShutdownTimeout(), 2 * time.Second},
 		{g.IdleTimeout(), 3 * time.Second},
 		{g.UpstreamDialTimeout(), 400 * time.Millisecond},

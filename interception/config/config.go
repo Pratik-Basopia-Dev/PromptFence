@@ -29,11 +29,20 @@ const (
 	defaultMaxBodyBytes = 8 << 20 // 8 MiB
 
 	defaultReadHeaderTimeoutMS   = 10_000
+	defaultReadTimeoutMS         = 60_000
 	defaultIdleTimeoutMS         = 120_000
 	defaultShutdownTimeoutMS     = 10_000
+	defaultMaxConns              = 1_024
 	defaultUpDialTimeoutMS       = 5_000
 	defaultUpRespHeaderTimeoutMS = 30_000
 	defaultUpTLSHandshakeMS      = 10_000
+
+	// maxAllowedBodyBytes caps what max_body_bytes may be configured to. Each
+	// in-path surface buffers a full request body in memory (io.ReadAll bounded
+	// by this limit), so an absurd value would let a single request exhaust
+	// memory on the low-end devices this runs on. The default (8 MiB) sits far
+	// below this ceiling; the ceiling only rejects pathological config.
+	maxAllowedBodyBytes = 512 << 20 // 512 MiB
 
 	defaultSlots        = 8
 	defaultSlotBytes    = 16 << 20 // 16 MiB (>= default body + envelope)
@@ -108,8 +117,14 @@ type GatewayConfig struct {
 	MaxBodyBytes int64  `yaml:"max_body_bytes"`
 
 	ReadHeaderTimeoutMS int `yaml:"read_header_timeout_ms"`
+	ReadTimeoutMS       int `yaml:"read_timeout_ms"`
 	IdleTimeoutMS       int `yaml:"idle_timeout_ms"`
 	ShutdownTimeoutMS   int `yaml:"shutdown_timeout_ms"`
+
+	// MaxConns bounds concurrently accepted connections per capture surface, so
+	// a runaway local client cannot exhaust file descriptors/goroutines. 0 means
+	// unlimited.
+	MaxConns int `yaml:"max_conns"`
 
 	UpstreamDialTimeoutMS           int `yaml:"upstream_dial_timeout_ms"`
 	UpstreamResponseHeaderTimeoutMS int `yaml:"upstream_response_header_timeout_ms"`
@@ -183,8 +198,10 @@ func (c *Config) applyDefaults() {
 	}
 	setDefaultInt64(&g.MaxBodyBytes, defaultMaxBodyBytes)
 	setDefaultInt(&g.ReadHeaderTimeoutMS, defaultReadHeaderTimeoutMS)
+	setDefaultInt(&g.ReadTimeoutMS, defaultReadTimeoutMS)
 	setDefaultInt(&g.IdleTimeoutMS, defaultIdleTimeoutMS)
 	setDefaultInt(&g.ShutdownTimeoutMS, defaultShutdownTimeoutMS)
+	setDefaultInt(&g.MaxConns, defaultMaxConns)
 	setDefaultInt(&g.UpstreamDialTimeoutMS, defaultUpDialTimeoutMS)
 	setDefaultInt(&g.UpstreamResponseHeaderTimeoutMS, defaultUpRespHeaderTimeoutMS)
 	setDefaultInt(&g.UpstreamTLSHandshakeTimeoutMS, defaultUpTLSHandshakeMS)
@@ -307,6 +324,29 @@ func (g GatewayConfig) validate() error {
 	if g.MaxBodyBytes < 0 {
 		return fmt.Errorf("config: gateway.max_body_bytes must be >= 0")
 	}
+	if g.MaxBodyBytes > maxAllowedBodyBytes {
+		return fmt.Errorf("config: gateway.max_body_bytes (%d) exceeds the %d-byte ceiling", g.MaxBodyBytes, maxAllowedBodyBytes)
+	}
+	// Negative durations/counts would silently disable the protection they name
+	// (net/http treats a negative timeout as no timeout). Reject them so a typo
+	// cannot quietly remove a fail-safe.
+	for _, f := range []struct {
+		name string
+		v    int
+	}{
+		{"gateway.read_header_timeout_ms", g.ReadHeaderTimeoutMS},
+		{"gateway.read_timeout_ms", g.ReadTimeoutMS},
+		{"gateway.idle_timeout_ms", g.IdleTimeoutMS},
+		{"gateway.shutdown_timeout_ms", g.ShutdownTimeoutMS},
+		{"gateway.max_conns", g.MaxConns},
+		{"gateway.upstream_dial_timeout_ms", g.UpstreamDialTimeoutMS},
+		{"gateway.upstream_response_header_timeout_ms", g.UpstreamResponseHeaderTimeoutMS},
+		{"gateway.upstream_tls_handshake_timeout_ms", g.UpstreamTLSHandshakeTimeoutMS},
+	} {
+		if f.v < 0 {
+			return fmt.Errorf("config: %s must be >= 0", f.name)
+		}
+	}
 	return requireLoopbackAddr("gateway.listen", g.Listen)
 }
 
@@ -416,6 +456,7 @@ func ParseAddress(addr string) (network, address string, err error) {
 // Duration accessors keep the *time.Millisecond conversion in one place.
 
 func (g GatewayConfig) ReadHeaderTimeout() time.Duration { return ms(g.ReadHeaderTimeoutMS) }
+func (g GatewayConfig) ReadTimeout() time.Duration       { return ms(g.ReadTimeoutMS) }
 func (g GatewayConfig) IdleTimeout() time.Duration       { return ms(g.IdleTimeoutMS) }
 func (g GatewayConfig) ShutdownTimeout() time.Duration   { return ms(g.ShutdownTimeoutMS) }
 func (g GatewayConfig) UpstreamDialTimeout() time.Duration {

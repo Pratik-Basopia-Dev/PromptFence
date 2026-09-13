@@ -16,6 +16,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -32,6 +33,7 @@ import (
 	"github.com/promptfence/s0/model"
 	"github.com/promptfence/s0/transport"
 	"go.uber.org/zap"
+	"golang.org/x/net/netutil"
 )
 
 // errStopped signals a shutdown arrived before S1 became reachable, so run
@@ -131,10 +133,12 @@ func run(args runArgs) error {
 	return serveAll(servers, args.stop, cfg.Gateway.ShutdownTimeout(), log)
 }
 
-// namedServer is one enabled surface's HTTP server plus a label for logs.
+// namedServer is one enabled surface's HTTP server plus a label for logs and
+// the per-surface connection cap applied to its listener.
 type namedServer struct {
-	name string
-	srv  *http.Server
+	name     string
+	srv      *http.Server
+	maxConns int
 }
 
 // buildServers constructs an *http.Server for each enabled surface. It binds no
@@ -142,13 +146,19 @@ type namedServer struct {
 // CA only when the MITM surface is enabled.
 func buildServers(cfg config.Config, client transport.Client, caDir string, log *logger.Logger) ([]*namedServer, error) {
 	var servers []*namedServer
-	newSrv := func(name, addr string, h http.Handler) *namedServer {
+	// newSrv builds a surface server. readTimeout bounds the time to read a whole
+	// request (headers + body) — a slow-loris guard. It is left zero for the MITM
+	// surface: that surface hijacks the connection for long-lived CONNECT tunnels,
+	// so a whole-connection read deadline would sever legitimate tunnels.
+	newSrv := func(name, addr string, h http.Handler, readTimeout time.Duration) *namedServer {
 		return &namedServer{
-			name: name,
+			name:     name,
+			maxConns: cfg.Gateway.MaxConns,
 			srv: &http.Server{
 				Addr:              addr,
 				Handler:           h,
 				ReadHeaderTimeout: cfg.Gateway.ReadHeaderTimeout(),
+				ReadTimeout:       readTimeout,
 				IdleTimeout:       cfg.Gateway.IdleTimeout(),
 			},
 		}
@@ -160,7 +170,7 @@ func buildServers(cfg config.Config, client transport.Client, caDir string, log 
 		if err != nil {
 			return nil, fmt.Errorf("build base_url gateway: %w", err)
 		}
-		servers = append(servers, newSrv("base_url", cfg.Gateway.Listen, g))
+		servers = append(servers, newSrv("base_url", cfg.Gateway.Listen, g, cfg.Gateway.ReadTimeout()))
 	}
 
 	// browser/mcp: the shared cert-free ingest endpoint. It binds once and
@@ -173,7 +183,7 @@ func buildServers(cfg config.Config, client transport.Client, caDir string, log 
 			// fails closed rather than being silently attributed to a surface.
 			AllowSource: enabledSources(cfg.Capture),
 		})
-		servers = append(servers, newSrv("ingest", cfg.Capture.IngestListen, h))
+		servers = append(servers, newSrv("ingest", cfg.Capture.IngestListen, h, cfg.Gateway.ReadTimeout()))
 	}
 
 	// mitm: scoped HTTPS interception (the only surface needing a CA).
@@ -196,7 +206,9 @@ func buildServers(cfg config.Config, client transport.Client, caDir string, log 
 		if err != nil {
 			return nil, fmt.Errorf("build mitm proxy: %w", err)
 		}
-		servers = append(servers, newSrv("mitm", cfg.Capture.MITM.Listen, p))
+		// readTimeout=0: the MITM surface hijacks connections for long-lived
+		// CONNECT tunnels, which a whole-request read deadline would sever.
+		servers = append(servers, newSrv("mitm", cfg.Capture.MITM.Listen, p, 0))
 	}
 
 	return servers, nil
@@ -224,10 +236,21 @@ func serveAll(servers []*namedServer, stop <-chan os.Signal, shutdownTimeout tim
 	for _, s := range servers {
 		s := s
 		go func() {
+			ln, err := net.Listen("tcp", s.srv.Addr)
+			if err != nil {
+				errc <- fmt.Errorf("%s: listen: %w", s.name, err)
+				return
+			}
+			// Cap concurrently accepted connections so a runaway local client
+			// cannot exhaust file descriptors/goroutines. 0 == unlimited.
+			if s.maxConns > 0 {
+				ln = netutil.LimitListener(ln, s.maxConns)
+			}
 			log.Info("pfcapture: surface listening",
 				zap.String("surface", s.name),
-				zap.String("listen", s.srv.Addr))
-			if err := s.srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				zap.String("listen", s.srv.Addr),
+				zap.Int("max_conns", s.maxConns))
+			if err := s.srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 				errc <- fmt.Errorf("%s: %w", s.name, err)
 				return
 			}

@@ -346,6 +346,63 @@ func TestServeAllBindFailureTearsDown(t *testing.T) {
 	}
 }
 
+// TestServeAllConnectionCap proves the B5 fix: serveAll wires the per-surface
+// connection cap into the listener, so with maxConns==1 a second concurrent
+// connection is starved (not accepted) until the first releases its slot.
+func TestServeAllConnectionCap(t *testing.T) {
+	entered := make(chan struct{}, 8)
+	release := make(chan struct{})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		entered <- struct{}{}
+		<-release // hold the single slot until the test releases it
+		w.WriteHeader(http.StatusOK)
+	})
+	addr := freeAddr(t)
+	servers := []*namedServer{{name: "capped", maxConns: 1, srv: &http.Server{Addr: addr, Handler: handler}}}
+	stop := make(chan os.Signal, 1)
+	done := make(chan error, 1)
+	go func() { done <- serveAll(servers, stop, time.Second, logger.Nop()) }()
+	defer func() {
+		close(release)
+		stop <- syscall.SIGTERM
+		<-done
+	}()
+
+	waitForHTTP(t, addr)
+	req := []byte("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+
+	// conn1 occupies the one and only slot (its handler blocks on release).
+	c1, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial c1: %v", err)
+	}
+	defer c1.Close()
+	if _, err := c1.Write(req); err != nil {
+		t.Fatalf("write c1: %v", err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first request never reached the handler")
+	}
+
+	// conn2 connects at the TCP layer but the capped listener must not accept it
+	// while the slot is held, so no response arrives.
+	c2, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial c2: %v", err)
+	}
+	defer c2.Close()
+	if _, err := c2.Write(req); err != nil {
+		t.Fatalf("write c2: %v", err)
+	}
+	_ = c2.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	buf := make([]byte, 1)
+	if _, err := c2.Read(buf); err == nil {
+		t.Fatal("expected second connection to be starved while the cap is held")
+	}
+}
+
 // --- run (integration with a real S1 stub) -----------------------------------
 
 // TestRunServesIngestAndShutsDown wires run() to a real S1 stub with only the
