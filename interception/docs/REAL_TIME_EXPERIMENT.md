@@ -92,7 +92,7 @@ leaves the browser**. Enforced client-side, so all four verdicts are visible.
 On load you should see:
 
 ```
-PromptFence: network interceptor active (build E: redact-and-forward) on chatgpt.com
+PromptFence: network interceptor active on chatgpt.com
 ```
 
 **Experiment:** type each prompt from the verdict table into the chat box and

@@ -33,6 +33,51 @@
     };
   }
 
+  // ---- Diagnostics --------------------------------------------------------
+
+  // Deliberately a small copy of the service worker's flag rather than a shared
+  // import: this script runs in the isolated world as a classic content script
+  // with no module graph in common with background.js, and the extension ships
+  // without a build step. Same storage key, so one setting covers both:
+  //
+  //   chrome.storage.local.set({ pfDebug: true })
+  //
+  // PRIVACY: prompt text is never passed to these records — only lengths and
+  // failure causes. See the file header.
+  let debugEnabled = false;
+  function setDebug(on) {
+    debugEnabled = on === true;
+  }
+  function log(msg, fields) {
+    if (!debugEnabled) return;
+    // eslint-disable-next-line no-console
+    console.info("[PromptFence] " + msg, fields || {});
+  }
+
+  // Reads the flag if storage is reachable. Guarded and never throwing: this
+  // bridge must keep relaying verdicts even where storage is unavailable.
+  function watchDebugFlag() {
+    try {
+      const storage =
+        typeof chrome !== "undefined" && chrome.storage
+          ? chrome.storage
+          : null;
+      if (!storage || !storage.local || !storage.local.get) return;
+      storage.local.get(["pfDebug"], (items) => {
+        setDebug(!!items && items.pfDebug === true);
+      });
+      if (storage.onChanged && storage.onChanged.addListener) {
+        storage.onChanged.addListener((changes, area) => {
+          if (area === "local" && changes && "pfDebug" in changes) {
+            setDebug(changes.pfDebug.newValue === true);
+          }
+        });
+      }
+    } catch (_e) {
+      // Diagnostics stay off; relaying is unaffected.
+    }
+  }
+
   // ---- Bridge: page-world verdict requests -> service worker --------------
 
   // handleMessage relays one page-world "req" message to the service worker and
@@ -58,6 +103,15 @@
         { type: "pf-check", text: d.text, host: d.host },
         (verdict) => {
           if (chrome.runtime.lastError || !verdict) {
+            // The worker could not be reached or answered with nothing. Every
+            // prompt on this page fails closed until it recovers, and the page
+            // shows only the generic block notice, so name the cause here.
+            log("service worker did not answer", {
+              host: d.host,
+              last_error: chrome.runtime.lastError
+                ? String(chrome.runtime.lastError.message || "unknown")
+                : "empty verdict",
+            });
             reply(failClosed());
             return;
           }
@@ -65,6 +119,14 @@
         }
       );
     } catch (_e) {
+      // sendMessage itself threw: almost always "Extension context
+      // invalidated", i.e. the extension was reloaded or updated while this
+      // page stayed open. The page keeps failing closed until it is reloaded,
+      // which is worth stating rather than leaving as a silent block.
+      log("cannot reach the extension (context invalidated?)", {
+        host: d.host,
+        error_name: (_e && _e.name) || "unknown",
+      });
       reply(failClosed());
     }
   }
@@ -144,6 +206,7 @@
     if (window.__promptFenceRelayInstalled) return;
     window.__promptFenceRelayInstalled = true;
     window.addEventListener("message", handleMessage);
+    watchDebugFlag();
   }
 
   // Only install in a real page context (window + chrome present). Under a plain
@@ -164,6 +227,8 @@
       showBanner,
       resetBanner,
       install,
+      setDebug,
+      watchDebugFlag,
     };
   }
 })();

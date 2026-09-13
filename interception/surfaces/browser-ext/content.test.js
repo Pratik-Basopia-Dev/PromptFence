@@ -261,3 +261,270 @@ test("showBanner click handler and warn auto-dismiss remove the element", () => 
   el._clickHandler();
   assert.strictEqual(el.removed, true);
 });
+
+// --- Diagnostics -------------------------------------------------------------
+
+// This bridge fails closed on two distinct causes that look identical from the
+// page: the worker did not answer, and the extension context was invalidated
+// (reloaded/updated while the page stayed open). Only the second is fixed by
+// reloading the page, so the records must tell them apart.
+
+const NL = String.fromCharCode(10);
+
+// withLog captures console.info for the duration of fn with the flag forced on
+// or off, then restores both the console and the flag.
+function withLog(on, fn) {
+  const records = [];
+  const orig = console.info;
+  console.info = (msg, fields) => records.push({ msg, fields });
+  mod.setDebug(on);
+  try {
+    fn(records);
+  } finally {
+    console.info = orig;
+    mod.setDebug(false);
+  }
+  return records;
+}
+
+function recordFor(records, re) {
+  return records.find((r) => re.test(String(r.msg)));
+}
+
+// reqFor builds a page-world request message carrying prompt text.
+function reqFor(env, text) {
+  return {
+    source: env.win,
+    data: { __pfDir: "req", id: "pf-1", text, host: "chatgpt.com" },
+  };
+}
+
+test("no diagnostics are emitted while the flag is off", () => {
+  const env = installEnv();
+  const records = withLog(false, () => {
+    env.chrome.runtime._reply = undefined; // worker answered with nothing
+    mod.handleMessage(reqFor(env, "hello"));
+  });
+  assert.deepStrictEqual(records, [], "the flag actually gates output");
+  // The verdict still goes back to the page regardless of logging.
+  assert.strictEqual(env.posted.length, 1);
+  assert.strictEqual(env.posted[0].msg.verdict.action, "block");
+});
+
+test("an empty verdict from the worker is named as such", () => {
+  const env = installEnv();
+  const records = withLog(true, () => {
+    env.chrome.runtime._reply = undefined;
+    mod.handleMessage(reqFor(env, "hello"));
+  });
+  const rec = recordFor(records, /service worker did not answer/);
+  assert.ok(rec, "the cause of the fail-closed block is stated");
+  assert.strictEqual(rec.fields.host, "chatgpt.com");
+  assert.strictEqual(rec.fields.last_error, "empty verdict");
+});
+
+test("a chrome.runtime.lastError is carried into the record", () => {
+  const env = installEnv();
+  const records = withLog(true, () => {
+    env.chrome.runtime.lastError = { message: "Could not establish connection" };
+    env.chrome.runtime._reply = undefined;
+    mod.handleMessage(reqFor(env, "hello"));
+  });
+  const rec = recordFor(records, /service worker did not answer/);
+  assert.ok(rec);
+  assert.match(rec.fields.last_error, /Could not establish connection/);
+});
+
+test("a throwing sendMessage is reported as an invalidated context", () => {
+  const env = installEnv();
+  const records = withLog(true, () => {
+    env.chrome.runtime._throw = true;
+    mod.handleMessage(reqFor(env, "hello"));
+  });
+  const rec = recordFor(records, /cannot reach the extension/);
+  assert.ok(rec, "distinguished from a worker that simply did not answer");
+  assert.strictEqual(rec.fields.host, "chatgpt.com");
+  assert.strictEqual(typeof rec.fields.error_name, "string");
+  // The page still fails closed.
+  assert.strictEqual(env.posted[0].msg.verdict.action, "block");
+});
+
+test("a successful relay logs nothing (the worker owns the audit record)", () => {
+  const env = installEnv();
+  const records = withLog(true, () => {
+    env.chrome.runtime._reply = { action: "allow" };
+    mod.handleMessage(reqFor(env, "hello"));
+  });
+  assert.deepStrictEqual(
+    records,
+    [],
+    "no record here: it would duplicate the worker's verdict record on every prompt"
+  );
+});
+
+// --- DLP canary --------------------------------------------------------------
+
+test("no bridge diagnostic contains the prompt text", () => {
+  const CANARY = "AKIAIOSFODNN7EXAMPLE-canary";
+  const prompt = "please review " + CANARY;
+
+  for (const setup of [
+    (env) => {
+      env.chrome.runtime._reply = undefined;
+    },
+    (env) => {
+      env.chrome.runtime.lastError = { message: "boom" };
+      env.chrome.runtime._reply = undefined;
+    },
+    (env) => {
+      env.chrome.runtime._throw = true;
+    },
+  ]) {
+    const env = installEnv();
+    const records = withLog(true, () => {
+      setup(env);
+      mod.handleMessage(reqFor(env, prompt));
+    });
+    assert.ok(records.length > 0, "the branch under test emitted a record");
+    const dump = JSON.stringify(records);
+    assert.ok(!dump.includes(CANARY), "prompt text leaked: " + dump);
+    assert.ok(!dump.includes("please review"), "prompt prefix leaked: " + dump);
+  }
+});
+
+// --- watchDebugFlag ----------------------------------------------------------
+
+// installStorage gives the fake chrome a storage slice returning `initial`, and
+// hands back a fire() for driving onChanged.
+function installStorage(env, initial) {
+  const listeners = [];
+  env.chrome.storage = {
+    local: {
+      get(keys, cb) {
+        cb(initial);
+      },
+    },
+    onChanged: {
+      addListener(fn) {
+        listeners.push(fn);
+      },
+    },
+  };
+  return (changes, area) => {
+    for (const fn of listeners) fn(changes, area);
+  };
+}
+
+// captureFailure drives one fail-closed relay and returns what was logged,
+// without touching the debug flag (so the flag's own source is under test).
+function captureFailure(env) {
+  const records = [];
+  const orig = console.info;
+  console.info = (msg, fields) => records.push({ msg, fields });
+  try {
+    env.chrome.runtime._reply = undefined;
+    mod.handleMessage(reqFor(env, "hello"));
+  } finally {
+    console.info = orig;
+  }
+  return records;
+}
+
+test("watchDebugFlag turns diagnostics on from storage at startup", () => {
+  const env = installEnv();
+  installStorage(env, { pfDebug: true });
+  mod.setDebug(false);
+  mod.watchDebugFlag();
+  try {
+    assert.ok(
+      recordFor(captureFailure(env), /service worker did not answer/),
+      "the stored flag enabled logging"
+    );
+  } finally {
+    mod.setDebug(false);
+  }
+});
+
+test("watchDebugFlag leaves diagnostics off unless pfDebug is strictly true", () => {
+  for (const stored of [{}, { pfDebug: false }, { pfDebug: "true" }, { pfDebug: 1 }]) {
+    const env = installEnv();
+    installStorage(env, stored);
+    mod.setDebug(false);
+    mod.watchDebugFlag();
+    try {
+      assert.deepStrictEqual(
+        captureFailure(env),
+        [],
+        "a truthy-but-not-true value must not enable logging: " + JSON.stringify(stored)
+      );
+    } finally {
+      mod.setDebug(false);
+    }
+  }
+});
+
+test("watchDebugFlag follows a later change without reloading the page", () => {
+  // The load-bearing half: this content script is injected at document_start, so
+  // without following changes a flag flipped mid-incident would not take effect
+  // until the user reloaded every open tab.
+  const env = installEnv();
+  const fire = installStorage(env, {});
+  mod.setDebug(false);
+  mod.watchDebugFlag();
+  try {
+    assert.deepStrictEqual(captureFailure(env), [], "off to begin with");
+
+    fire({ pfDebug: { newValue: true } }, "local");
+    assert.ok(recordFor(captureFailure(env), /did not answer/), "turned on");
+
+    fire({ pfDebug: { newValue: false } }, "local");
+    assert.deepStrictEqual(captureFailure(env), [], "turned back off");
+
+    // Unrelated keys and other storage areas are ignored.
+    fire({ pfDebug: { newValue: true } }, "sync");
+    assert.deepStrictEqual(captureFailure(env), [], "a different area is ignored");
+    fire({ other: { newValue: true } }, "local");
+    assert.deepStrictEqual(captureFailure(env), [], "an unrelated key is ignored");
+  } finally {
+    mod.setDebug(false);
+  }
+});
+
+test("watchDebugFlag is inert and never throws without chrome.storage", () => {
+  const env = installEnv();
+  delete env.chrome.storage; // the default fake has none
+  assert.doesNotThrow(() => mod.watchDebugFlag());
+  env.chrome.storage = {};
+  assert.doesNotThrow(() => mod.watchDebugFlag());
+  env.chrome.storage = {
+    local: {
+      get() {
+        throw new Error("storage unavailable");
+      },
+    },
+  };
+  assert.doesNotThrow(() => mod.watchDebugFlag());
+  // Relaying still works with diagnostics unavailable.
+  env.chrome.runtime._reply = { action: "allow" };
+  mod.handleMessage(reqFor(env, "hello"));
+  assert.strictEqual(env.posted[0].msg.verdict.action, "allow");
+});
+
+test("a control character in a worker error cannot forge a second record", () => {
+  const env = installEnv();
+  const records = withLog(true, () => {
+    env.chrome.runtime.lastError = {
+      message: "boom" + NL + "[PromptFence] verdict allow",
+    };
+    env.chrome.runtime._reply = undefined;
+    mod.handleMessage(reqFor(env, "hello"));
+  });
+  const rec = recordFor(records, /service worker did not answer/);
+  assert.ok(rec);
+  // console.info takes the fields as a structured object, so a newline inside a
+  // value cannot split the record the way it would in a line-oriented log. This
+  // pins that the value is passed as a field and not concatenated into the
+  // message, which is what makes that true.
+  assert.strictEqual(typeof rec.fields.last_error, "string");
+  assert.ok(!String(rec.msg).includes(NL), "the message line stays intact");
+});

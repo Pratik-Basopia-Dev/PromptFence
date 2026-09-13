@@ -308,11 +308,11 @@
     const provider = providerFor(host);
     if (!provider) return; // Not a configured surface; leave fetch untouched.
 
+    // Unconditional: this is the one line that tells a user whether the
+    // extension is wired into this page at all, and it must be readable before
+    // anyone knows to turn diagnostics on. It names the host, nothing else.
     // eslint-disable-next-line no-console
-    console.info(
-      "PromptFence: network interceptor active (build E: redact-and-forward) on " +
-        host
-    );
+    console.info("PromptFence: network interceptor active on " + host);
 
     const { askVerdict } = makeVerdictChannel(window, location.origin, host, 6000);
     const originalFetch = window.fetch.bind(window);

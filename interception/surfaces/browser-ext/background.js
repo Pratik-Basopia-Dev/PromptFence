@@ -25,6 +25,81 @@ const REQUEST_TIMEOUT_MS = 3000;
 // verdict. The model receives this instead of the original secret.
 const REDACTION_PLACEHOLDER = "[REDACTED]";
 
+// ---- Diagnostics ----------------------------------------------------------
+
+// This worker is the only component that talks to the ingest endpoint, so when
+// the extension "does nothing" it is the only place that can say why. Every
+// failure path below reaches the user as the same fail-closed block, which makes
+// a refused connection, a timeout, a disabled capture surface and a malformed
+// verdict indistinguishable from the page. These records separate them.
+//
+// Off by default. Enable from the service worker console (chrome://extensions ->
+// "service worker") and it takes effect immediately, no reload:
+//
+//   chrome.storage.local.set({ pfDebug: true })
+//
+// DLP: records carry the prompt LENGTH as a number, never the text. See the
+// file header; the same rule holds on the Go side (internal/logger).
+const DEBUG_KEY = "pfDebug";
+let debugEnabled = false;
+
+// setDebug/isDebug exist so tests can drive the flag without a chrome runtime.
+function setDebug(on) {
+  debugEnabled = on === true;
+}
+function isDebug() {
+  return debugEnabled;
+}
+
+// log writes one record. console.info rather than console.debug: DevTools hides
+// debug-level output unless "Verbose" is enabled, which makes a flag that is
+// actually on look broken.
+function log(msg, fields) {
+  if (!debugEnabled) return;
+  // eslint-disable-next-line no-console
+  console.info("[PromptFence] " + msg, fields || {});
+}
+
+// Bounds and de-fangs an externally-supplied string before it reaches a record.
+// A verdict reason is chosen by S1, not by us, so it gets the same treatment as
+// on the Go side (sanitizeLogValue in checksvc): control characters stripped so
+// it cannot forge a line, length capped so it cannot flood. Never applied to
+// prompt text, which is not logged at all.
+const MAX_LOG_VALUE_LEN = 256;
+function sanitizeForLog(s) {
+  if (typeof s !== "string") return "";
+  const clipped =
+    s.length > MAX_LOG_VALUE_LEN ? s.slice(0, MAX_LOG_VALUE_LEN) : s;
+  // eslint-disable-next-line no-control-regex
+  return clipped.replace(/[\u0000-\u001f\u007f]/g, "");
+}
+
+/**
+ * Reads the debug flag and follows later changes. Following changes matters
+ * because a service worker cannot be restarted on demand mid-incident: without
+ * it, turning diagnostics on would not take effect until the next unload.
+ * Checks arriving before the (async) read resolves simply go unlogged.
+ *
+ * Never throws: a storage failure must not break prompt checking.
+ */
+function watchDebugFlag(storage) {
+  if (!storage || !storage.local || !storage.local.get) return;
+  try {
+    storage.local.get([DEBUG_KEY], (items) => {
+      setDebug(!!items && items[DEBUG_KEY] === true);
+    });
+    if (storage.onChanged && storage.onChanged.addListener) {
+      storage.onChanged.addListener((changes, area) => {
+        if (area === "local" && changes && DEBUG_KEY in changes) {
+          setDebug(changes[DEBUG_KEY].newValue === true);
+        }
+      });
+    }
+  } catch (_e) {
+    // Diagnostics stay off; checking is unaffected.
+  }
+}
+
 // A synthetic block verdict used on every failure path. Kept as a factory so
 // callers get a fresh object (no shared-mutable-state surprises).
 function failClosed(reason) {
@@ -80,6 +155,7 @@ async function checkPrompt(promptText, host) {
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const startedAt = Date.now();
 
   let resp;
   try {
@@ -93,8 +169,20 @@ async function checkPrompt(promptText, host) {
       cache: "no-store",
       mode: "cors",
     });
-  } catch (_e) {
+  } catch (e) {
     // Network error, DNS, refused connection, or abort (timeout).
+    //
+    // Four causes, one identical block for the user. Only the error name tells
+    // "the service is not running" (refused, immediate) from "the service is
+    // wedged" (AbortError at exactly timeout_ms) — the fix differs completely.
+    log("ingest unreachable", {
+      host,
+      timed_out: !!e && e.name === "AbortError",
+      error_name: (e && e.name) || "unknown",
+      timeout_ms: REQUEST_TIMEOUT_MS,
+      took_ms: Date.now() - startedAt,
+      url: INGEST_URL,
+    });
     return failClosed("PromptFence service unreachable");
   } finally {
     clearTimeout(timer);
@@ -102,11 +190,23 @@ async function checkPrompt(promptText, host) {
 
   // 403 is an explicit block; any other non-200 is a failure => fail closed.
   if (resp.status === 403) {
+    // Not a fault: checksvc refuses a surface the host has disabled. Worth a
+    // record because "the extension blocks everything" and "browser capture is
+    // switched off in promptfence.yaml" look the same from the page.
+    log("ingest refused this surface (403)", {
+      host,
+      took_ms: Date.now() - startedAt,
+    });
     // Still parse the body to surface reason/notice if present.
     const v = await safeParseVerdict(resp);
     return v.action === "block" ? v : failClosed("Blocked by policy");
   }
   if (resp.status !== 200) {
+    log("ingest returned an unexpected status", {
+      host,
+      status: resp.status,
+      took_ms: Date.now() - startedAt,
+    });
     return failClosed(`PromptFence returned HTTP ${resp.status}`);
   }
 
@@ -120,10 +220,28 @@ async function checkPrompt(promptText, host) {
   if (verdict.action === "redact") {
     const redactedText = redactPromptFromBody(body, verdict.redactions);
     if (redactedText === null) {
+      // A redact verdict we could not apply becomes a block. Rare and always a
+      // bug in the span arithmetic on one side or the other, so the span count
+      // is worth having; the spans themselves index prompt bytes, so no.
+      log("redaction could not be applied safely", {
+        host,
+        spans: Array.isArray(verdict.redactions) ? verdict.redactions.length : 0,
+      });
       return failClosed("PromptFence could not apply redaction safely");
     }
     verdict.redactedText = redactedText;
   }
+
+  // The audit record for this surface, and the answer to "is the extension
+  // doing anything at all?". text_len is a number; the text itself is never
+  // logged (see the DLP note in the file header).
+  log("verdict", {
+    host,
+    action: verdict.action,
+    reason: sanitizeForLog(verdict.reason),
+    text_len: promptText.length,
+    took_ms: Date.now() - startedAt,
+  });
 
   return verdict;
 }
@@ -216,10 +334,15 @@ async function safeParseVerdict(resp) {
   let data;
   try {
     data = await resp.json();
-  } catch (_e) {
+  } catch (e) {
+    // Something answered on :8788 but did not speak our verdict protocol —
+    // usually a different service on the port, which otherwise presents as an
+    // unexplained block. The error name only; a parse error can quote its input.
+    log("verdict body unreadable", { error_name: (e && e.name) || "unknown" });
     return failClosed("PromptFence returned an unreadable response");
   }
   if (!data || typeof data.action !== "string") {
+    log("verdict malformed (no action field)", {});
     return failClosed("PromptFence returned a malformed verdict");
   }
   const action = data.action;
@@ -229,6 +352,10 @@ async function safeParseVerdict(resp) {
     action !== "redact" &&
     action !== "block"
   ) {
+    // Signals a version skew between the extension and checksvc.
+    log("verdict carried an unknown action", {
+      action: sanitizeForLog(action),
+    });
     return failClosed("PromptFence returned an unknown action");
   }
   return {
@@ -251,7 +378,17 @@ function onPfCheck(msg, _sender, sendResponse) {
   if (!msg || msg.type !== "pf-check") return false;
   checkPrompt(msg.text, msg.host)
     .then((verdict) => sendResponse(verdict))
-    .catch(() => sendResponse(failClosed("PromptFence internal error")));
+    .catch((e) => {
+      // checkPrompt is written never to throw, so reaching here is a bug in this
+      // worker rather than an environment problem. Unconditional (not behind the
+      // debug flag) and at error level for that reason: it should never appear,
+      // and if it does the user cannot be asked to reproduce it with a flag on.
+      // eslint-disable-next-line no-console
+      console.error("[PromptFence] check threw unexpectedly", {
+        error_name: (e && e.name) || "unknown",
+      });
+      sendResponse(failClosed("PromptFence internal error"));
+    });
   return true; // async response
 }
 
@@ -263,6 +400,7 @@ if (
   chrome.runtime.onMessage
 ) {
   chrome.runtime.onMessage.addListener(onPfCheck);
+  watchDebugFlag(chrome.storage);
 }
 
 // Exports for tests (a no-op in the extension, where `module` is undefined).
@@ -271,11 +409,17 @@ if (typeof module !== "undefined" && module.exports) {
     INGEST_URL,
     SOURCE,
     REDACTION_PLACEHOLDER,
+    DEBUG_KEY,
+    MAX_LOG_VALUE_LEN,
     failClosed,
     targetForHost,
     checkPrompt,
     redactPromptFromBody,
     safeParseVerdict,
     onPfCheck,
+    setDebug,
+    isDebug,
+    sanitizeForLog,
+    watchDebugFlag,
   };
 }

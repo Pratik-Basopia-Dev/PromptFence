@@ -429,6 +429,35 @@ actually locate a fault. A normal request adds **two** records at the surface pl
 | `shm: discarded dirty conn` / `redialed` / `arena re-mapped` | the S1-restart recovery path, which is otherwise invisible: the redial-failure warning is throttled to one line per 30 s |
 | `grpc: round trip failed` (`code`) | which gRPC status is behind the 502 — `unavailable` (S1 down), `deadline exceeded` (S1 slow) and `unauthenticated` (bad token) are otherwise identical at the surface |
 
+**The JavaScript surfaces have their own switch.** Two capture surfaces are not
+Go processes and so are not covered by `-log-level`: the browser extension and the
+MCP stdio wrapper. Both matter for triage because each sits *upstream* of `checksvc`
+— when the request never arrives, the Go log is silent by construction, and
+without these records both sides go dark at the same moment.
+
+| Surface | Switch | Destination | Answers |
+| --- | --- | --- | --- |
+| `browser-ext` (`background.js`, `content.js`) | `chrome.storage.local.set({ pfDebug: true })` — read at startup and followed live, because an MV3 service worker cannot be restarted on demand mid-incident | the service worker console (`chrome://extensions` → "service worker"), at `console.info` | which of the five fail-closed causes fired. All five reach the user as the same block: connection refused, timeout (`timed_out`), a 403 refusing the surface, an unreadable/malformed verdict, and a redact verdict whose spans would not apply |
+| `mcp-proxy` (`index.js`) | `PROMPTFENCE_DEBUG=1` in the `mcp.json` env | **stderr only** — stdout is the JSON-RPC channel, so a record written there is read by the client as a malformed message | method names, byte counts and verdict actions for gated calls |
+
+The same DLP invariant applies verbatim: prompt text is never logged on either
+surface. The extension logs the prompt's *length* as a number, and the redaction
+failure path logs the span **count** rather than the spans, whose offsets index
+prompt bytes and therefore locate the secret. Values these surfaces did not choose
+— a verdict `reason`, an unknown `action`, an error message — are passed through a
+`sanitizeForLog` mirroring `checksvc`'s `sanitizeLogValue`: control characters
+stripped so a newline cannot forge a second record, length capped so a value
+cannot flood the log. Canary tests on both surfaces drive every branch with a
+recognizable secret in the prompt and fail if it appears in any record.
+
+One record on each surface is deliberately *not* behind the flag, for the same
+reason `pfcapture: effective config` is not: it answers a question you cannot
+re-ask after the fact. `inpage.js` announces `network interceptor active on <host>`
+so a user can tell whether the extension is wired into the page at all, and
+`background.js` reports a `checkPrompt` that threw at `console.error`, since that
+indicates a bug in the worker and the user cannot be asked to reproduce a bug with
+a flag on.
+
 Three rules hold this together, all enforced by tests:
 
 - **Debug does not relax the DLP invariant.** Debug records carry counts, sizes,

@@ -147,3 +147,45 @@ Reading a trace, in the order the questions usually get asked:
 Add `-log-file /path/pf.log` to capture a trace to disk (Lumberjack rotates it at
 100 MB, keeping 5 gzipped backups for 30 days). Without it, logs go to stderr and
 nothing rotates them.
+
+### When the Go log says nothing at all
+
+`-log-level debug` covers the Go process only. Two surfaces run outside it and sit
+*upstream* of `checksvc`, so if the request never arrives there is nothing for the
+Go side to log — an empty log is itself the clue that the fault is here.
+
+**Browser extension.** Open `chrome://extensions`, click the extension's "service
+worker" link to get its console, and turn diagnostics on:
+
+```js
+chrome.storage.local.set({ pfDebug: true })
+```
+
+It takes effect immediately — no reload — because a service worker cannot be
+restarted on demand, and it covers the content script too. Then reproduce, and
+read the record rather than the banner: every failure reaches the page as the same
+"could not verify this prompt" block, so the banner cannot tell you which one it
+was. `ingest unreachable` with `timed_out: false` means nothing is listening on
+:8788 (is `pfcapture` running?); with `timed_out: true` it means something is, but
+did not answer within `timeout_ms`. `ingest refused this surface (403)` is not a
+fault at all — it is `capture.browser` switched off in `promptfence.yaml`, which
+otherwise looks exactly like "the extension blocks everything". If the console is
+empty even with the flag on, the extension never hooked the page: look for
+`PromptFence: network interceptor active on <host>`, which is printed
+unconditionally, and if it is missing the host is not a configured surface.
+
+**MCP stdio wrapper.** Add the flag to the server's entry in `mcp.json`:
+
+```json
+"env": { "PROMPTFENCE_DEBUG": "1" }
+```
+
+Records go to **stderr**, which the MCP client collects into its own per-server log
+(the location is the client's business, not ours). They cannot go to stdout — that
+is the JSON-RPC channel, and a log line there is read by the client as a malformed
+message, so the symptom of getting this wrong is a server that appears to crash on
+connect.
+
+Neither surface logs prompt text at any setting: the extension logs the prompt's
+length as a number, and both pass server-supplied strings through the same
+sanitizer the Go side uses.

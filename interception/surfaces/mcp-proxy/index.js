@@ -97,6 +97,22 @@ function makeLogger(debug) {
   };
 }
 
+// Bounds and de-fangs an externally-supplied string before it reaches a log
+// line. This log is newline-delimited, so a newline inside a value forges a
+// second "[promptfence-mcp] ..." record, and an unbounded value floods the
+// client's stderr. Applied to verdict notices (chosen by S1, not by us) and to
+// error messages. The Go surfaces pass the same S1 strings through the same
+// treatment — see sanitizeLogValue in checksvc. Never applied to prompt text,
+// which is not logged at all.
+const MAX_LOG_VALUE_LEN = 256;
+function sanitizeForLog(s) {
+  if (typeof s !== "string") return "";
+  const clipped =
+    s.length > MAX_LOG_VALUE_LEN ? s.slice(0, MAX_LOG_VALUE_LEN) : s;
+  // eslint-disable-next-line no-control-regex
+  return clipped.replace(/[\u0000-\u001f\u007f]/g, "");
+}
+
 const log = makeLogger(DEBUG);
 
 function die(msg, code) {
@@ -357,7 +373,7 @@ function handleClientLine(line, ctx) {
           // Forward, but emit the notice to stderr (client log). We cannot
           // inject UI into the MCP stream for a warn without risking protocol
           // confusion, so a log line is the safe surface.
-          if (verdict.notice) ctx.log("WARN:", verdict.notice);
+          if (verdict.notice) ctx.log("WARN:", sanitizeForLog(verdict.notice));
           ctx.writeToChild(line);
           break;
         case "redact": {
@@ -371,7 +387,8 @@ function handleClientLine(line, ctx) {
             verdict.redactions
           );
           if (rewritten !== null) {
-            if (verdict.notice) ctx.log("REDACT:", verdict.notice);
+            if (verdict.notice)
+              ctx.log("REDACT:", sanitizeForLog(verdict.notice));
             ctx.writeToChild(rewritten);
           } else if (isRequest) {
             respondBlocked(msg.id, verdict, ctx.writeToClient);
@@ -387,7 +404,7 @@ function handleClientLine(line, ctx) {
     })
     .catch((err) => {
       // Defensive: checkText never rejects, but never forward on surprise.
-      ctx.log("check error", err && err.message);
+      ctx.log("check error", sanitizeForLog(err && err.message));
       if (isRequest) {
         respondBlocked(
           msg.id,
@@ -499,8 +516,12 @@ function main() {
   child.stdout.on("data", onServerLine);
 
   // Keep the process alive on stdin errors rather than forwarding partial data.
-  process.stdin.on("error", (e) => log("stdin error", e && e.message));
-  child.stdin.on("error", (e) => log("child stdin error", e && e.message));
+  process.stdin.on("error", (e) =>
+    log("stdin error", sanitizeForLog(e && e.message))
+  );
+  child.stdin.on("error", (e) =>
+    log("child stdin error", sanitizeForLog(e && e.message))
+  );
 
   log("started; downstream:", serverCmd, serverArgs.join(" "));
 }
@@ -518,7 +539,9 @@ module.exports = {
   CHECK_PAUSE_AT,
   CHECK_HARD_LIMIT,
   GATED_METHODS,
+  MAX_LOG_VALUE_LEN,
   makeLogger,
+  sanitizeForLog,
   failClosedVerdict,
   checkText,
   normalizeVerdict,

@@ -17,7 +17,9 @@ const {
   MAX_LINE_BYTES,
   MAX_VERDICT_BYTES,
   GATED_METHODS,
+  MAX_LOG_VALUE_LEN,
   makeLogger,
+  sanitizeForLog,
   failClosedVerdict,
   checkText,
   normalizeVerdict,
@@ -528,4 +530,112 @@ test("checkText fails closed on an oversized ingest response", async () => {
   } finally {
     srv.close();
   }
+});
+
+// --- sanitizeForLog ----------------------------------------------------------
+
+// Control characters are built with String.fromCharCode rather than typed as
+// escapes, so no literal control byte can end up in this source file.
+const NL = String.fromCharCode(10);
+const CR = String.fromCharCode(13);
+const TAB = String.fromCharCode(9);
+const NUL = String.fromCharCode(0);
+const DEL = String.fromCharCode(127);
+
+test("sanitizeForLog strips control characters so a value cannot forge a record", () => {
+  const forged = "ok" + NL + "[promptfence-mcp] ALLOW: everything is fine";
+  const out = sanitizeForLog(forged);
+  assert.ok(!out.includes(NL), "newline removed");
+  assert.ok(!out.includes(CR), "carriage return removed");
+  // The text survives minus the newline: this de-fangs, it does not censor.
+  assert.match(out, /^ok\[promptfence-mcp\]/);
+});
+
+test("sanitizeForLog removes tab, NUL and DEL but keeps ordinary text", () => {
+  assert.strictEqual(sanitizeForLog("a" + TAB + "b" + NUL + "c" + DEL + "d"), "abcd");
+  assert.strictEqual(
+    sanitizeForLog("plain notice, 100% fine"),
+    "plain notice, 100% fine"
+  );
+  // Non-ASCII is not a log-injection risk and must not be mangled.
+  assert.strictEqual(sanitizeForLog("naive text and more"), "naive text and more");
+});
+
+test("sanitizeForLog caps length so a value cannot flood the client's stderr", () => {
+  const out = sanitizeForLog("x".repeat(MAX_LOG_VALUE_LEN * 10));
+  assert.strictEqual(out.length, MAX_LOG_VALUE_LEN);
+});
+
+test("sanitizeForLog yields an empty string for non-strings", () => {
+  for (const v of [undefined, null, 0, 42, {}, [], true]) {
+    assert.strictEqual(sanitizeForLog(v), "");
+  }
+});
+
+// --- log injection through an externally-chosen string -----------------------
+
+// A verdict notice is chosen by S1, not by this process, and this log is
+// newline-delimited: an unsanitized notice writes a second record that a human
+// (or a log scraper) reads as a genuine one. Same for an error message.
+
+test("a newline-bearing warn notice cannot forge a second log record", async () => {
+  const { ctx, rec } = makeCtx({
+    action: "warn",
+    notice: "careful" + NL + "[promptfence-mcp] ALLOW: nothing to see here",
+  });
+  await handleClientLine(toolCall(41, "watch out"), ctx);
+  assert.ok(rec.logs.length > 0, "the warn path logged something");
+  for (const entry of rec.logs) {
+    assert.ok(!entry.includes(NL), "record carries a newline: " + JSON.stringify(entry));
+  }
+});
+
+test("a newline-bearing redact notice cannot forge a second log record", async () => {
+  const line = toolCall(42, "sk-secret");
+  const off = Buffer.from(line, "utf8").indexOf(Buffer.from("sk-secret", "utf8"));
+  assert.ok(off > 0, "sanity: the secret is in the line");
+  const { ctx, rec } = makeCtx({
+    action: "redact",
+    notice: "scrubbed" + NL + "[promptfence-mcp] ALLOW: nothing to see here",
+    redactions: [{ offset: off, len: 9 }],
+  });
+  await handleClientLine(line, ctx);
+  assert.ok(rec.logs.length > 0, "the redact path logged something");
+  for (const entry of rec.logs) {
+    assert.ok(!entry.includes(NL), "record carries a newline: " + JSON.stringify(entry));
+  }
+});
+
+test("a newline-bearing error message cannot forge a second log record", async () => {
+  const { ctx, rec } = makeCtx(
+    new Error("kaboom" + NL + "[promptfence-mcp] ALLOW: nothing to see here")
+  );
+  await handleClientLine(toolCall(43, "leak this"), ctx);
+  assert.ok(rec.logs.length > 0, "the error path logged something");
+  for (const entry of rec.logs) {
+    assert.ok(!entry.includes(NL), "record carries a newline: " + JSON.stringify(entry));
+  }
+});
+
+// --- the JSON-RPC channel stays clean ----------------------------------------
+
+// stdout carries the protocol. A diagnostic written there is not a cosmetic
+// problem: the client reads it as a malformed JSON-RPC message. (Whether the
+// debug flag gates the write is covered above; this pins the destination.)
+test("makeLogger never writes to stdout", () => {
+  const toStdout = [];
+  const origErr = process.stderr.write;
+  const origOut = process.stdout.write;
+  process.stderr.write = () => true;
+  process.stdout.write = (s) => {
+    toStdout.push(s);
+    return true;
+  };
+  try {
+    makeLogger(true)("a record", "with fields");
+  } finally {
+    process.stderr.write = origErr;
+    process.stdout.write = origOut;
+  }
+  assert.deepStrictEqual(toStdout, [], "nothing may reach the JSON-RPC channel");
 });
