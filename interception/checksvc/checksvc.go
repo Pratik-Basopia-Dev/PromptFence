@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -108,6 +109,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (h *handler) handleCheck(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	id := uuid.New().String()
+	// Checked once; the per-stage records below must not cost anything when debug
+	// is off (this handler is on the browser/MCP hot path).
+	dbg := h.log.DebugEnabled()
 
 	// Defense-in-depth (parity with gateway.ServeHTTP): a panic anywhere in the
 	// pipeline must fail closed with a block response, never leak. Log an
@@ -128,7 +132,16 @@ func (h *handler) handleCheck(w http.ResponseWriter, r *http.Request) {
 	// cannot attribute to a surface.
 	src, ok := h.resolveSource(r.Header.Get("X-PromptFence-Source"))
 	if !ok {
+		// The raw header is echoed at debug only: it is a surface tag the client
+		// chose (browser|mcp|local_gateway|proxy), not request content, and a
+		// misconfigured client is otherwise impossible to identify.
 		h.log.Warn("rejected request with unrecognized source", zap.String("id", id))
+		if dbg {
+			h.log.Debug("unrecognized source header",
+				zap.String("id", id),
+				zap.String("header", sanitizeLogValue(r.Header.Get("X-PromptFence-Source"))),
+			)
+		}
 		h.respondBlock(w, http.StatusBadRequest, "unknown capture source")
 		return
 	}
@@ -170,6 +183,16 @@ func (h *handler) handleCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
+	if dbg {
+		// A visible admit_wait means max_inflight is the bottleneck, not S1.
+		h.log.Debug("admitted",
+			zap.String("id", id),
+			zap.String("source", string(src)),
+			zap.String("target", string(target)),
+			zap.Duration("admit_wait", time.Since(start)),
+		)
+	}
+	stage := start
 
 	// Read body with size limit
 	body, err := httpx.ReadBody(w, r, h.maxBodyBytes)
@@ -186,6 +209,9 @@ func (h *handler) handleCheck(w http.ResponseWriter, r *http.Request) {
 	}
 
 	bodySize := len(body)
+	if dbg {
+		stage = time.Now()
+	}
 
 	// Normalize
 	ir, err := normalize.Normalize(id, src, target, host, "/v1/promptfence/check", body)
@@ -198,6 +224,19 @@ func (h *handler) handleCheck(w http.ResponseWriter, r *http.Request) {
 		)
 		h.respondBlock(w, http.StatusBadRequest, "invalid request body")
 		return
+	}
+	if dbg {
+		// Zero prompt_spans with a non-zero size means the parser did not
+		// recognize the shape — the usual cause of "PromptFence ignored my data".
+		h.log.Debug("normalized",
+			zap.String("id", id),
+			zap.String("target", string(ir.Target)),
+			zap.Int("size", bodySize),
+			zap.Int("prompt_spans", len(ir.PromptSpans)),
+			zap.Int("attachments", len(ir.Attachments)),
+			zap.Duration("took", time.Since(stage)),
+		)
+		stage = time.Now()
 	}
 
 	// Evaluate
@@ -212,18 +251,50 @@ func (h *handler) handleCheck(w http.ResponseWriter, r *http.Request) {
 		h.respondBlock(w, http.StatusBadGateway, "evaluation service unavailable")
 		return
 	}
+	if dbg {
+		// Isolates S1 latency from this handler's own work.
+		h.log.Debug("evaluated",
+			zap.String("id", id),
+			zap.Duration("took", time.Since(stage)),
+			zap.Int("redactions", len(verdict.Redactions)),
+		)
+	}
 
 	duration := time.Since(start)
 	h.log.Info("check completed",
 		zap.String("id", id),
+		zap.String("source", string(src)),
 		zap.String("target", string(ir.Target)),
 		zap.String("action", string(verdict.Action)),
+		zap.String("reason", sanitizeLogValue(verdict.Reason)),
 		zap.Int("size", bodySize),
 		zap.Duration("duration", duration),
 	)
 
 	// Map verdict to JSON response
 	h.respondVerdict(w, verdict)
+}
+
+// maxLogValueLen bounds an untrusted short string echoed into a log record: a
+// client-supplied surface tag, or an S1-supplied verdict reason.
+const maxLogValueLen = 256
+
+// sanitizeLogValue makes an untrusted short string safe to log: control
+// characters would let a hostile client or S1 forge log lines (a newline plus a
+// fake JSON record), and an unbounded value would bloat the log. Used only for
+// tags and reasons, never for body-derived text.
+func sanitizeLogValue(s string) string {
+	if len(s) > maxLogValueLen {
+		s = s[:maxLogValueLen]
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r >= 0x20 && r != 0x7f {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // resolveSource maps the X-PromptFence-Source header to a Source. An empty

@@ -105,3 +105,37 @@ Troubleshooting).
   `PROMPTFENCE_CA=$(go run ./cmd/pfcapture -print-ca | tail -n1) ./example/mitm/demo.sh`.
 - **`node: command not found` / test flags rejected** — Node is missing or
   below v22; the `--test` runner needs Node 22+.
+
+## Diagnosing a request
+
+Add `-log-level debug` to `pfcapture` for one record per pipeline stage. It is off
+by default (it is per-request), and it carries counts, sizes and durations only —
+never prompt content. See §8 of
+[core-architecture.md](core-architecture.md) for the full record list.
+
+```sh
+go run ./cmd/pfcapture -config promptfence.yaml -log-level debug
+```
+
+The first line is `pfcapture: effective config` — the configuration actually in
+force, defaults included, which is the right thing to attach to a bug report.
+
+Reading a trace, in the order the questions usually get asked:
+
+- **"My app isn't being inspected."** Look for `proxy: CONNECT tunneled
+  uninspected` or `proxy: passthrough uninspected` and check the `host` field —
+  a host that fails `DetectTarget` is tunneled undecrypted by design.
+- **"It found nothing in my prompt."** `… normalized` with `prompt_spans: 0` on a
+  non-empty `body_bytes` means the parser did not recognize the request shape, so
+  there was nothing to inspect. Non-zero spans means S1 looked and decided.
+- **"It's slow."** Compare `admit_wait` (queuing on `max_inflight`), `shm:
+  round trip` `took` (S1's own service time), and `gateway: upstream responded`
+  `took` (the provider). Exactly one of them will be large.
+- **"Everything is blocked / 502."** The `warn` line names the cause — a transport
+  error, a rejected verdict ceiling, or a refused upstream dial. Around an S1
+  restart, look for `shm: discarded dirty conn` followed by `shm: redialed` and
+  `shm: arena re-mapped`; that sequence is a successful automatic recovery.
+
+Add `-log-file /path/pf.log` to capture a trace to disk (Lumberjack rotates it at
+100 MB, keeping 5 gzipped backups for 30 days). Without it, logs go to stderr and
+nothing rotates them.

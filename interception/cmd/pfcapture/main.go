@@ -113,6 +113,31 @@ func run(args runArgs) error {
 	}
 	defer log.Sync()
 
+	// The effective configuration, once, at startup. Every incident triage starts
+	// with "what was this endpoint actually running?" — a question the config file
+	// on the machine cannot answer, because defaults fill in whatever it omits.
+	// Values only: no secrets (the gRPC auth token is read from an env var whose
+	// *name* is all that appears here).
+	log.Debug("pfcapture: effective config",
+		zap.String("config_path", args.cfgPath),
+		zap.String("transport_mode", cfg.Transport.Mode),
+		zap.Int("shm_slots", cfg.Transport.SharedMemory.Slots),
+		zap.Int64("shm_slot_bytes", cfg.Transport.SharedMemory.SlotBytes),
+		zap.String("shm_arena_path", cfg.Transport.SharedMemory.ArenaPath),
+		zap.String("shm_control_socket", cfg.Transport.SharedMemory.ControlSocket),
+		zap.Int("dial_timeout_ms", cfg.Transport.SharedMemory.DialTimeoutMS),
+		zap.Int("call_timeout_ms", cfg.Transport.SharedMemory.CallTimeoutMS),
+		zap.Int64("max_body_bytes", cfg.Gateway.MaxBodyBytes),
+		zap.Int("max_inflight", cfg.Gateway.MaxInflight),
+		zap.Int("max_conns", cfg.Gateway.MaxConns),
+		zap.Bool("capture_browser", cfg.Capture.Browser.IsEnabled()),
+		zap.Bool("capture_mcp", cfg.Capture.MCP.IsEnabled()),
+		zap.Bool("capture_base_url", cfg.Capture.BaseURL.IsEnabled()),
+		zap.Bool("capture_mitm", cfg.Capture.MITM.IsEnabled()),
+		zap.String("log_file", args.logCfg.FilePath),
+		zap.String("log_level", args.logCfg.Level),
+	)
+
 	// Dial S1 once; every surface shares the one verdict client. Retry so
 	// pfcapture and S1 can start in any order.
 	client, err := dialS1(cfg.Transport, log, args.stop)

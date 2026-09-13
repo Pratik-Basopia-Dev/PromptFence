@@ -159,6 +159,21 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // forward. Every early return is a fail-closed refusal; the upstream is contacted
 // only on the ALLOW/WARN/REDACT forward paths.
 func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, id string) {
+	// dbg is checked once: the per-stage debug records below are what make a
+	// production incident diagnosable without a reproduction, but their fields
+	// (time.Since, len scans) must not be computed when debug is off.
+	dbg := g.logger.DebugEnabled()
+	var t0 time.Time
+	if dbg {
+		t0 = time.Now()
+		g.logger.Debug("gateway: request received",
+			zap.String("request_id", id),
+			zap.String("method", r.Method),
+			zap.String("path", r.URL.Path),
+			zap.Int64("content_length", r.ContentLength),
+		)
+	}
+
 	// 0. Admission control. Every step below holds a full body buffer in memory,
 	// so the number of requests allowed past this point is what bounds RSS —
 	// max_conns bounds sockets, not bytes. Refuse (503) rather than buffer beyond
@@ -169,6 +184,14 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, id string) {
 		refuse(w, http.StatusServiceUnavailable, "too many requests in flight")
 		return
 	}
+	if dbg {
+		// A non-trivial wait here is the signal that max_inflight is the
+		// bottleneck rather than S1 — the two look identical from the outside.
+		g.logger.Debug("gateway: admitted",
+			zap.String("request_id", id),
+			zap.Duration("admit_wait", time.Since(t0)),
+		)
+	}
 	// Released here for every path that does not reach forward(); forward()
 	// releases earlier (as soon as the upstream responds) so a long stream does
 	// not hold a slot. Double release is a no-op.
@@ -177,29 +200,68 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, id string) {
 	// 1. Read the body, bounded. Over-limit reads error rather than truncate.
 	body, err := httpx.ReadBody(w, r, g.cfg.MaxBodyBytes)
 	if err != nil {
-		g.logger.Warn("gateway: body read failed", zap.String("request_id", id))
+		// A 413 and an unreadable socket land here alike; the error class tells
+		// them apart without quoting a byte of the body.
+		g.logger.Warn("gateway: body read failed",
+			zap.String("request_id", id),
+			zap.String("error_type", fmt.Sprintf("%T", err)),
+			zap.Int64("limit", g.cfg.MaxBodyBytes),
+		)
 		refuse(w, http.StatusRequestEntityTooLarge, "request body exceeds limit or is unreadable")
 		return
 	}
 
 	// 2. Normalize. Known-target parse failure => fail closed.
+	stage := t0
+	if dbg {
+		stage = time.Now()
+	}
 	ir, err := normalize.Normalize(id, model.SourceLocalGateway, g.target, r.Host, r.URL.Path, body)
 	if err != nil {
 		g.logger.Warn("gateway: normalize failed", zap.String("request_id", id), zap.String("target", string(g.target)))
 		refuse(w, http.StatusBadRequest, "request could not be inspected")
 		return
 	}
+	if dbg {
+		// Span/attachment counts are how you tell "the parser found nothing" from
+		// "the engine decided nothing" — a silent ALLOW looks the same either way.
+		g.logger.Debug("gateway: normalized",
+			zap.String("request_id", id),
+			zap.String("target", string(ir.Target)),
+			zap.Int("body_bytes", len(body)),
+			zap.Int("prompt_spans", len(ir.PromptSpans)),
+			zap.Int("attachments", len(ir.Attachments)),
+			zap.Duration("took", time.Since(stage)),
+		)
+		stage = time.Now()
+	}
 
 	// 3. Verdict from S1. Transport/engine error => fail closed.
 	verdict, err := g.v.Evaluate(r.Context(), ir)
 	if err != nil {
-		g.logger.Warn("gateway: verdict unavailable", zap.String("request_id", id))
+		g.logger.Warn("gateway: verdict unavailable", zap.String("request_id", id), zap.Error(err))
 		refuse(w, http.StatusBadGateway, "policy engine unavailable")
 		return
 	}
+	if dbg {
+		// Isolates S1 round-trip latency from S0's own work, which is the first
+		// question asked when the gateway "feels slow".
+		g.logger.Debug("gateway: evaluated",
+			zap.String("request_id", id),
+			zap.Duration("took", time.Since(stage)),
+			zap.Int("redactions", len(verdict.Redactions)),
+		)
+	}
 
 	// 4. Enforce the verdict. S0 never decides; it only applies verdict.Action.
-	g.logger.Info("gateway: verdict", zap.String("request_id", id), zap.String("target", string(ir.Target)), zap.String("action", string(verdict.Action)))
+	// reason is included because an action alone does not say which rule fired,
+	// and it is sanitized for the same reason the notice header is: S1 controls it.
+	g.logger.Info("gateway: verdict",
+		zap.String("request_id", id),
+		zap.String("target", string(ir.Target)),
+		zap.String("action", string(verdict.Action)),
+		zap.String("reason", sanitizeHeaderValue(verdict.Reason)),
+	)
 	switch verdict.Action {
 	case model.ActionBlock:
 		status, payload := enforce.BlockResponse(ir.Target, verdict.Reason)
@@ -219,9 +281,22 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, id string) {
 		}
 		var buf bytes.Buffer
 		if err := enforce.RewriteBody(&buf, ir.Body, verdict.Redactions); err != nil {
-			g.logger.Warn("gateway: redaction failed", zap.String("request_id", id))
+			// The error names which ceiling or span was rejected (counts/offsets
+			// only, never replacement or body bytes) — otherwise a rejected verdict
+			// is indistinguishable from a transport failure.
+			g.logger.Warn("gateway: redaction failed", zap.String("request_id", id), zap.Error(err))
 			refuse(w, http.StatusBadGateway, "redaction failed")
 			return
+		}
+		if dbg {
+			// A size delta of zero on a REDACT means the rewrite was a no-op, which
+			// should be impossible and is worth seeing.
+			g.logger.Debug("gateway: redacted",
+				zap.String("request_id", id),
+				zap.Int("spans", len(verdict.Redactions)),
+				zap.Int("body_bytes_before", len(ir.Body)),
+				zap.Int("body_bytes_after", buf.Len()),
+			)
 		}
 		g.forward(w, r, id, buf.Bytes(), enforce.Notice(verdict), release)
 
@@ -260,17 +335,39 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, id string, bod
 	out.Header.Del("Content-Length") // body length may have changed (REDACT)
 	out.ContentLength = int64(len(body))
 
+	dbg := g.logger.DebugEnabled()
+	var t0 time.Time
+	if dbg {
+		t0 = time.Now()
+		g.logger.Debug("gateway: forwarding upstream",
+			zap.String("request_id", id),
+			zap.String("upstream_host", target.Host),
+			zap.String("upstream_path", target.Path),
+			zap.Int("body_bytes", len(body)),
+			zap.Bool("notice", notice != ""),
+		)
+	}
+
 	resp, err := g.client.Do(out)
 	// The request body is no longer referenced by anything we own once Do returns,
 	// so the in-flight slot goes back now rather than after the (possibly long)
 	// response stream drains.
 	release()
 	if err != nil {
-		g.logger.Warn("gateway: upstream request failed", zap.String("request_id", id))
+		g.logger.Warn("gateway: upstream request failed", zap.String("request_id", id), zap.Error(err))
 		refuse(w, http.StatusBadGateway, "upstream request failed")
 		return
 	}
 	defer resp.Body.Close()
+	if dbg {
+		// Separates "upstream was slow" from "PromptFence was slow", and surfaces
+		// upstream 4xx/5xx that are otherwise relayed silently.
+		g.logger.Debug("gateway: upstream responded",
+			zap.String("request_id", id),
+			zap.Int("status", resp.StatusCode),
+			zap.Duration("took", time.Since(t0)),
+		)
+	}
 
 	dst := w.Header()
 	copyHeaders(dst, resp.Header)

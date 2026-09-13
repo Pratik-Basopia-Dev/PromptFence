@@ -139,9 +139,17 @@ func New(c *ca.CA, v transport.Client, opts Options) (*goproxy.ProxyHttpServer, 
 
 	// CONNECT: MITM only known provider hosts; tunnel everything else opaquely.
 	p.OnRequest().HandleConnectFunc(func(host string, ctx *goproxy.ProxyCtx) (*goproxy.ConnectAction, string) {
-		if normalize.DetectTarget(hostWithoutPort(host)) != model.TargetUnknown {
+		h := hostWithoutPort(host)
+		if normalize.DetectTarget(h) != model.TargetUnknown {
+			log.Debug("proxy: CONNECT mitm", zap.String("host", h))
 			return &goproxy.ConnectAction{Action: goproxy.ConnectMitm, TLSConfig: tlsFor}, host
 		}
+		// Debug-only, and the single most useful record this surface emits: "my app
+		// is not being inspected" is almost always a host that failed
+		// DetectTarget, and nothing else reveals which host that was. It is a
+		// destination hostname, not request content — see the DLP note in
+		// internal/logger.
+		log.Debug("proxy: CONNECT tunneled uninspected", zap.String("host", h))
 		return goproxy.OkConnect, host
 	})
 
@@ -158,6 +166,7 @@ func New(c *ca.CA, v transport.Client, opts Options) (*goproxy.ProxyHttpServer, 
 		}()
 
 		start := time.Now()
+		dbg := log.DebugEnabled()
 		host := hostWithoutPort(req.URL.Hostname())
 		target := normalize.DetectTarget(host)
 
@@ -171,6 +180,16 @@ func New(c *ca.CA, v transport.Client, opts Options) (*goproxy.ProxyHttpServer, 
 		// Passthrough anything we cannot/should not inspect: unknown provider,
 		// or a request that carries no body. Read nothing.
 		if target == model.TargetUnknown || req.Body == nil || !methodHasBody(req.Method) {
+			if dbg {
+				// Names the exact reason: an unknown host, a bodyless method, or a
+				// nil body all look identical in the info log (they emit nothing).
+				log.Debug("proxy: passthrough uninspected",
+					zap.String("host", host),
+					zap.String("method", req.Method),
+					zap.Bool("known_target", target != model.TargetUnknown),
+					zap.Bool("has_body", req.Body != nil),
+				)
+			}
 			return req, nil
 		}
 
@@ -187,6 +206,16 @@ func New(c *ca.CA, v transport.Client, opts Options) (*goproxy.ProxyHttpServer, 
 			return req, refuse(req, http.StatusServiceUnavailable, "too many requests in flight")
 		}
 		defer release()
+		stage := start
+		if dbg {
+			log.Debug("proxy: admitted",
+				zap.String("request_id", id),
+				zap.String("host", host),
+				zap.String("target", string(target)),
+				zap.Duration("admit_wait", time.Since(start)),
+			)
+			stage = time.Now()
+		}
 
 		// Read the body bounded. Reading one byte past the cap is how over-limit is
 		// detected without trusting Content-Length.
@@ -208,17 +237,36 @@ func New(c *ca.CA, v transport.Client, opts Options) (*goproxy.ProxyHttpServer, 
 			log.Warn("proxy: normalize failed", zap.String("request_id", id), zap.String("target", string(target)), zap.String("host", host))
 			return req, refuse(req, http.StatusBadRequest, "request could not be inspected")
 		}
+		if dbg {
+			log.Debug("proxy: normalized",
+				zap.String("request_id", id),
+				zap.String("path", req.URL.Path),
+				zap.Int("body_bytes", len(body)),
+				zap.Int("prompt_spans", len(ir.PromptSpans)),
+				zap.Int("attachments", len(ir.Attachments)),
+				zap.Duration("took", time.Since(stage)),
+			)
+			stage = time.Now()
+		}
 
 		verdict, err := v.Evaluate(req.Context(), ir)
 		if err != nil {
-			log.Warn("proxy: verdict unavailable", zap.String("request_id", id), zap.String("host", host))
+			log.Warn("proxy: verdict unavailable", zap.String("request_id", id), zap.String("host", host), zap.Error(err))
 			return req, refuse(req, http.StatusBadGateway, "policy engine unavailable")
+		}
+		if dbg {
+			log.Debug("proxy: evaluated",
+				zap.String("request_id", id),
+				zap.Duration("took", time.Since(stage)),
+				zap.Int("redactions", len(verdict.Redactions)),
+			)
 		}
 
 		log.Info("proxy: verdict",
 			zap.String("request_id", id),
 			zap.String("target", string(ir.Target)),
 			zap.String("action", string(verdict.Action)),
+			zap.String("reason", sanitizeHeaderValue(verdict.Reason)),
 			zap.String("host", host),
 			zap.Int("size", len(body)),
 			zap.Duration("duration", time.Since(start)),
@@ -240,10 +288,20 @@ func New(c *ca.CA, v transport.Client, opts Options) (*goproxy.ProxyHttpServer, 
 			}
 			var buf bytes.Buffer
 			if err := enforce.RewriteBody(&buf, body, verdict.Redactions); err != nil {
-				log.Warn("proxy: redaction failed", zap.String("request_id", id))
+				// The enforce errors carry counts and span offsets only, never
+				// replacement or body bytes, so they are safe to log verbatim.
+				log.Warn("proxy: redaction failed", zap.String("request_id", id), zap.Error(err))
 				return req, refuse(req, http.StatusBadGateway, "redaction failed")
 			}
 			rewritten := buf.Bytes()
+			if dbg {
+				log.Debug("proxy: redacted",
+					zap.String("request_id", id),
+					zap.Int("spans", len(verdict.Redactions)),
+					zap.Int("body_bytes_before", len(body)),
+					zap.Int("body_bytes_after", len(rewritten)),
+				)
+			}
 			req.Body = io.NopCloser(bytes.NewReader(rewritten))
 			req.ContentLength = int64(len(rewritten))
 			// net/http derives the Content-Length header from ContentLength;

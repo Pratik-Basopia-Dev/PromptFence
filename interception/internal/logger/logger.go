@@ -30,6 +30,14 @@
 // bodies. Log identifiers and metadata (request_id, sizes, durations, decisions)
 // — not content. There is no request-body or prompt logging in this package, and
 // none should be added except behind an explicit, documented, opt-in debug flag.
+//
+// The rule is not relaxed at debug level. Debug records exist to explain S0's own
+// behaviour — which stage ran, how long it took, how many spans came back, which
+// slot served the round trip — and carry counts, sizes, durations, ids and
+// decisions only. The one thing debug records add beyond info is destination
+// hostnames for requests S0 chose NOT to inspect (proxy passthrough), because
+// "why was my app not captured?" is unanswerable without it; that is why the
+// level is opt-in and off by default.
 package logger
 
 import (
@@ -51,6 +59,11 @@ func init() { global.Store(Nop()) }
 // this type, not on Lumberjack and only lightly on Zap (its field constructors).
 type Logger struct {
 	z *zap.Logger
+	// debug caches whether debug records are enabled, so request-path code can
+	// skip building fields it would only throw away. The level is fixed at Init
+	// (there is no runtime level switch), so caching it is safe and makes
+	// DebugEnabled a field read rather than a core call. See DebugEnabled.
+	debug bool
 }
 
 // Init builds the logger from cfg, installs it as the process-wide logger, and
@@ -84,7 +97,7 @@ func Init(cfg Config) (*Logger, error) {
 		zap.AddStacktrace(zapcore.ErrorLevel),
 	)
 
-	l := &Logger{z: z}
+	l := &Logger{z: z, debug: core.Enabled(zapcore.DebugLevel)}
 	global.Store(l)
 	return l, nil
 }
@@ -102,7 +115,22 @@ func (l *Logger) Zap() *zap.Logger { return l.z }
 
 // With returns a child logger that adds fields to every subsequent record. The
 // child is independent; it does not change the global logger.
-func (l *Logger) With(fields ...zap.Field) *Logger { return &Logger{z: l.z.With(fields...)} }
+func (l *Logger) With(fields ...zap.Field) *Logger {
+	return &Logger{z: l.z.With(fields...), debug: l.debug}
+}
+
+// DebugEnabled reports whether debug records are emitted. Guard a Debug call with
+// it when the fields cost something to produce — a time.Since, a length scan, a
+// string build. Zap already drops a disabled record, but it cannot skip the
+// argument evaluation the caller does first, and these sites are on the
+// per-request path of a service that must stay cheap on a low-end laptop.
+//
+//	if log.DebugEnabled() {
+//	    log.Debug("stage done", zap.Duration("took", time.Since(t0)))
+//	}
+//
+// A Debug call whose fields are already-computed values needs no guard.
+func (l *Logger) DebugEnabled() bool { return l.debug }
 
 // The level methods mirror Zap. Each is a single hop over the Zap method (see
 // AddCallerSkip(1) above). DPanic panics only in development; Panic always
@@ -131,6 +159,9 @@ func (l *Logger) Sync() error {
 
 // Debug logs at debug level via the global logger.
 func Debug(msg string, fields ...zap.Field) { global.Load().z.Debug(msg, fields...) }
+
+// DebugEnabled reports whether the global logger emits debug records.
+func DebugEnabled() bool { return global.Load().debug }
 
 // Info logs at info level via the global logger.
 func Info(msg string, fields ...zap.Field) { global.Load().z.Info(msg, fields...) }

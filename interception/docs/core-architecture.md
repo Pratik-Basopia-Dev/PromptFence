@@ -379,3 +379,65 @@ S0 sits on live traffic on low-end devices, so limits are first-class:
   resumption + HTTP/2.
 
 Concrete tuning parameters are benchmark-driven, not architectural.
+
+---
+
+## 8. Observability
+
+S0 runs on someone else's laptop. There is no debugger, no profiler and usually no
+reproduction, so the log is the only diagnostic instrument — which is why the
+levels are split by *audience* rather than by severity alone.
+
+**`info` — the audit record.** One line per inspected request, carrying
+`request_id`, `source`, `target`, `action`, `reason`, `size` and `duration`. This
+is the "never silent" commitment in the log: `reason` is included so a BLOCK says
+*which* rule fired, and it is passed through the same sanitizer as the notice
+header because S1 controls the string. Runs at fleet volume; nothing here is
+per-stage.
+
+**`warn`/`error` — a refusal happened.** Every fail-closed path logs one, and each
+carries the *cause*: the transport error behind "policy engine unavailable", the
+dial error behind "upstream request failed", the ceiling behind "redaction
+failed". The error values on these paths are sentinels or fixed literals with
+counts and span offsets — never body-derived text (verified for `transport` and
+`enforce`; `httpx` read failures are reported as an `error_type` only, because a
+parse-layer error can quote its input).
+
+**`debug` — S0 explaining itself.** Off by default; `-log-level debug`. One record
+per pipeline stage boundary, so a slow or wrong verdict can be attributed without
+a reproduction:
+
+| Record | Answers |
+| --- | --- |
+| `pfcapture: effective config` | what this endpoint was actually running — defaults fill whatever the file omits |
+| `gateway/proxy: admitted` (`admit_wait`) | is `max_inflight` the bottleneck, or S1? |
+| `… normalized` (`prompt_spans`, `attachments`, `took`) | did the parser recognize the body at all? Zero spans on a non-empty body is the usual cause of "PromptFence ignored my data" |
+| `shm: conn acquired` (`pool_wait`) | requests queueing on the conn pool — `slots` (8) is low against `max_inflight` (16) |
+| `shm: round trip` (`took`, `dirty`) | true S1 service time, pool contention excluded |
+| `shm: discarded dirty conn` / `redialed` / `arena re-mapped` | the S1-restart recovery path, which is otherwise invisible: the redial-failure warning is throttled to one line per 30 s |
+| `proxy: CONNECT tunneled uninspected` (`host`) | **why an app was not captured** — almost always a host that failed `DetectTarget` |
+| `… redacted` (`body_bytes_before/after`) | did the rewrite actually change anything? |
+
+Two rules hold this together, both enforced by tests:
+
+- **Debug does not relax the DLP invariant.** Debug records carry counts, sizes,
+  durations, ids and decisions. The one thing they add beyond `info` is
+  destination hostnames for traffic S0 chose *not* to inspect — that is why the
+  level is opt-in. `TestDebugRecordsNeverContainBodyContent` sends a canary
+  string through the pipeline and fails if it appears anywhere in the log.
+- **Debug must cost nothing when off.** These sites are per-request, so fields
+  that need work (`time.Since`, length scans) are guarded by
+  `logger.DebugEnabled()` — a cached bool, since the level is fixed at `Init`.
+  Zap would drop the record, but only after the caller had already built the
+  fields.
+
+`TestDebugLevelEmitsPipelineStages` exists because `-log-level debug` was once a
+no-op: the flag was wired correctly but the codebase contained **zero** `Debug`
+call sites, so `debug` and `info` produced byte-identical output. The test fails
+if any stage record is removed.
+
+**Rotation** is Lumberjack's, and only when `-log-file` is set — the default is
+stderr, where retention belongs to whatever supervises the process. Defaults:
+rotate at 100 MB, keep 5 gzipped backups, 30 days. There is deliberately **no
+zap sampling**: sampling drops audit records, which contradicts "never silent",
+and disk is already bounded by rotation.

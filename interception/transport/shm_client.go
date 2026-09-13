@@ -12,6 +12,7 @@ import (
 	"github.com/promptfence/s0/internal/logger"
 	"github.com/promptfence/s0/model"
 	pb "github.com/promptfence/s0/proto"
+	"go.uber.org/zap"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -248,6 +249,14 @@ func (c *shmClient) tryRefill() error {
 		return err
 	}
 	c.track(sc)
+	// Recovery is otherwise invisible: warnRedialFailed is throttled to one line
+	// every 30 s, so without this a fleet log shows the outage but never the
+	// recovery, and "did it come back on its own?" stays unanswerable.
+	logger.Debug("shm: redialed control socket",
+		zap.Int("slot", sc.slot),
+		zap.Int("tracked", c.trackedCount()),
+		zap.Int("slots", c.slots),
+	)
 	select {
 	case c.pool <- sc:
 	default:
@@ -277,6 +286,12 @@ func (c *shmClient) refreshArena() error {
 	old := c.arena
 	c.arena = ar
 	old.Close()
+	// An S1 restart is the only thing that produces this line, so it is the marker
+	// to grep for when correlating a verdict gap with an engine upgrade.
+	logger.Debug("shm: arena re-mapped after S1 replaced the file",
+		zap.String("path", c.arenaPath),
+		zap.Int("slots", ar.slots),
+	)
 	return nil
 }
 
@@ -291,9 +306,33 @@ func (c *shmClient) Evaluate(ctx context.Context, ir model.InterceptRequest) (mo
 		ctx, cancel = context.WithTimeout(ctx, c.callTimeout)
 		defer cancel()
 	}
+	dbg := logger.DebugEnabled()
+	var t0 time.Time
+	if dbg {
+		t0 = time.Now()
+	}
 	sc, err := c.acquire(ctx)
 	if err != nil {
+		if dbg {
+			// Distinguishes "no conn available" from "S1 answered slowly" — the two
+			// produce the same 502 at the surface.
+			logger.Debug("shm: acquire failed",
+				zap.Duration("waited", time.Since(t0)),
+				zap.Int("tracked", c.trackedCount()),
+				zap.Int("slots", c.slots),
+				zap.Error(err),
+			)
+		}
 		return model.Verdict{}, err
+	}
+	if dbg {
+		// A non-zero wait means requests are queueing on the conn pool: slots is
+		// too low relative to max_inflight (default 8 vs 16).
+		logger.Debug("shm: conn acquired",
+			zap.Int("slot", sc.slot),
+			zap.Duration("pool_wait", time.Since(t0)),
+		)
+		t0 = time.Now()
 	}
 
 	// Hold arenaMu for read across the roundTrip so a concurrent Close cannot
@@ -307,6 +346,16 @@ func (c *shmClient) Evaluate(ctx context.Context, ir model.InterceptRequest) (mo
 	}
 	v, dirty, err := c.roundTrip(ctx, sc, ir)
 	c.arenaMu.RUnlock()
+	if dbg {
+		// This is the true S1 service time, with pool contention already excluded.
+		logger.Debug("shm: round trip",
+			zap.Int("slot", sc.slot),
+			zap.Duration("took", time.Since(t0)),
+			zap.Bool("dirty", dirty),
+			zap.String("action", string(v.Action)),
+			zap.Error(err),
+		)
+	}
 	if dirty {
 		// The control channel desynced (timeout or I/O error) while the server
 		// handler may still be mid-flight writing this slot. Control frames
@@ -392,6 +441,14 @@ func (c *shmClient) roundTrip(ctx context.Context, sc *shmConn, ir model.Interce
 func (c *shmClient) discard(sc *shmConn) {
 	sc.conn.Close()
 	c.untrack(sc)
+	// Unthrottled on purpose: a dirty conn is rare and each one costs the pool a
+	// slot until acquire refills, so seeing every occurrence matters. tracked
+	// falling and not recovering is the signature of the outage this replaced.
+	logger.Debug("shm: discarded dirty conn",
+		zap.Int("slot", sc.slot),
+		zap.Int("tracked", c.trackedCount()),
+		zap.Int("slots", c.slots),
+	)
 }
 
 // redialWarnEvery throttles the redial-failure warning. While S1 is down every
