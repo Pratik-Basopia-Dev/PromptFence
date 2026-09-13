@@ -23,6 +23,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/promptfence/s0/config"
 	"github.com/promptfence/s0/enforce"
+	"github.com/promptfence/s0/internal/httpx"
 	"github.com/promptfence/s0/internal/logger"
 	"github.com/promptfence/s0/model"
 	"github.com/promptfence/s0/normalize"
@@ -219,7 +220,7 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, id string, bod
 		return
 	}
 	copyHeaders(out.Header, r.Header)
-	stripHopByHop(out.Header)
+	httpx.StripHopByHop(out.Header)
 	out.Header.Del("Content-Length") // body length may have changed (REDACT)
 	out.ContentLength = int64(len(body))
 
@@ -233,7 +234,7 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, id string, bod
 
 	dst := w.Header()
 	copyHeaders(dst, resp.Header)
-	stripHopByHop(dst)
+	httpx.StripHopByHop(dst)
 	if notice != "" {
 		dst.Set(noticeHeader, sanitizeHeaderValue(notice))
 	}
@@ -265,35 +266,6 @@ func copyHeaders(dst, src http.Header) {
 		for _, v := range vs {
 			dst.Add(k, v)
 		}
-	}
-}
-
-// hopByHop are the RFC 7230 §6.1 connection-specific headers a proxy must not
-// forward. We also drop any header named in the Connection header.
-var hopByHop = map[string]struct{}{
-	"Connection":          {},
-	"Proxy-Connection":    {},
-	"Keep-Alive":          {},
-	"Proxy-Authenticate":  {},
-	"Proxy-Authorization": {},
-	"Te":                  {},
-	"Trailer":             {},
-	"Transfer-Encoding":   {},
-	"Upgrade":             {},
-}
-
-// stripHopByHop removes connection-specific headers a proxy must not relay,
-// including any listed in the Connection header, then the fixed hop-by-hop set.
-func stripHopByHop(h http.Header) {
-	for _, v := range h.Values("Connection") {
-		for _, name := range strings.Split(v, ",") {
-			if name = strings.TrimSpace(name); name != "" {
-				h.Del(name)
-			}
-		}
-	}
-	for name := range hopByHop {
-		h.Del(name)
 	}
 }
 

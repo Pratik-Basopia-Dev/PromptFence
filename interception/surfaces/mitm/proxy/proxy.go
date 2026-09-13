@@ -25,6 +25,7 @@ import (
 	"github.com/elazarl/goproxy"
 	"github.com/google/uuid"
 	"github.com/promptfence/s0/enforce"
+	"github.com/promptfence/s0/internal/httpx"
 	"github.com/promptfence/s0/internal/logger"
 	"github.com/promptfence/s0/surfaces/mitm/ca"
 	"github.com/promptfence/s0/model"
@@ -149,6 +150,13 @@ func New(c *ca.CA, v transport.Client, opts Options) (*goproxy.ProxyHttpServer, 
 		host := hostWithoutPort(req.URL.Hostname())
 		target := normalize.DetectTarget(host)
 
+		// Strip connection-specific (hop-by-hop) headers from every request we
+		// forward, matching the gateway. goproxy's transport does not do this, so
+		// without it a client's Connection/Proxy-*/TE headers would leak to the
+		// provider. Done before the passthrough return so uninspected forwards are
+		// covered too.
+		httpx.StripHopByHop(req.Header)
+
 		// Passthrough anything we cannot/should not inspect: unknown provider,
 		// or a request that carries no body. Read nothing.
 		if target == model.TargetUnknown || req.Body == nil || !methodHasBody(req.Method) {
@@ -240,6 +248,9 @@ func New(c *ca.CA, v transport.Client, opts Options) (*goproxy.ProxyHttpServer, 
 		if resp == nil {
 			return resp
 		}
+		// Strip hop-by-hop headers from the upstream response too (gateway parity)
+		// so they are not relayed back to the client.
+		httpx.StripHopByHop(resp.Header)
 		if notice, ok := ctx.UserData.(string); ok && notice != "" {
 			resp.Header.Set(noticeHeader, sanitizeHeaderValue(notice))
 		}
