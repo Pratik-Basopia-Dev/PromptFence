@@ -59,7 +59,8 @@ Environment overrides:
 
 Edit your MCP client's `mcp.json` (Claude Desktop, Cursor, …) so the wrapper is
 launched instead of the real server, passing the real server command as
-arguments. See `mcp.json.example`:
+arguments. See the runnable example at
+[`../../example/mcp/`](../../example/mcp/) (config in `mcp.json`):
 
 ```json
 {
