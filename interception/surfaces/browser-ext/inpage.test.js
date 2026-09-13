@@ -17,10 +17,18 @@ const {
   claude,
   providerFor,
   blockVerdict,
+  safeParseJSON,
   makeVerdictChannel,
   makeFetchWrapper,
   install,
 } = require("./inpage.js");
+
+// --- safeParseJSON -----------------------------------------------------------
+
+test("safeParseJSON returns the object or null (never throws)", () => {
+  assert.deepStrictEqual(safeParseJSON('{"a":1}'), { a: 1 });
+  assert.strictEqual(safeParseJSON("not json"), null);
+});
 
 // --- providerFor / blockVerdict ---------------------------------------------
 
@@ -49,43 +57,38 @@ test("chatgpt.isSend recognizes conversation POSTs only", () => {
 
 test("chatgpt.extract pulls the last user message's text parts", () => {
   const p = chatgpt();
-  const body = JSON.stringify({
+  const obj = {
     messages: [
       { author: { role: "system" }, content: { parts: ["ignore"] } },
       { author: { role: "user" }, content: { parts: ["hello", "world"] } },
     ],
-  });
-  assert.strictEqual(p.extract(body), "hello\nworld");
+  };
+  assert.strictEqual(p.extract(obj), "hello\nworld");
 });
 
-test("chatgpt.extract returns empty on non-JSON, missing messages, or no user turn", () => {
+test("chatgpt.extract returns empty on null, missing messages, or no user turn", () => {
   const p = chatgpt();
-  assert.strictEqual(p.extract("not json"), "");
-  assert.strictEqual(p.extract(JSON.stringify({})), "");
+  assert.strictEqual(p.extract(null), "");
+  assert.strictEqual(p.extract({}), "");
   assert.strictEqual(
-    p.extract(JSON.stringify({ messages: [{ author: { role: "assistant" }, content: { parts: ["x"] } }] })),
+    p.extract({ messages: [{ author: { role: "assistant" }, content: { parts: ["x"] } }] }),
     ""
   );
   // Non-string parts are filtered out.
   assert.strictEqual(
-    p.extract(JSON.stringify({ messages: [{ author: { role: "user" }, content: { parts: [1, 2] } }] })),
+    p.extract({ messages: [{ author: { role: "user" }, content: { parts: [1, 2] } }] }),
     ""
   );
 });
 
 test("chatgpt.rewrite swaps the last user turn's parts and fails closed on bad shape", () => {
   const p = chatgpt();
-  const body = JSON.stringify({
-    messages: [{ author: { role: "user" }, content: { parts: ["secret"] } }],
-  });
-  const out = p.rewrite(body, "[REDACTED]");
+  const obj = { messages: [{ author: { role: "user" }, content: { parts: ["secret"] } }] };
+  const out = p.rewrite(obj, "[REDACTED]");
   assert.deepStrictEqual(JSON.parse(out).messages[0].content.parts, ["[REDACTED]"]);
-  assert.strictEqual(p.rewrite("not json", "x"), null);
-  assert.strictEqual(p.rewrite(JSON.stringify({}), "x"), null);
-  assert.strictEqual(
-    p.rewrite(JSON.stringify({ messages: [{ author: { role: "assistant" } }] }), "x"),
-    null
-  );
+  assert.strictEqual(p.rewrite(null, "x"), null);
+  assert.strictEqual(p.rewrite({}, "x"), null);
+  assert.strictEqual(p.rewrite({ messages: [{ author: { role: "assistant" } }] }, "x"), null);
 });
 
 // --- claude provider ---------------------------------------------------------
@@ -100,13 +103,13 @@ test("claude.isSend recognizes completion endpoints", () => {
 
 test("claude.extract and rewrite operate on the top-level prompt", () => {
   const p = claude();
-  assert.strictEqual(p.extract(JSON.stringify({ prompt: "hi" })), "hi");
-  assert.strictEqual(p.extract("not json"), "");
-  assert.strictEqual(p.extract(JSON.stringify({ nope: 1 })), "");
-  const out = p.rewrite(JSON.stringify({ prompt: "secret", other: 1 }), "[REDACTED]");
+  assert.strictEqual(p.extract({ prompt: "hi" }), "hi");
+  assert.strictEqual(p.extract(null), "");
+  assert.strictEqual(p.extract({ nope: 1 }), "");
+  const out = p.rewrite({ prompt: "secret", other: 1 }, "[REDACTED]");
   assert.strictEqual(JSON.parse(out).prompt, "[REDACTED]");
-  assert.strictEqual(p.rewrite("not json", "x"), null);
-  assert.strictEqual(p.rewrite(JSON.stringify({ nope: 1 }), "x"), null);
+  assert.strictEqual(p.rewrite(null, "x"), null);
+  assert.strictEqual(p.rewrite({ nope: 1 }, "x"), null);
 });
 
 // --- makeFetchWrapper --------------------------------------------------------

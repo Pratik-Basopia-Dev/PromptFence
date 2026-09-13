@@ -34,11 +34,22 @@
 (function () {
   "use strict";
 
+  // safeParseJSON parses a request body once; the wrapper hands the parsed
+  // object to both extract and rewrite so the body is never parsed twice.
+  function safeParseJSON(bodyText) {
+    try {
+      return JSON.parse(bodyText);
+    } catch (_e) {
+      return null;
+    }
+  }
+
   // ---- Per-provider send recognition -------------------------------------
   //
   // For each supported site: isSend(url) decides whether a POST is a
-  // prompt-submission to the site's backend, and extract(bodyText) pulls the
-  // user's prompt out of that request body. Body schemas change far less often
+  // prompt-submission to the site's backend, extract(obj) pulls the user's
+  // prompt out of the parsed request body, and rewrite(obj, newText) mutates
+  // that same object and re-serializes it. Body schemas change far less often
   // than DOM, and when a site does change we edit one entry here.
 
   function chatgpt() {
@@ -48,16 +59,10 @@
         // e.g. /backend-api/conversation, /backend-api/f/conversation.
         return url.includes("/backend-api/") && url.includes("conversation");
       },
-      extract(bodyText) {
+      extract(obj) {
         // Body: { action, messages: [{ author:{role}, content:{content_type,
         // parts:[...]} }], ... }. We take the text parts of the last user
         // message — that is the new prompt being sent.
-        let obj;
-        try {
-          obj = JSON.parse(bodyText);
-        } catch (_e) {
-          return "";
-        }
         if (!obj || !Array.isArray(obj.messages)) return "";
         let text = "";
         for (const m of obj.messages) {
@@ -71,15 +76,9 @@
         }
         return text;
       },
-      rewrite(bodyText, newText) {
+      rewrite(obj, newText) {
         // Replace the last user message's text parts with the redacted text and
         // return the new body. Returns null if the shape is unexpected.
-        let obj;
-        try {
-          obj = JSON.parse(bodyText);
-        } catch (_e) {
-          return null;
-        }
         if (!obj || !Array.isArray(obj.messages)) return null;
         let lastUser = null;
         for (const m of obj.messages) {
@@ -106,24 +105,12 @@
           url.includes("/retry_completion")
         );
       },
-      extract(bodyText) {
+      extract(obj) {
         // Body carries the prompt in a top-level "prompt" string.
-        let obj;
-        try {
-          obj = JSON.parse(bodyText);
-        } catch (_e) {
-          return "";
-        }
         if (obj && typeof obj.prompt === "string") return obj.prompt;
         return "";
       },
-      rewrite(bodyText, newText) {
-        let obj;
-        try {
-          obj = JSON.parse(bodyText);
-        } catch (_e) {
-          return null;
-        }
+      rewrite(obj, newText) {
         if (!obj || typeof obj.prompt !== "string") return null;
         obj.prompt = newText;
         try {
@@ -245,11 +232,17 @@
         bodyText = "";
       }
 
+      // Parse the body ONCE and hand the object to both extract and rewrite,
+      // rather than re-parsing on the redact path.
+      const parsedBody = safeParseJSON(bodyText);
+
       let prompt = "";
-      try {
-        prompt = provider.extract(bodyText) || "";
-      } catch (_e) {
-        prompt = "";
+      if (parsedBody !== null) {
+        try {
+          prompt = provider.extract(parsedBody) || "";
+        } catch (_e) {
+          prompt = "";
+        }
       }
 
       // No extractable prompt (empty turn, unrecognized shape) => nothing to
@@ -274,7 +267,7 @@
         // prompt (secret replaced with the placeholder) instead of the original.
         const newBody =
           typeof verdict.redactedText === "string"
-            ? provider.rewrite(bodyText, verdict.redactedText)
+            ? provider.rewrite(parsedBody, verdict.redactedText)
             : null;
         if (newBody === null) {
           // We were told to redact but cannot rewrite safely — fail closed.
@@ -330,6 +323,7 @@
       claude,
       providerFor,
       blockVerdict,
+      safeParseJSON,
       makeVerdictChannel,
       makeFetchWrapper,
       install,
