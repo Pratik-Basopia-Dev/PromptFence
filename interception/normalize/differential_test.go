@@ -36,6 +36,38 @@ func TestStrictJSON_RejectsParserDifferentials(t *testing.T) {
 			name: "truncated body",
 			body: `{"messages":[{"role":"user","content":"hi"`,
 		},
+		// The cases below pin the single-pass rewrite of strictJSON: encoding/json's
+		// Decoder is a stream decoder, so none of these produce a token error on
+		// their own. Dropping the redundant json.Valid pre-pass must not soften any
+		// of them.
+		{
+			name: "trailing scalar after top-level object",
+			body: `{"messages":[]} 5`,
+		},
+		{
+			name: "two top-level scalars",
+			body: `1 2`,
+		},
+		{
+			name: "truncated array",
+			body: `{"messages":[1,2`,
+		},
+		{
+			name: "truncated at a key",
+			body: `{"messages":`,
+		},
+		{
+			name: "unbalanced close after a complete value",
+			body: `{"messages":[]}]`,
+		},
+		{
+			name: "empty body",
+			body: ``,
+		},
+		{
+			name: "whitespace only",
+			body: "  \n\t ",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -68,6 +100,8 @@ func TestStrictJSON_AcceptsWellFormedBodies(t *testing.T) {
 		// Repeated key names nested in distinct objects: legal.
 		`{"messages":[{"role":"user","content":[{"type":"text","text":"x"},{"type":"text","text":"y"}]}]}`,
 		`{"system":"s","messages":[{"role":"user","content":"hi"}]}`,
+		// Trailing whitespace after a complete value is legal, not trailing content.
+		"{\"model\":\"m\"}\n",
 	}
 	for _, body := range cases {
 		if err := strictJSON([]byte(body)); err != nil {

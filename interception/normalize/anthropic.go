@@ -14,32 +14,46 @@ import (
 // {"type":"image"|"document","source":{"type":"base64","media_type","data"} | {"type":"url","url"}}.
 func parseAnthropic(c *spanCollector) error {
 	body := c.ir.Body
+	// scanErr captures any per-element parse error surfaced by ArrayEach so a
+	// malformed element cannot silently truncate the scan (fail-closed).
+	var scanErr error
 	// "system" is optional; when present it is a string or an array of text blocks.
+	// The system prompt is prompt content like any other, so a malformed element
+	// here fails closed exactly as it does for messages — ignoring the scan error
+	// would let a body whose system array trips jsonparser be forwarded with the
+	// system text uninspected.
 	if sys, dt, _, err := jsonparser.Get(body, "system"); err == nil {
 		switch dt {
 		case jsonparser.String:
 			c.addText(sys)
 		case jsonparser.Array:
-			_, _ = jsonparser.ArrayEach(sys, func(block []byte, bdt jsonparser.ValueType, _ int, _ error) {
-				if bdt == jsonparser.Object {
+			_, sysErr := jsonparser.ArrayEach(sys, func(block []byte, bdt jsonparser.ValueType, _ int, bErr error) {
+				if bErr != nil {
+					scanErr = bErr
+					return
+				}
+				if bdt == jsonparser.Object && !c.overflowed() {
 					anthropicTextBlock(c, block)
 				}
 			})
+			if sysErr != nil {
+				return errBadBody("anthropic", "malformed system array")
+			}
+			if scanErr != nil {
+				return errBadBody("anthropic", "malformed system element")
+			}
 		}
 	}
 	// "messages" is required.
 	if _, dt, _, err := jsonparser.Get(body, "messages"); err != nil || dt != jsonparser.Array {
 		return errBadBody("anthropic", "missing messages array")
 	}
-	// scanErr captures any per-element parse error surfaced by ArrayEach so a
-	// malformed element cannot silently truncate the scan (fail-closed).
-	var scanErr error
 	_, aeErr := jsonparser.ArrayEach(body, func(msg []byte, dt jsonparser.ValueType, _ int, cbErr error) {
 		if cbErr != nil {
 			scanErr = cbErr
 			return
 		}
-		if dt != jsonparser.Object {
+		if dt != jsonparser.Object || c.overflowed() {
 			return
 		}
 		content, cdt, _, err := jsonparser.Get(msg, "content")
@@ -55,7 +69,7 @@ func parseAnthropic(c *spanCollector) error {
 					scanErr = bErr
 					return
 				}
-				if bdt == jsonparser.Object {
+				if bdt == jsonparser.Object && !c.overflowed() {
 					anthropicBlock(c, block)
 				}
 			})

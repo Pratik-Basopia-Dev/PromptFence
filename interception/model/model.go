@@ -59,6 +59,17 @@ const (
 // Span is a byte range into a buffer (usually InterceptRequest.Body).
 // It is zero-copy: it points at bytes we already hold, it does not copy them.
 // In C++ terms it is like a {pointer_offset, length} view over the buffer.
+//
+// CONTRACT FOR S1: a PromptSpan covers the *raw JSON string bytes* as they sit in
+// Body, still JSON-escaped. A newline is the two bytes backslash-n, not 0x0A, and
+// a character written as a backslash-u escape occupies six bytes for one rune.
+// S1 MUST JSON-unescape a span's bytes before matching against it. Matching the
+// raw bytes lets a caller evade detection by escaping characters the provider will
+// happily unescape: a word with one letter written as a backslash-u escape reads
+// as that word to the model but not to a raw-byte matcher. Redaction spans travel
+// back in the same raw coordinate space, so an unescaping matcher must map its hit
+// offsets back to raw offsets; enforce.RewriteBody re-escapes only the replacement
+// bytes it writes, never the surrounding body.
 type Span struct {
 	Offset int
 	Len    int

@@ -149,6 +149,19 @@ func Normalize(id string, src model.Source, target model.Target,
   opaque (no spans, no error). Parsing uses `buger/jsonparser`; returned slices
   alias `body`, so each `Span{Offset, Len}` is a byte range *into* `body`
   (`subsliceOffset`) — zero-copy, and the same offsets drive REDACT.
+- **Span coordinate space (S1 contract):** a span covers the **raw, still
+  JSON-escaped** string bytes. A newline inside a prompt is the two bytes
+  backslash-n; a character written as a backslash-u escape occupies six bytes.
+  **S1 must JSON-unescape a span before matching it** — a raw-byte matcher is
+  evaded by escaping one letter of a sensitive word, which the provider unescapes
+  back for the model. Redaction spans return in the same raw space;
+  `enforce.RewriteBody` escapes only the replacement bytes it writes.
+- **Inspected today:** Anthropic `system` (string and text-block array) and
+  `messages[].content` (string and text blocks); OpenAI `messages[].content`
+  (string and text parts). Not yet walked: Anthropic `tool_result` blocks and
+  OpenAI `messages[].tool_calls[].function.arguments` / `tools[]` descriptions.
+  Those are real exfil channels; extending the walk is tracked, not silently
+  assumed covered.
 - **Endpoint class** (`classifyEndpoint`): path containing `/chat/` → `chat`,
   suffix `/completions` → `completion`, else `chat`.
 - **Attachments** (inline base64, path, external URL, or an unrecognized
@@ -170,9 +183,22 @@ func Notice(v model.Verdict) string
   walks the body once — copy `[cursor:span.Offset]`, emit the replacement,
   advance `cursor = span.End()`, copy the tail. Replacement bytes are
   JSON-string-escaped so the rewritten body stays a valid provider payload.
-  Default marker `[REDACTED]`. Peak memory O(buffer), not O(body). **Empty
+  Default marker `[REDACTED]`. The rewrite is a single forward pass with no
+  intermediate copies, but peak memory is still O(body): the surfaces buffer the
+  whole request before evaluating, and REDACT writes the rewritten copy into a
+  second buffer, so a redacted request is resident roughly twice over. This is
+  what `max_inflight` bounds (see § Performance & resource limits). **Empty
   redaction spans on a REDACT verdict fail closed** — never forward a
   half-redacted body.
+- **The verdict is untrusted input.** In `grpc` mode S1 may be off-box, so
+  `RewriteBody` bounds what it will act on before it allocates: at most 65 536
+  spans (matching `normalize`'s span ceiling, so a well-behaved S1 never hits it),
+  at most 4 KiB per replacement (a replacement is a marker, not a payload — an
+  unbounded one would inflate the forwarded body past the `max_body_bytes` we
+  admitted), and each replacement must be valid UTF-8. Escaping can make bytes
+  legal *inside* a JSON string; it cannot make invalid UTF-8 legal JSON, so an
+  invalid replacement is refused rather than forwarded as a body the provider
+  would reject.
 - **BLOCK:** `BlockResponse` builds a provider-native error JSON (Anthropic /
   OpenAI / minimal-unknown shapes), status `403`; the upstream is never contacted.
 
@@ -191,9 +217,31 @@ S1 runs in a **separate process** (in Phase 1 the throwaway stub host
   frames (`Hello→HelloAck`, then `sigRequest`/`sigOK`/`sigErr` per call).
   Connection *i* owns slot *i*; every slot length is bounds-checked against
   `slot_bytes` before access. Any oversized/malformed frame drops the connection.
+  Local-trust hardening on the server side: the control socket and arena parent
+  directories are created `0700`, the UDS itself is `chmod 0600` after bind (a
+  default-umask socket is world-connectable, and connecting *is* the whole
+  handshake), the arena is opened `O_NOFOLLOW` so a planted symlink cannot redirect
+  the mapping, and the `slots × slot_bytes` geometry is overflow-checked and capped
+  at 1 GiB at config load. Because a connection owns its slot for its whole
+  lifetime, a hung evaluator would park that slot forever — so the server bounds
+  each `Evaluate` with `call_timeout_ms`.
+  On the client side `call_timeout_ms` bounds the **whole** call, the wait for a
+  pooled connection included: every surface hands `Evaluate` a deadline-free
+  `r.Context()`, so an unbounded wait would hold one of the process-wide
+  `max_inflight` slots for as long as the client kept its socket open. A round trip
+  that desyncs its connection drops it (control frames carry no request ids, so
+  reusing it would risk cross-talk) and the pool re-dials **on demand**, when a
+  request actually needs a connection — so an S1 restart costs capacity only until
+  the next request, and never permanently. Re-dialing also re-checks the advertised
+  arena path and re-maps the arena when S1 replaced the file: `serveSHM` unlinks the
+  arena on shutdown, and a mapping outlives an unlink, so a recovered connection
+  would otherwise round-trip against a dead inode. With no connection left and S1
+  still down, `Evaluate` refuses immediately rather than waiting out the deadline.
 - **`grpc`** — protobuf over gRPC; local via `unix://` or **remote** via `tcp://`
   with mandatory TLS + auth (`tls.enabled=true`, `insecure_skip_verify=false`,
-  and `auth_token_env` or full mTLS). Off-box traffic exists only here.
+  and `auth_token_env` or full mTLS). Off-box traffic exists only here. A `unix://`
+  listener is `chmod 0600` after bind, and the server caps concurrent streams per
+  connection so one peer cannot open unbounded work.
 
 Both modes fail closed: any dial/handshake failure, RPC error, timeout, or decode
 error collapses to `transport.ErrEvaluate`, which every in-path surface maps to a
@@ -279,6 +327,7 @@ go run ./cmd/pfcapture -config promptfence.yaml
 |---|---|
 | S1 unreachable / `Evaluate` errors | Refuse: 502 (in-path) or client-side BLOCK (cert-free) |
 | Body exceeds `max_body_bytes` | Refuse 413; not forwarded |
+| More than `max_inflight` bodies buffered | Refuse 503 after a 2 s wait; `checksvc` answers with a `block` verdict |
 | Known-target body unparseable | Refuse 400; not forwarded |
 | REDACT with empty/invalid spans | Refuse 502; never forward a half-redacted body |
 | Unknown / omitted ingest source | `checksvc` blocks (400 unknown source / 403 disabled source) |
@@ -299,9 +348,31 @@ S0 sits on live traffic on low-end devices, so limits are first-class:
   hard ceiling, fast verdict only; `chat` — fast + inline full verdict (~0.1–0.6 s),
   measured at p99; `document` — held with progress UI / bounded timeout.
 - **Memory:** single-buffer handling (spans/refs, never a concatenated
-  `prompt_text`); REDACT is a streaming span rewrite; bodies above the cap spill
-  to `mmap`/temp (deferred); explicit caps (`MAX_INFLIGHT`, `MAX_BODY_BYTES`, …)
-  are the real governor, `GOMEMLIMIT` only a GC backstop.
+  `prompt_text`); REDACT is a single-pass span rewrite; bodies above the cap spill
+  to `mmap`/temp (deferred); explicit caps are the real governor, `GOMEMLIMIT`
+  only a GC backstop. The caps that actually bound resident bytes today:
+  - `gateway.max_body_bytes` (default 8 MiB) — the largest body any HTTP surface
+    will buffer; over-limit is a 413 refusal.
+  - `gateway.max_inflight` (default 16) — how many bodies may be buffered *at
+    once*, shared by the gateway, `checksvc` and the MITM proxy (one limiter
+    instance for the process). Worst-case resident request bytes are
+    `max_inflight × max_body_bytes`, not `max_conns × max_body_bytes`. A request
+    waits up to 2 s for a slot, then is refused **503** (cert-free surfaces get a
+    `block` verdict body — refusal is still fail-closed). `0` disables the bound.
+  - `gateway.max_conns` (default 1024) — accepted-connection ceiling per listener
+    (`netutil.LimitListener`); it bounds fds and goroutines, not buffered bytes.
+  - `transport.slots × transport.slot_bytes` — the shared-memory arena, validated
+    at config load against a 1 GiB total.
+  - `normalize` internal ceilings: 65 536 prompt spans, 1 024 attachments,
+    64 levels of JSON nesting. `strictJSON` walks the token stream **once** — the
+    two things a single stream walk misses (trailing content after the top-level
+    value, and truncation, neither of which `encoding/json`'s stream decoder reports
+    as an error) are handled inline instead of by a second full `json.Valid` scan.
+  - `enforce.RewriteBody` verdict ceilings: 65 536 redaction spans, 4 KiB per
+    replacement, replacements must be valid UTF-8 (see §3.3).
+  - MCP wrapper (`surfaces/mcp-proxy`): `PROMPTFENCE_MAX_LINE_BYTES` (8 MiB per
+    JSON-RPC line), `PROMPTFENCE_MAX_INFLIGHT` (default 8 concurrent checks; stdin
+    is paused at that mark and requests are refused at 8× it).
 - **CPU / connections (MITM):** decrypt only AI hosts (§ selective decryption in
   [native-chat-apps-interception.md](native-chat-apps-interception.md)); ECDSA
   certs + shared leaf key; pool/keep-alive upstream connections with session

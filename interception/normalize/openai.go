@@ -28,6 +28,11 @@ func parseOpenAI(c *spanCollector) error {
 			scanErr = cbErr
 			return
 		}
+		// A ceiling was hit: stop doing per-element work. Normalize fails the
+		// request closed, so there is nothing to gain from scanning the remainder.
+		if c.overflowed() {
+			return
+		}
 		if dt != jsonparser.Object {
 			return
 		}
@@ -44,7 +49,7 @@ func parseOpenAI(c *spanCollector) error {
 					scanErr = pErr
 					return
 				}
-				if pdt != jsonparser.Object {
+				if pdt != jsonparser.Object || c.overflowed() {
 					return
 				}
 				openAIPart(c, part)

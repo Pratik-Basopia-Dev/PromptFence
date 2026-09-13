@@ -221,6 +221,115 @@ func TestSHMHandshakeStallTimesOut(t *testing.T) {
 	}
 }
 
+// TestSHMPoolRecoversAfterS1Restart is the P1 regression: every dirty round trip
+// drops a conn, and nothing used to put one back except a dirty round trip itself.
+// One S1 restart therefore drained the pool permanently and every later request
+// parked forever on a channel that would never receive again. The pool must refill
+// on demand, and — because serveSHM unlinks and re-creates the arena — the client
+// must re-map it, or the recovered conn would round-trip against a dead inode and
+// read a plausible verdict out of stale bytes.
+func TestSHMPoolRecoversAfterS1Restart(t *testing.T) {
+	cfg := shmTestConfig(t)
+	cfg.Slots = 2
+	cfg.CallTimeoutMS = 1000
+
+	srv, err := serveSHM(cfg, fakeEval{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli, err := newSHMClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	if v, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("secret data")}); err != nil || v.Action != model.ActionRedact {
+		t.Fatalf("before restart: %+v err=%v", v, err)
+	}
+
+	// S1 goes away: pooled conns die, the control socket and arena are unlinked.
+	if err := srv.Close(); err != nil {
+		t.Fatalf("srv.Close: %v", err)
+	}
+	if _, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("secret data")}); err == nil {
+		t.Fatal("expected a failure while S1 is down (fail closed)")
+	}
+
+	// S1 comes back with a fresh arena file.
+	srv2, err := serveSHM(cfg, fakeEval{})
+	if err != nil {
+		t.Fatalf("restart serveSHM: %v", err)
+	}
+	defer srv2.Close()
+
+	// Every remaining pooled conn is dead, so the first few attempts consume them;
+	// recovery must happen without restarting the process.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		v, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("secret data")})
+		if err == nil {
+			// Redact (not Allow) proves the request reached the NEW arena: against
+			// the stale mapping the server would have read a zero-length body.
+			if v.Action != model.ActionRedact {
+				t.Fatalf("recovered with %v (want Redact); stale arena mapping?", v.Action)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pool never recovered after S1 restart: %v", err)
+		}
+	}
+}
+
+// TestSHMFailsClosedWhenPoolCannotRefill is the other half of the P1: with no conn
+// left and S1 still down, Evaluate must refuse promptly. Every surface passes a
+// deadline-free r.Context(), so a request that waits on the pool holds one of the
+// process-wide max_inflight slots for as long as the client keeps its socket open —
+// max_inflight such requests and every surface refuses everything.
+func TestSHMFailsClosedWhenPoolCannotRefill(t *testing.T) {
+	cfg := shmTestConfig(t)
+	cfg.Slots = 1
+	cfg.CallTimeoutMS = 5000
+	cfg.DialTimeoutMS = 200
+
+	srv, err := serveSHM(cfg, fakeEval{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli, err := newSHMClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	if err := srv.Close(); err != nil {
+		t.Fatalf("srv.Close: %v", err)
+	}
+
+	// Drains the one pooled (now dead) conn.
+	if _, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("hi")}); err == nil {
+		t.Fatal("expected the first post-shutdown Evaluate to fail")
+	}
+
+	// Pool empty, redial impossible: refuse now, not at the call deadline.
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		_, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("hi")})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected ErrEvaluate with an empty pool and no S1")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Evaluate hung on an empty pool instead of failing closed")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Evaluate took %v to fail closed; it waited out the call timeout", elapsed)
+	}
+}
+
 func TestSHMClientDialFailure(t *testing.T) {
 	cfg := shmTestConfig(t) // no server listening
 	if _, err := newSHMClient(cfg); err == nil {

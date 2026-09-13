@@ -6,6 +6,7 @@ package normalize
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -70,16 +71,42 @@ func classifyEndpoint(_ model.Target, path string) model.EndpointClass {
 	return model.EndpointChat
 }
 
+// Per-request span/attachment ceilings.
+//
+// Span count is NOT bounded by max_body_bytes in any useful way: an 8 MiB body of
+// `{"role":"user","content":"x"}` elements yields ~200k spans, and each one is
+// re-materialized downstream as a heap-allocated *pb.Span by transport/convert.go
+// (~48 B each) plus the model.Span itself — tens of MB of allocation, per
+// request, from a body we already capped. These ceilings keep the cost of a
+// hostile body proportional to something we chose. Exceeding them fails closed:
+// we will not inspect part of a request and forward the rest.
+const (
+	maxSpans       = 65536
+	maxAttachments = 1024
+)
+
+var (
+	errTooManySpans       = errors.New("too many text spans")
+	errTooManyAttachments = errors.New("too many attachments")
+)
+
 // spanCollector accumulates spans/attachments into an InterceptRequest while a
 // parser walks the body. It centralizes the offset math so the parsers stay simple.
+// Once over a ceiling it records err; parsers check overflowed() to stop early and
+// Normalize turns it into a fail-closed error.
 type spanCollector struct {
-	ir *model.InterceptRequest
+	ir  *model.InterceptRequest
+	err error
 }
 
 // addText records a text run. val must be a sub-slice of ir.Body (as jsonparser
 // returns). Empty runs are skipped — they carry no data to inspect or redact.
 func (c *spanCollector) addText(val []byte) {
-	if len(val) == 0 {
+	if len(val) == 0 || c.err != nil {
+		return
+	}
+	if len(c.ir.PromptSpans) >= maxSpans {
+		c.err = errTooManySpans
 		return
 	}
 	c.ir.PromptSpans = append(c.ir.PromptSpans, model.Span{
@@ -91,12 +118,23 @@ func (c *spanCollector) addText(val []byte) {
 // addAttachment records one attachment ref (already fully built by the parser).
 // Empty inline payloads are skipped (mirrors how addText skips empty text).
 func (c *spanCollector) addAttachment(ref model.AttachmentRef) {
+	if c.err != nil {
+		return
+	}
 	// Skip inline attachments with empty payloads (Span.Len == 0 would misleadingly point at Body start).
 	if ref.Kind == model.AttachInlineBase64 && ref.Span.Len == 0 {
 		return
 	}
+	if len(c.ir.Attachments) >= maxAttachments {
+		c.err = errTooManyAttachments
+		return
+	}
 	c.ir.Attachments = append(c.ir.Attachments, ref)
 }
+
+// overflowed reports whether a ceiling was hit, so a parser walk can stop instead
+// of scanning the rest of a hostile body.
+func (c *spanCollector) overflowed() bool { return c.err != nil }
 
 // spanOf builds a Span for a sub-slice of ir.Body.
 func (c *spanCollector) spanOf(val []byte) model.Span {
@@ -143,6 +181,12 @@ func Normalize(id string, src model.Source, target model.Target, host, path stri
 		if perr != nil {
 			return model.InterceptRequest{}, perr
 		}
+		// A body that blew a span/attachment ceiling is refused rather than
+		// truncated: inspecting the first 65536 spans and forwarding the rest
+		// unexamined would be a silent detection bypass.
+		if c.err != nil {
+			return model.InterceptRequest{}, errBadBody(string(target), c.err.Error())
+		}
 	default:
 		// Unknown target: leave opaque. S1/policy decides what to do.
 	}
@@ -154,43 +198,135 @@ func Normalize(id string, src model.Source, target model.Target, host, path stri
 }
 
 // errBadBody is the single error type parsers return for unparseable input.
+//
+// DLP: `why` must be a FIXED classification chosen by the code, never anything
+// derived from the body. Normalize errors are logged with zap.Error by every
+// surface, and the request body is prompt/secret material — echoing even a key
+// name or a quoted fragment into it would write user content to disk. Every
+// caller in this package passes a literal.
 func errBadBody(provider, why string) error {
 	return fmt.Errorf("normalize: %s: %s", provider, why)
 }
 
+// strictJSON limits. maxJSONDepth bounds container nesting (and therefore the
+// frame stack); real provider bodies nest ~5 deep, so anything past this is
+// adversarial. inlineKeys is how many keys per object are tracked by linear scan
+// before a map is allocated — provider objects have a handful of keys, so the
+// common case allocates no map at all.
+const (
+	maxJSONDepth = 64
+	inlineKeys   = 12
+)
+
+// jsonFrame is one open container in the strictJSON walk. isObject distinguishes
+// `{` from `[`; expectKey tracks whether the next string token is a key.
+// Duplicate detection keeps the first inlineKeys names inline and only spills to
+// a map for unusually wide objects.
+type jsonFrame struct {
+	isObject  bool
+	expectKey bool
+	n         int
+	inline    [inlineKeys]string
+	spill     map[string]struct{}
+}
+
+// reset re-arms a frame for reuse. The spill map (if any) is cleared rather than
+// dropped so a body full of sibling objects reuses one allocation.
+func (f *jsonFrame) reset(isObject bool) {
+	f.isObject = isObject
+	f.expectKey = isObject
+	f.n = 0
+	f.inline = [inlineKeys]string{}
+	if f.spill != nil {
+		clear(f.spill)
+	}
+}
+
+// addKey records key and reports false if it is a duplicate within this object.
+func (f *jsonFrame) addKey(key string) bool {
+	limit := f.n
+	if limit > inlineKeys {
+		limit = inlineKeys
+	}
+	for i := 0; i < limit; i++ {
+		if f.inline[i] == key {
+			return false
+		}
+	}
+	if f.spill != nil {
+		if _, dup := f.spill[key]; dup {
+			return false
+		}
+	}
+	if f.n < inlineKeys {
+		f.inline[f.n] = key
+	} else {
+		if f.spill == nil {
+			f.spill = make(map[string]struct{}, inlineKeys)
+		}
+		f.spill[key] = struct{}{}
+	}
+	f.n++
+	return true
+}
+
 // strictJSON rejects any body that a lenient scanner (jsonparser) and a strict
 // last-wins provider backend could interpret differently. It fails closed on:
-//   - invalid JSON (trailing garbage, truncation, bad syntax), and
+//   - invalid JSON (trailing garbage, truncation, bad syntax),
 //   - a duplicate key within ANY object — the classic parser-differential
-//     bypass, where we scan the first occurrence and the backend keeps the last.
+//     bypass, where we scan the first occurrence and the backend keeps the last,
+//     and
+//   - nesting deeper than maxJSONDepth.
 //
-// It walks the full token stream once with encoding/json's decoder. This costs
-// one extra pass over the body, which is acceptable: this runs only for
-// known-provider bodies we are about to inspect as a security boundary.
+// It walks the full token stream once with encoding/json's decoder — once, not
+// twice: an earlier version prefixed a json.Valid call, which scanned every byte of
+// the body a second time for the two things the walk alone misses. Those are
+// handled inline instead (see the `completed` flag below), because on a low-end
+// laptop a redundant full pass over an 8 MiB body is milliseconds of CPU on the
+// request path.
+//
+// Allocation: the frame stack is reused across sibling containers, so a body like
+// `{"messages":[{},{},{}, … ]}` walks in O(depth) memory rather than allocating a
+// frame plus a map per object — an 8 MiB body of empty objects would otherwise
+// allocate ~2.7M maps (hundreds of MB) inside a single request.
+//
+// DLP: every error returned here is a fixed string. It must never quote a key or
+// value — see errBadBody.
 func strictJSON(body []byte) error {
-	// json.Valid rejects trailing data after the top-level value, which the
-	// token walk below does not observe on its own.
-	if !json.Valid(body) {
-		return fmt.Errorf("invalid JSON body")
-	}
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
 
-	// One frame per open container. keys != nil means the frame is an object;
-	// expectKey tracks whether the next string token is a key (vs a value).
-	type frame struct {
-		keys      map[string]struct{}
-		expectKey bool
+	// stack holds depth frames; len(stack) is the current depth and cap(stack)
+	// retains frames (and their spill maps) for reuse by later siblings.
+	stack := make([]jsonFrame, 0, 8)
+	push := func(isObject bool) error {
+		if len(stack) >= maxJSONDepth {
+			return errors.New("JSON nesting too deep")
+		}
+		if len(stack) < cap(stack) {
+			stack = stack[:len(stack)+1] // reuse the frame (and its spill map)
+		} else {
+			stack = append(stack, jsonFrame{})
+		}
+		stack[len(stack)-1].reset(isObject)
+		return nil
 	}
-	var stack []*frame
 
 	// afterValue flips the enclosing object back to expecting a key once a
 	// complete value (scalar or nested container) has been consumed.
 	afterValue := func() {
-		if n := len(stack); n > 0 && stack[n-1].keys != nil {
+		if n := len(stack); n > 0 && stack[n-1].isObject {
 			stack[n-1].expectKey = true
 		}
 	}
+
+	// completed is set once one whole top-level value has been consumed. The
+	// decoder is a *stream* decoder, so on its own it happily reads `{}{}` or `1 2`
+	// as two values and reports no error — a body a strict provider backend would
+	// reject, and the kind of ambiguity this function exists to refuse. It also
+	// returns a bare io.EOF for a truncated body (`{"a":1`), so requiring
+	// completed==true at EOF is what catches truncation and an empty body.
+	completed := false
 
 	for {
 		tok, err := dec.Token()
@@ -198,35 +334,53 @@ func strictJSON(body []byte) error {
 			break
 		}
 		if err != nil {
-			return err
+			// json.SyntaxError text can quote the offending input; report a class.
+			return errors.New("invalid JSON body")
+		}
+		if completed {
+			return errors.New("invalid JSON body") // trailing content
 		}
 		if d, ok := tok.(json.Delim); ok {
 			switch d {
 			case '{':
-				stack = append(stack, &frame{keys: map[string]struct{}{}, expectKey: true})
+				if err := push(true); err != nil {
+					return err
+				}
 			case '[':
-				stack = append(stack, &frame{})
+				if err := push(false); err != nil {
+					return err
+				}
 			case '}', ']':
 				stack = stack[:len(stack)-1]
+				if len(stack) == 0 {
+					completed = true
+				}
 				afterValue()
 			}
+			continue
+		}
+		if len(stack) == 0 {
+			completed = true // a bare top-level scalar
 			continue
 		}
 		// A scalar or string token. If it names a key in the current object,
 		// check it for duplication; otherwise it is a value.
 		if n := len(stack); n > 0 {
-			f := stack[n-1]
-			if f.keys != nil && f.expectKey {
+			f := &stack[n-1]
+			if f.isObject && f.expectKey {
 				key, _ := tok.(string)
-				if _, dup := f.keys[key]; dup {
-					return fmt.Errorf("duplicate key %q", key)
+				if !f.addKey(key) {
+					return errors.New("duplicate object key")
 				}
-				f.keys[key] = struct{}{}
 				f.expectKey = false
 				continue
 			}
 		}
 		afterValue()
+	}
+	if !completed {
+		// Truncated inside a container, or nothing but whitespace.
+		return errors.New("invalid JSON body")
 	}
 	return nil
 }

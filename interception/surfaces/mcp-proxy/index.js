@@ -67,6 +67,25 @@ const MAX_LINE_BYTES = Number(
   process.env.PROMPTFENCE_MAX_LINE_BYTES || 8 * 1024 * 1024
 );
 
+// Hard cap on the verdict body we will buffer from the ingest endpoint. A verdict
+// is a few hundred bytes; without a cap a wedged or hostile endpoint that streams
+// indefinitely grows `chunks` until this process is OOM-killed, taking the user's
+// MCP server with it. Past the cap we abort the request and fail closed.
+const MAX_VERDICT_BYTES = 1 * 1024 * 1024;
+
+// Concurrency bounds for outbound checks. Each in-flight check holds a copy of
+// the message text plus a socket, so an unbounded count is an unbounded memory
+// and fd commitment.
+//
+// CHECK_PAUSE_AT is soft: at or above it we stop reading the client's stdin, so a
+// fast producer is slowed by backpressure instead of piling up work. Reads
+// resume once checks drain. CHECK_HARD_LIMIT is the absolute ceiling — lines
+// already buffered inside a single stdin chunk are handled after the pause takes
+// effect, so a burst can still push past the soft mark; past the hard limit we
+// refuse (fail closed) rather than allocate without bound.
+const CHECK_PAUSE_AT = Number(process.env.PROMPTFENCE_MAX_INFLIGHT || 8);
+const CHECK_HARD_LIMIT = CHECK_PAUSE_AT * 8;
+
 // JSON-RPC methods whose *request* payloads carry user/prompt-bearing content
 // we want to gate. tools/call arguments are the primary exfil surface; a
 // prompts/get can also embed user-supplied argument text.
@@ -156,8 +175,23 @@ function checkText(text, ingestUrl, timeoutMs) {
       },
       (res) => {
         const chunks = [];
-        res.on("data", (c) => chunks.push(c));
+        let received = 0;
+        let aborted = false;
+        res.on("data", (c) => {
+          if (aborted) return;
+          received += c.length;
+          if (received > MAX_VERDICT_BYTES) {
+            // Stop reading and fail closed: a verdict this large is not a verdict.
+            aborted = true;
+            chunks.length = 0;
+            req.destroy();
+            resolve(failClosedVerdict("ingest response too large"));
+            return;
+          }
+          chunks.push(c);
+        });
         res.on("end", () => {
+          if (aborted) return;
           const status = res.statusCode;
           // Non-200 and non-403 => failure => fail closed.
           if (status !== 200 && status !== 403) {
@@ -293,6 +327,22 @@ function handleClientLine(line, ctx) {
     return;
   }
 
+  // Absolute ceiling on concurrent checks. Each one holds a copy of the message
+  // text plus a socket, so admitting them without limit lets a flooding client
+  // drive this process out of memory. Refusing is the fail-closed answer: the
+  // request is never forwarded uninspected.
+  if (ctx.atCheckLimit && ctx.atCheckLimit()) {
+    ctx.log("refusing", method, "too many checks in flight");
+    if (isRequest) {
+      respondBlocked(
+        msg.id,
+        failClosedVerdict("too many requests in flight"),
+        ctx.writeToClient
+      );
+    }
+    return;
+  }
+
   ctx.log("checking", method, "bytes=" + Buffer.byteLength(text));
 
   ctx.onCheckStart();
@@ -376,10 +426,16 @@ function main() {
   child.on("error", (err) =>
     die("failed to spawn downstream server: " + err.message, 1)
   );
-  child.on("exit", (code, signal) => {
+  // "close" (not "exit"): it fires after the child's stdio streams have closed,
+  // so every response the server wrote has already reached our reader. Setting
+  // exitCode and releasing stdin lets Node exit once our own stdout writes have
+  // flushed; process.exit() here would truncate a reply mid-write when stdout is
+  // a pipe, which the client sees as a corrupt final JSON-RPC message.
+  child.on("close", (code, signal) => {
     log("downstream exited", "code=" + code, "signal=" + signal);
-    // Mirror the child's exit so the client sees the server go away.
-    process.exit(code == null ? (signal ? 1 : 0) : code);
+    process.exitCode = code == null ? (signal ? 1 : 0) : code;
+    process.stdin.pause();
+    process.stdin.destroy();
   });
 
   // Guard: do not close the downstream server's stdin while a checked message
@@ -388,6 +444,7 @@ function main() {
   // could drop that write).
   let pendingChecks = 0;
   let clientStdinEnded = false;
+  let stdinPaused = false;
   const maybeEndChildStdin = () => {
     if (clientStdinEnded && pendingChecks === 0) {
       try {
@@ -400,11 +457,22 @@ function main() {
     checkText: (text) => checkText(text),
     writeToChild: (line) => child.stdin.write(line + "\n"),
     writeToClient: (line) => process.stdout.write(line + "\n"),
+    atCheckLimit: () => pendingChecks >= CHECK_HARD_LIMIT,
     onCheckStart: () => {
       pendingChecks++;
+      // Backpressure: stop pulling from the client while this many checks are
+      // outstanding, so a fast producer cannot grow in-flight work without bound.
+      if (!stdinPaused && pendingChecks >= CHECK_PAUSE_AT && !clientStdinEnded) {
+        stdinPaused = true;
+        process.stdin.pause();
+      }
     },
     onCheckSettle: () => {
       pendingChecks--;
+      if (stdinPaused && pendingChecks < CHECK_PAUSE_AT) {
+        stdinPaused = false;
+        process.stdin.resume();
+      }
       maybeEndChildStdin();
     },
     log,
@@ -446,6 +514,9 @@ if (require.main === module) {
 module.exports = {
   INGEST_URL,
   MAX_LINE_BYTES,
+  MAX_VERDICT_BYTES,
+  CHECK_PAUSE_AT,
+  CHECK_HARD_LIMIT,
   GATED_METHODS,
   makeLogger,
   failClosedVerdict,

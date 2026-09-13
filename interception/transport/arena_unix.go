@@ -10,6 +10,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// noFollow makes an open refuse a symlink at the final path element, so an arena
+// path in a shared directory cannot be redirected by a pre-planted symlink.
+const noFollow = unix.O_NOFOLLOW
+
 type unixMapping []byte
 
 func (m unixMapping) Close() error { return unix.Munmap([]byte(m)) }

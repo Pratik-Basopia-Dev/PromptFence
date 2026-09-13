@@ -911,10 +911,30 @@ func TestServeSHMBadControlSocket(t *testing.T) {
 
 func TestServeSHMArenaCreateFailure(t *testing.T) {
 	cfg := shmTestConfig(t)
-	cfg.ArenaPath = filepath.Join(t.TempDir(), "does", "not", "exist", "arena")
+	// A missing parent directory is no longer a failure (serveSHM creates the
+	// socket/arena parents so the built-in /run/promptfence defaults work on a
+	// fresh boot), so point the arena at an existing DIRECTORY instead: the
+	// parents are creatable but the open itself cannot succeed.
+	dir := filepath.Join(t.TempDir(), "arena-is-a-dir")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg.ArenaPath = dir
 	if _, err := serveSHM(cfg, fakeEval{}); err == nil {
 		t.Fatal("expected error when createArena fails")
 	}
+}
+
+func TestServeSHMCreatesMissingParentDirs(t *testing.T) {
+	cfg := shmTestConfig(t)
+	base := t.TempDir()
+	cfg.ControlSocket = "unix://" + filepath.Join(base, "sock", "s1.sock")
+	cfg.ArenaPath = filepath.Join(base, "arena", "s1.arena")
+	srv, err := serveSHM(cfg, fakeEval{})
+	if err != nil {
+		t.Fatalf("serveSHM with missing parent dirs: %v", err)
+	}
+	srv.Close()
 }
 
 func TestSHMServerHandleUnmarshalError(t *testing.T) {
@@ -1394,7 +1414,7 @@ func TestSHMClientEvaluateReadSlotError(t *testing.T) {
 		// Corrupt the slot before replying
 		offset, _ := a.slotOffset(0)
 		binary.LittleEndian.PutUint32(a.buf[offset:], uint32(2000)) // length > slotBytes
-		writeSignal(c, sigOK) // lie and say OK
+		writeSignal(c, sigOK)                                       // lie and say OK
 	})
 	cfg := config.SharedMemoryConfig{
 		ControlSocket: url,

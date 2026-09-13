@@ -11,11 +11,31 @@ const (
 	arenaMagic      = "PFSM"
 	arenaVersion    = 1
 	arenaHeaderSize = 32 // magic(4) + version(4) + slots(4) + pad(4) + slotBytes(8) + reserved(8)
+
+	// maxArenaBytes caps the total mapping. config validates its own (tighter)
+	// ceilings, but this is the last line of defense for any other caller: the
+	// whole arena is mapped for the process lifetime, so an oversized geometry is
+	// a permanent RSS/address-space commitment on a small laptop, and unchecked
+	// slots*slotBytes can overflow int64 into a negative (or int-truncated) size
+	// that reaches mmap.
+	maxArenaBytes = 1 << 30 // 1 GiB
 )
 
 func slotStride(slotBytes int64) int64 { return 4 + slotBytes }
-func arenaSize(slots int, slotBytes int64) int64 {
-	return arenaHeaderSize + int64(slots)*slotStride(slotBytes)
+
+// arenaSize returns the total mapping size for the geometry, rejecting anything
+// non-positive, oversized, or large enough to overflow the multiplication. The
+// division form of the overflow check runs before the multiply, so it cannot
+// itself overflow.
+func arenaSize(slots int, slotBytes int64) (int64, error) {
+	if slots <= 0 || slotBytes <= 0 {
+		return 0, fmt.Errorf("arena: bad geometry slots=%d slotBytes=%d", slots, slotBytes)
+	}
+	stride := slotStride(slotBytes)
+	if int64(slots) > (maxArenaBytes-arenaHeaderSize)/stride {
+		return 0, fmt.Errorf("arena: geometry slots=%d slotBytes=%d exceeds %d bytes", slots, slotBytes, maxArenaBytes)
+	}
+	return arenaHeaderSize + int64(slots)*stride, nil
 }
 
 type arena struct {
@@ -23,14 +43,38 @@ type arena struct {
 	closer    io.Closer
 	slots     int
 	slotBytes int64
+	// info identifies the mapped file (openArena only). A mapping outlives an
+	// unlink, so this is the only way a client can tell that the arena it holds is
+	// no longer the arena the server is using. See sameFileAs.
+	info os.FileInfo
+}
+
+// sameFileAs reports whether path still names the file this arena maps. serveSHM
+// unlinks the arena when S1 stops and creates a fresh one when it starts, so after
+// an S1 restart a client's mapping refers to an unlinked inode nobody reads or
+// writes. Round-tripping against that inode would produce a plausible-looking
+// answer from stale bytes instead of a refusal, so callers must detect it.
+func (a *arena) sameFileAs(path string) bool {
+	if a.info == nil {
+		return true // created, not opened: we own the file, nothing to compare
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(a.info, info)
 }
 
 func createArena(path string, slots int, slotBytes int64) (*arena, error) {
-	if slots <= 0 || slotBytes <= 0 {
-		return nil, fmt.Errorf("arena: bad geometry slots=%d slotBytes=%d", slots, slotBytes)
+	size, err := arenaSize(slots, slotBytes)
+	if err != nil {
+		return nil, err
 	}
-	size := arenaSize(slots, slotBytes)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	// O_NOFOLLOW: the arena path is commonly a shared directory (/run, /tmp), so
+	// a pre-planted symlink would otherwise redirect our create+truncate onto a
+	// file of the attacker's choosing and let them read every request body out of
+	// the mapping. Refuse to follow instead.
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC|noFollow, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("arena: open: %w", err)
 	}
@@ -51,8 +95,11 @@ func createArena(path string, slots int, slotBytes int64) (*arena, error) {
 }
 
 func openArena(path string, slots int, slotBytes int64) (*arena, error) {
-	size := arenaSize(slots, slotBytes)
-	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	size, err := arenaSize(slots, slotBytes)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|noFollow, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("arena: open: %w", err)
 	}
@@ -68,7 +115,7 @@ func openArena(path string, slots int, slotBytes int64) (*arena, error) {
 	if err != nil {
 		return nil, err
 	}
-	a := &arena{buf: buf, closer: closer, slots: slots, slotBytes: slotBytes}
+	a := &arena{buf: buf, closer: closer, slots: slots, slotBytes: slotBytes, info: info}
 	if string(a.buf[0:4]) != arenaMagic {
 		a.Close()
 		return nil, fmt.Errorf("arena: bad magic")

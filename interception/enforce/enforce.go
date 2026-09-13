@@ -3,10 +3,12 @@
 package enforce
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
-	"sort"
+	"slices"
+	"unicode/utf8"
 
 	"github.com/promptfence/s0/model"
 )
@@ -15,8 +17,27 @@ import (
 // It is JSON-string-safe on its own (no quotes/backslashes/control chars).
 var defaultMarker = []byte("[REDACTED]")
 
+const (
+	// maxRedactions bounds how many spans one verdict may carry. It matches
+	// normalize.maxSpans, the ceiling on spans we ever *send*, so a well-behaved S1
+	// can never hit it. It exists because the verdict is untrusted input: in `grpc`
+	// mode S1 may be off-box, and this function otherwise allocates and sorts
+	// whatever length it is handed.
+	maxRedactions = 65536
+
+	// maxReplacementBytes bounds one replacement. A replacement stands in for a
+	// detected secret — a marker or a pseudonym — so kilobytes is already generous;
+	// without a cap a verdict with maxRedactions large replacements would make the
+	// rewritten body arbitrarily bigger than the request we admitted under
+	// max_body_bytes.
+	maxReplacementBytes = 4096
+)
+
 // RewriteBody streams body to w, substituting replacement bytes at each redaction
-// span. Peak memory is O(buffer), not O(body): we never build a second full body.
+// span. The rewrite itself is a single forward pass with no intermediate copies,
+// but note that peak process memory is still O(body): callers hand us a fully
+// buffered body and collect the rewrite into a second buffer, so a redacted request
+// is resident roughly twice over. gateway.max_inflight is what bounds that.
 //
 // Redactions may arrive unsorted; they must be in-bounds and non-overlapping.
 // We validate everything BEFORE writing so a bad verdict never emits a
@@ -26,10 +47,15 @@ var defaultMarker = []byte("[REDACTED]")
 // requires each span to align to a JSON string-value boundary (as normalize's
 // spans do); a span bisecting an escape sequence would break JSON.
 func RewriteBody(w io.Writer, body []byte, redactions []model.Redaction) error {
+	if len(redactions) > maxRedactions {
+		return fmt.Errorf("enforce: %d redactions exceeds the %d ceiling", len(redactions), maxRedactions)
+	}
 	// Copy the slice before sorting so we do not mutate the caller's data.
 	rs := make([]model.Redaction, len(redactions))
 	copy(rs, redactions)
-	sort.Slice(rs, func(i, j int) bool { return rs[i].Span.Offset < rs[j].Span.Offset })
+	// cmp.Compare, not a subtraction: offsets are untrusted and a difference of two
+	// near-MaxInt values overflows into the wrong sign.
+	slices.SortFunc(rs, func(a, b model.Redaction) int { return cmp.Compare(a.Span.Offset, b.Span.Offset) })
 
 	// Validate: in-bounds and non-overlapping (adjacent is allowed).
 	// The Offset > End() clause catches integer overflow: a hostile S1 could send
@@ -42,6 +68,17 @@ func RewriteBody(w io.Writer, body []byte, redactions []model.Redaction) error {
 		}
 		if r.Span.Offset < prevEnd {
 			return fmt.Errorf("enforce: overlapping redaction span %+v", r.Span)
+		}
+		if len(r.Replacement) > maxReplacementBytes {
+			return fmt.Errorf("enforce: replacement of %d bytes exceeds the %d ceiling", len(r.Replacement), maxReplacementBytes)
+		}
+		// jsonEscape makes the replacement legal *inside* a JSON string, but it
+		// cannot make invalid UTF-8 legal: encoding/json rejects it, and the
+		// provider would reject the body we forwarded. Refuse here so the caller
+		// fails closed instead of shipping a payload the provider 400s on (and, in
+		// the redact case, silently losing the redaction).
+		if !utf8.Valid(r.Replacement) {
+			return fmt.Errorf("enforce: replacement for span %+v is not valid UTF-8", r.Span)
 		}
 		prevEnd = r.Span.End()
 	}

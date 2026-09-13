@@ -246,7 +246,10 @@ func TestValidateRejectsUnknownMode(t *testing.T) {
 }
 
 func TestParseAddress(t *testing.T) {
-	cases := []struct{ in, network, address string; wantErr bool }{
+	cases := []struct {
+		in, network, address string
+		wantErr              bool
+	}{
 		{"unix:///run/s1.sock", "unix", "/run/s1.sock", false},
 		{"tcp://127.0.0.1:8443", "tcp", "127.0.0.1:8443", false},
 		{"tcp://noport", "", "", true},
@@ -401,5 +404,71 @@ func TestValidateGRPCRemoteNoAuth(t *testing.T) {
 		"transport:\n  mode: grpc\n  grpc:\n    address: \"tcp://s1.example.com:8443\"\n    tls:\n      enabled: true\n      ca_file: \"/x/ca.pem\"\n"
 	if _, err := Load(writeTemp(t, body)); err == nil {
 		t.Fatal("expected error: grpc remote requires auth token or mTLS cert")
+	}
+}
+
+// --- resource ceilings -------------------------------------------------------
+
+func TestMaxInflightDefaultAndOverride(t *testing.T) {
+	c, err := Load(writeTemp(t, "gateway:\n  upstream: \"http://127.0.0.1:11434\"\n"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.Gateway.MaxInflight != defaultMaxInflight {
+		t.Errorf("max_inflight default = %d, want %d", c.Gateway.MaxInflight, defaultMaxInflight)
+	}
+	c2, err := Load(writeTemp(t, "gateway:\n  upstream: \"http://127.0.0.1:11434\"\n  max_inflight: 3\n"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c2.Gateway.MaxInflight != 3 {
+		t.Errorf("max_inflight = %d, want 3", c2.Gateway.MaxInflight)
+	}
+}
+
+func TestMaxInflightRejectsNegative(t *testing.T) {
+	if _, err := Load(writeTemp(t, "gateway:\n  upstream: \"http://127.0.0.1:11434\"\n  max_inflight: -1\n")); err == nil {
+		t.Fatal("expected error: max_inflight must not be negative")
+	}
+}
+
+// TestValidateShmRejectsOversizedGeometry: slots x slot_bytes is mapped for the
+// whole process lifetime, so an unbounded geometry is either a huge permanent
+// mapping or (large enough) an int64 overflow in the size computation.
+func TestValidateShmRejectsOversizedGeometry(t *testing.T) {
+	cases := []struct {
+		name  string
+		slots int
+		bytes int64
+	}{
+		{"too many slots", maxAllowedSlots + 1, 1 << 20},
+		{"slot too large", 2, maxAllowedSlotBytes + 1},
+		{"arena total too large", maxAllowedSlots, maxAllowedSlotBytes},
+		{"overflowing product", 1 << 30, 1 << 40},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Config{
+				Gateway: GatewayConfig{Upstream: "http://x", Listen: "127.0.0.1:1", MaxBodyBytes: 1},
+				Transport: TransportConfig{Mode: ModeSharedMemory, SharedMemory: SharedMemoryConfig{
+					ControlSocket: "unix:///t/s.sock", ArenaPath: "/t/a",
+					Slots: tc.slots, SlotBytes: tc.bytes,
+				}},
+			}
+			if err := c.Validate(); err == nil {
+				t.Fatalf("expected rejection of slots=%d slot_bytes=%d", tc.slots, tc.bytes)
+			}
+		})
+	}
+}
+
+func TestValidateShmAcceptsDefaultGeometry(t *testing.T) {
+	c, err := Load(writeTemp(t, "gateway:\n  upstream: \"http://127.0.0.1:11434\"\n"))
+	if err != nil {
+		t.Fatalf("the shipped defaults must pass validation: %v", err)
+	}
+	s := c.Transport.SharedMemory
+	if int64(s.Slots)*(s.SlotBytes+4) > maxAllowedArenaBytes {
+		t.Errorf("default geometry %d x %d exceeds the arena ceiling", s.Slots, s.SlotBytes)
 	}
 }

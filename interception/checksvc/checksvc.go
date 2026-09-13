@@ -15,12 +15,13 @@ package checksvc
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/promptfence/s0/enforce"
+	"github.com/promptfence/s0/internal/httpx"
+	"github.com/promptfence/s0/internal/inflight"
 	"github.com/promptfence/s0/internal/logger"
 	"github.com/promptfence/s0/model"
 	"github.com/promptfence/s0/normalize"
@@ -45,7 +46,18 @@ type Options struct {
 	// evaluated. A nil AllowSource allows every recognized source, so a
 	// standalone checksvc keeps working without per-surface config.
 	AllowSource func(model.Source) bool
+
+	// Limiter bounds how many posted bodies may be buffered at once. It is
+	// normally the host's process-wide limiter, shared with the in-path surfaces.
+	// nil means unlimited (test/standalone default).
+	Limiter *inflight.Limiter
 }
+
+// admitWait bounds how long a request waits for an in-flight slot. The cert-free
+// clients (browser extension, MCP wrapper) time out at ~3 s and fail closed on
+// their side, so waiting longer than this only converts our 503 into their
+// timeout — same enforcement outcome, worse latency.
+const admitWait = 2 * time.Second
 
 // handler implements http.Handler for the checksvc endpoint.
 type handler struct {
@@ -54,6 +66,7 @@ type handler struct {
 	log           *logger.Logger
 	defaultSource model.Source
 	allowSource   func(model.Source) bool
+	limiter       *inflight.Limiter
 }
 
 // New returns an http.Handler that serves POST /v1/promptfence/check. It
@@ -72,6 +85,7 @@ func New(v transport.Client, opts Options) http.Handler {
 		log:           opts.Logger,
 		defaultSource: opts.DefaultSource,
 		allowSource:   opts.AllowSource,
+		limiter:       opts.Limiter,
 	}
 }
 
@@ -104,7 +118,7 @@ func (h *handler) handleCheck(w http.ResponseWriter, r *http.Request) {
 				zap.String("id", id),
 				zap.String("panic_type", fmt.Sprintf("%T", rec)),
 			)
-			h.respondBlock(w, http.StatusInternalServerError, model.TargetUnknown, "internal error")
+			h.respondBlock(w, http.StatusInternalServerError, "internal error")
 		}
 	}()
 
@@ -115,7 +129,7 @@ func (h *handler) handleCheck(w http.ResponseWriter, r *http.Request) {
 	src, ok := h.resolveSource(r.Header.Get("X-PromptFence-Source"))
 	if !ok {
 		h.log.Warn("rejected request with unrecognized source", zap.String("id", id))
-		h.respondBlock(w, http.StatusBadRequest, model.TargetUnknown, "unknown capture source")
+		h.respondBlock(w, http.StatusBadRequest, "unknown capture source")
 		return
 	}
 	// Per-surface gate: refuse a surface the host has disabled.
@@ -124,7 +138,7 @@ func (h *handler) handleCheck(w http.ResponseWriter, r *http.Request) {
 			zap.String("id", id),
 			zap.String("source", string(src)),
 		)
-		h.respondBlock(w, http.StatusForbidden, model.TargetUnknown, "capture source disabled")
+		h.respondBlock(w, http.StatusForbidden, "capture source disabled")
 		return
 	}
 
@@ -143,17 +157,31 @@ func (h *handler) handleCheck(w http.ResponseWriter, r *http.Request) {
 	// Optional host header for target detection
 	host := r.Header.Get("X-PromptFence-Host")
 
+	// Admission control: everything below buffers a whole body, so this is the
+	// gate that bounds memory (max_inflight x max_body_bytes). Refusing is
+	// fail-closed — the client surfaces a block.
+	release := h.limiter.Acquire(r.Context(), admitWait)
+	if release == nil {
+		h.log.Warn("refused, too many requests in flight",
+			zap.String("id", id),
+			zap.String("source", string(src)),
+		)
+		h.respondBlock(w, http.StatusServiceUnavailable, "too many requests in flight")
+		return
+	}
+	defer release()
+
 	// Read body with size limit
-	r.Body = http.MaxBytesReader(w, r.Body, h.maxBodyBytes)
-	body, err := io.ReadAll(r.Body)
+	body, err := httpx.ReadBody(w, r, h.maxBodyBytes)
 	if err != nil {
-		// Over-limit or read error
+		// Over-limit or read error. DLP: the error is not logged — a read error
+		// from a JSON parse layer can quote the offending input, and this log is
+		// the one place body-derived text must never reach.
 		h.log.Warn("body read failed",
 			zap.String("id", id),
 			zap.String("target", string(target)),
-			zap.Error(err),
 		)
-		h.respondBlock(w, http.StatusRequestEntityTooLarge, target, "request body too large")
+		h.respondBlock(w, http.StatusRequestEntityTooLarge, "request body too large")
 		return
 	}
 
@@ -168,7 +196,7 @@ func (h *handler) handleCheck(w http.ResponseWriter, r *http.Request) {
 			zap.Int("size", bodySize),
 			zap.Error(err),
 		)
-		h.respondBlock(w, http.StatusBadRequest, target, "invalid request body")
+		h.respondBlock(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 
@@ -181,7 +209,7 @@ func (h *handler) handleCheck(w http.ResponseWriter, r *http.Request) {
 			zap.Int("size", bodySize),
 			zap.Error(err),
 		)
-		h.respondBlock(w, http.StatusBadGateway, ir.Target, "evaluation service unavailable")
+		h.respondBlock(w, http.StatusBadGateway, "evaluation service unavailable")
 		return
 	}
 
@@ -195,7 +223,7 @@ func (h *handler) handleCheck(w http.ResponseWriter, r *http.Request) {
 	)
 
 	// Map verdict to JSON response
-	h.respondVerdict(w, ir.Target, verdict)
+	h.respondVerdict(w, verdict)
 }
 
 // resolveSource maps the X-PromptFence-Source header to a Source. An empty
@@ -212,7 +240,7 @@ func (h *handler) resolveSource(header string) (model.Source, bool) {
 }
 
 // respondBlock returns a fail-closed block response.
-func (h *handler) respondBlock(w http.ResponseWriter, status int, target model.Target, reason string) {
+func (h *handler) respondBlock(w http.ResponseWriter, status int, reason string) {
 	resp := verdictResponse{
 		Action: "block",
 		Reason: reason,
@@ -225,7 +253,7 @@ func (h *handler) respondBlock(w http.ResponseWriter, status int, target model.T
 }
 
 // respondVerdict maps a Verdict to an HTTP response.
-func (h *handler) respondVerdict(w http.ResponseWriter, target model.Target, v model.Verdict) {
+func (h *handler) respondVerdict(w http.ResponseWriter, v model.Verdict) {
 	resp := verdictResponse{
 		Action: string(v.Action),
 		Reason: v.Reason,

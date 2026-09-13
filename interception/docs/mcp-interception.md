@@ -139,5 +139,24 @@ UTF-8 byte offsets (what the server measured) into JavaScript code-unit offsets
   (`capture.ingest_listen`, default `127.0.0.1:8788`); the two surfaces differ
   only in the `X-PromptFence-Source` value.
 
+### The wrapper's own knobs (env vars)
+
+The wrapper is launched by the MCP client, not by `pfcapture`, so it is configured
+by environment instead of `promptfence.yaml`. Every one of these is a resource
+bound: the wrapper shares the user's laptop with the MCP server it wraps.
+
+| Env var | Default | Bounds |
+|---|---|---|
+| `PROMPTFENCE_INGEST_URL` | `http://127.0.0.1:8788/v1/promptfence/check` | where verdicts come from; `http`/`https` only, anything else fails closed |
+| `PROMPTFENCE_TIMEOUT_MS` | 3000 | one verdict request; on expiry the message is blocked |
+| `PROMPTFENCE_MAX_LINE_BYTES` | 8 MiB | a single newline-free JSON-RPC line; past it the partial is dropped, never forwarded |
+| `PROMPTFENCE_MAX_INFLIGHT` | 8 | concurrent checks. At this mark the client's stdin is **paused** (backpressure); at 8× it a gated request is refused with a JSON-RPC `-32001` rather than buffered |
+| `PROMPTFENCE_DEBUG` | off | stderr diagnostics — metadata only (method, action, byte counts), never content |
+
+Two further hard-coded ceilings: a verdict response over 1 MiB aborts the request
+and fails closed (a wedged endpoint cannot stream this process to death), and the
+wrapper never calls `process.exit` on downstream exit — it releases stdin and lets
+Node flush, so a final reply is never truncated mid-write.
+
 See [core-architecture.md](core-architecture.md) §3–§6 for the normalize →
 Evaluate → enforce pipeline and the shared fail-closed matrix.

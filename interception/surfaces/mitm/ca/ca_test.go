@@ -1,6 +1,9 @@
 package ca
 
 import (
+	"bytes"
+	"crypto"
+	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
@@ -783,9 +786,9 @@ func TestLeafFor_MultipleHosts(t *testing.T) {
 	ca := mustLoadCA(t)
 
 	hosts := []struct {
-		host      string
-		wantDNS   []string
-		wantIP    []string
+		host    string
+		wantDNS []string
+		wantIP  []string
 	}{
 		{"example.com", []string{"example.com"}, nil},
 		{"127.0.0.1", nil, []string{"127.0.0.1"}},
@@ -940,18 +943,23 @@ func TestLoad_OnlyKeyExists(t *testing.T) {
 
 	_ = validCA
 
-	// Should generate a new CA (cert is missing)
-	ca, err := Load(dir)
+	// Half a keypair must be refused, not silently completed: generating here
+	// would overwrite the surviving half.
+	if _, err := Load(dir); err == nil {
+		t.Fatal("Load with only a key should fail, not generate over it")
+	}
+
+	// No cert may be created, and the existing key must be untouched.
+	if _, err := os.Stat(CertPath(dir)); !os.IsNotExist(err) {
+		t.Error("no cert should have been generated for an incomplete store")
+	}
+	got, err := os.ReadFile(KeyPath(dir))
 	if err != nil {
-		t.Fatalf("Load with only key: %v", err)
+		t.Fatalf("read key back: %v", err)
 	}
-
-	// Should have generated a new cert
-	if _, err := os.Stat(CertPath(dir)); err != nil {
-		t.Error("cert should have been generated")
+	if !bytes.Equal(got, keyData) {
+		t.Error("existing key was modified")
 	}
-
-	_ = ca
 }
 
 func TestLoad_OnlyCertExists(t *testing.T) {
@@ -975,18 +983,114 @@ func TestLoad_OnlyCertExists(t *testing.T) {
 
 	_ = validCA
 
-	// Should generate a new CA (key is missing)
-	ca, err := Load(dir)
+	// This is the dangerous direction: generating here would replace the CA the
+	// user already installed in their trust store, breaking every MITM'd request
+	// with an opaque TLS error. Load must refuse.
+	if _, err := Load(dir); err == nil {
+		t.Fatal("Load with only a cert should fail, not overwrite the trusted cert")
+	}
+
+	if _, err := os.Stat(KeyPath(dir)); !os.IsNotExist(err) {
+		t.Error("no key should have been generated for an incomplete store")
+	}
+	got, err := os.ReadFile(CertPath(dir))
 	if err != nil {
-		t.Fatalf("Load with only cert: %v", err)
+		t.Fatalf("read cert back: %v", err)
 	}
-
-	// Should have generated a new key
-	if _, err := os.Stat(KeyPath(dir)); err != nil {
-		t.Error("key should have been generated")
+	if !bytes.Equal(got, certData) {
+		t.Error("existing trusted cert was overwritten")
 	}
+}
 
-	_ = ca
+func TestLoad_RejectsExpiredRoot(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	// Re-sign the root with a validity window entirely in the past, keeping the
+	// same key, and write it back over the stored cert.
+	tmpl := *c.root.Leaf
+	tmpl.NotBefore = time.Now().AddDate(-2, 0, 0)
+	tmpl.NotAfter = time.Now().AddDate(-1, 0, 0)
+	key := c.root.PrivateKey.(crypto.Signer)
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, key.Public(), key)
+	if err != nil {
+		t.Fatalf("re-sign root: %v", err)
+	}
+	if err := persistCert(CertPath(dir), der, 0644); err != nil {
+		t.Fatalf("persist expired cert: %v", err)
+	}
+	// An expired root signs leaves that no client will accept; loading it would
+	// defer the failure to an opaque TLS error in the user's AI client.
+	if _, err := Load(dir); err == nil {
+		t.Fatal("Load should refuse an expired root CA")
+	}
+}
+
+func TestLoad_RejectsNonCARoot(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	// A leaf (CA=false) planted where the root belongs cannot sign anything.
+	leaf, err := c.LeafFor("api.openai.com")
+	if err != nil {
+		t.Fatalf("LeafFor: %v", err)
+	}
+	if err := persistCert(CertPath(dir), leaf.Certificate[0], 0644); err != nil {
+		t.Fatalf("persist leaf as root: %v", err)
+	}
+	if _, err := Load(dir); err == nil {
+		t.Fatal("Load should refuse a non-CA certificate as the root")
+	}
+}
+
+func TestLeafFor_RemintsExpiringCachedLeaf(t *testing.T) {
+	c := mustLoadCA(t)
+	first, err := c.LeafFor("api.openai.com")
+	if err != nil {
+		t.Fatalf("LeafFor: %v", err)
+	}
+	// Simulate a process that has been running long enough for the cached leaf to
+	// reach the end of its validity window. Without re-minting, this stale cert is
+	// served forever and every client rejects the handshake.
+	stale := *first
+	staleLeaf := *first.Leaf
+	staleLeaf.NotAfter = time.Now().Add(time.Minute) // inside leafRenewBefore
+	stale.Leaf = &staleLeaf
+	c.mu.Lock()
+	c.cache["api.openai.com"] = &stale
+	c.mu.Unlock()
+
+	second, err := c.LeafFor("api.openai.com")
+	if err != nil {
+		t.Fatalf("LeafFor (re-mint): %v", err)
+	}
+	if second == &stale {
+		t.Fatal("expiring cached leaf was served instead of re-minted")
+	}
+	if !second.Leaf.NotAfter.After(time.Now().Add(leafRenewBefore)) {
+		t.Error("re-minted leaf is still inside the renewal window")
+	}
+}
+
+func TestMintLeaf_SetsBasicConstraints(t *testing.T) {
+	c := mustLoadCA(t)
+	leaf, err := c.LeafFor("api.anthropic.com")
+	if err != nil {
+		t.Fatalf("LeafFor: %v", err)
+	}
+	if !leaf.Leaf.BasicConstraintsValid {
+		t.Error("leaf must carry basicConstraints (CA=false), not omit the extension")
+	}
+	if leaf.Leaf.IsCA {
+		t.Error("leaf must not be a CA")
+	}
+	if leaf.Leaf.NotAfter.After(c.root.Leaf.NotAfter) {
+		t.Error("leaf must not outlive the root that signed it")
+	}
 }
 
 // mustLoadCA is a test helper that loads or generates a CA in a temp dir.

@@ -409,3 +409,92 @@ func TestOptions(t *testing.T) {
 		t.Error("WithClient(non-nil) should set client; WithClient(nil) should be a no-op")
 	}
 }
+
+// --- admission control -------------------------------------------------------
+
+// blockingVerdicter parks inside Evaluate until released, so a test can hold a
+// request (and therefore an in-flight slot) open.
+type blockingVerdicter struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingVerdicter) Evaluate(context.Context, model.InterceptRequest) (model.Verdict, error) {
+	b.entered <- struct{}{}
+	<-b.release
+	return model.Verdict{Action: model.ActionAllow}, nil
+}
+
+// TestGatewayRefusesPastInflightLimit is the memory bound that matters on a
+// low-memory endpoint: max_conns caps sockets, not buffered bytes, so without
+// admission control max_conns x max_body_bytes (thousands x 8 MiB) can be
+// resident at once. Past the limit the gateway must refuse, not buffer.
+func TestGatewayRefusesPastInflightLimit(t *testing.T) {
+	up, _ := upstreamSpy(t)
+	bv := &blockingVerdicter{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	g, err := New(config.GatewayConfig{
+		Upstream:     up.URL,
+		MaxBodyBytes: 1 << 20,
+		MaxInflight:  1,
+	}, bv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Occupy the single slot.
+	held := make(chan *httptest.ResponseRecorder, 1)
+	go func() { held <- do(t, g, "api.openai.com", `{"messages":[{"role":"user","content":"hi"}]}`) }()
+	<-bv.entered
+
+	// A second request must be refused rather than admitted and buffered. Use a
+	// context that is already done so the admission wait does not stall the test.
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"messages":[{"role":"user","content":"hi"}]}`))
+	req.Host = "api.openai.com"
+	ctx, cancel := context.WithCancel(req.Context())
+	cancel()
+	rr := httptest.NewRecorder()
+	g.ServeHTTP(rr, req.WithContext(ctx))
+
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want %d", rr.Code, http.StatusServiceUnavailable)
+	}
+	if body := rr.Body.String(); !strings.Contains(body, "in flight") {
+		t.Errorf("refusal body = %q, want an in-flight explanation", body)
+	}
+
+	close(bv.release)
+	if first := <-held; first.Code != http.StatusOK {
+		t.Errorf("the admitted request should have completed; got %d", first.Code)
+	}
+}
+
+// TestGatewayReleasesInflightSlot asserts the slot is returned, so a burst does
+// not permanently reduce capacity.
+func TestGatewayReleasesInflightSlot(t *testing.T) {
+	up, _ := upstreamSpy(t)
+	g, err := New(config.GatewayConfig{Upstream: up.URL, MaxBodyBytes: 1 << 20, MaxInflight: 1}, engine.NewStub())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		rr := do(t, g, "api.openai.com", `{"messages":[{"role":"user","content":"hi"}]}`)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("request %d: status = %d, want 200 (slot not released?)", i, rr.Code)
+		}
+	}
+}
+
+// TestGatewayUnlimitedWhenMaxInflightZero keeps the documented "0 == unlimited"
+// contract from silently becoming "0 == refuse everything".
+func TestGatewayUnlimitedWhenMaxInflightZero(t *testing.T) {
+	up, _ := upstreamSpy(t)
+	g, err := New(config.GatewayConfig{Upstream: up.URL, MaxBodyBytes: 1 << 20, MaxInflight: 0}, engine.NewStub())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr := do(t, g, "api.openai.com", `{"messages":[{"role":"user","content":"hi"}]}`)
+	if rr.Code != http.StatusOK {
+		t.Errorf("status = %d, want 200", rr.Code)
+	}
+}

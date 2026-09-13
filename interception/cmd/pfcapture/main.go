@@ -26,11 +26,12 @@ import (
 
 	"github.com/promptfence/s0/checksvc"
 	"github.com/promptfence/s0/config"
-	"github.com/promptfence/s0/surfaces/gateway"
+	"github.com/promptfence/s0/internal/inflight"
 	"github.com/promptfence/s0/internal/logger"
+	"github.com/promptfence/s0/model"
+	"github.com/promptfence/s0/surfaces/gateway"
 	"github.com/promptfence/s0/surfaces/mitm/ca"
 	"github.com/promptfence/s0/surfaces/mitm/proxy"
-	"github.com/promptfence/s0/model"
 	"github.com/promptfence/s0/transport"
 	"go.uber.org/zap"
 	"golang.org/x/net/netutil"
@@ -146,6 +147,9 @@ type namedServer struct {
 // CA only when the MITM surface is enabled.
 func buildServers(cfg config.Config, client transport.Client, caDir string, log *logger.Logger) ([]*namedServer, error) {
 	var servers []*namedServer
+	// One limiter shared by every surface: the memory bound that matters is
+	// process-wide (all surfaces buffer bodies on the same heap), not per-surface.
+	limiter := inflight.New(cfg.Gateway.MaxInflight)
 	// newSrv builds a surface server. readTimeout bounds the time to read a whole
 	// request (headers + body) — a slow-loris guard. It is left zero for the MITM
 	// surface: that surface hijacks the connection for long-lived CONNECT tunnels,
@@ -166,7 +170,7 @@ func buildServers(cfg config.Config, client transport.Client, caDir string, log 
 
 	// base_url: the reverse-proxy gateway.
 	if cfg.Capture.BaseURL.IsEnabled() {
-		g, err := gateway.New(cfg.Gateway, client, gateway.WithLogger(log))
+		g, err := gateway.New(cfg.Gateway, client, gateway.WithLogger(log), gateway.WithLimiter(limiter))
 		if err != nil {
 			return nil, fmt.Errorf("build base_url gateway: %w", err)
 		}
@@ -182,6 +186,7 @@ func buildServers(cfg config.Config, client transport.Client, caDir string, log 
 			// Strict attribution: with no DefaultSource, a header-less request
 			// fails closed rather than being silently attributed to a surface.
 			AllowSource: enabledSources(cfg.Capture),
+			Limiter:     limiter,
 		})
 		servers = append(servers, newSrv("ingest", cfg.Capture.IngestListen, h, cfg.Gateway.ReadTimeout()))
 	}
@@ -202,6 +207,7 @@ func buildServers(cfg config.Config, client transport.Client, caDir string, log 
 			UpstreamDialTimeout:           cfg.Gateway.UpstreamDialTimeout(),
 			UpstreamResponseHeaderTimeout: cfg.Gateway.UpstreamResponseHeaderTimeout(),
 			UpstreamTLSHandshakeTimeout:   cfg.Gateway.UpstreamTLSHandshakeTimeout(),
+			Limiter:                       limiter,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("build mitm proxy: %w", err)
@@ -216,12 +222,12 @@ func buildServers(cfg config.Config, client transport.Client, caDir string, log 
 
 // enabledSources returns the AllowSource gate for the ingest endpoint. Each
 // config surface maps to its Source tag.
-func enabledSources(cap config.CaptureConfig) func(model.Source) bool {
+func enabledSources(cc config.CaptureConfig) func(model.Source) bool {
 	allowed := map[model.Source]bool{}
-	if cap.Browser.IsEnabled() {
+	if cc.Browser.IsEnabled() {
 		allowed[model.SourceBrowser] = true
 	}
-	if cap.MCP.IsEnabled() {
+	if cc.MCP.IsEnabled() {
 		allowed[model.SourceMCP] = true
 	}
 	return func(s model.Source) bool { return allowed[s] }

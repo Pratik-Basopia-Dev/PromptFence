@@ -15,6 +15,7 @@ const http = require("node:http");
 
 const {
   MAX_LINE_BYTES,
+  MAX_VERDICT_BYTES,
   GATED_METHODS,
   makeLogger,
   failClosedVerdict,
@@ -466,4 +467,65 @@ test("GATED_METHODS covers the exfil-bearing request methods", () => {
   assert.ok(GATED_METHODS.has("tools/call"));
   assert.ok(GATED_METHODS.has("prompts/get"));
   assert.ok(!GATED_METHODS.has("initialize"));
+});
+
+// --- resource bounds ---------------------------------------------------------
+
+test("handleClientLine refuses a gated request past the in-flight ceiling", async () => {
+  const { ctx, rec } = makeCtx({ action: "allow", redactions: [] });
+  ctx.atCheckLimit = () => true;
+
+  const r = handleClientLine(toolCall(7, "hello"), ctx);
+  assert.strictEqual(r, undefined, "no check should be started at the ceiling");
+  assert.strictEqual(rec.starts, 0);
+  // Fail closed: nothing forwarded, and the client gets a JSON-RPC error.
+  assert.deepStrictEqual(rec.toChild, []);
+  assert.strictEqual(rec.toClient.length, 1);
+  const resp = JSON.parse(rec.toClient[0]);
+  assert.strictEqual(resp.id, 7);
+  assert.strictEqual(resp.error.code, -32001);
+  assert.match(resp.error.message, /in flight/i);
+});
+
+test("handleClientLine drops an over-ceiling notification without responding", async () => {
+  const { ctx, rec } = makeCtx({ action: "allow", redactions: [] });
+  ctx.atCheckLimit = () => true;
+  // No "id" => notification => cannot be answered, must simply not be forwarded.
+  const line = JSON.stringify({
+    jsonrpc: "2.0",
+    method: "tools/call",
+    params: { name: "fs", arguments: { note: "hi" } },
+  });
+  handleClientLine(line, ctx);
+  assert.deepStrictEqual(rec.toChild, []);
+  assert.deepStrictEqual(rec.toClient, []);
+});
+
+test("handleClientLine still checks normally below the ceiling", async () => {
+  const { ctx, rec } = makeCtx({ action: "allow", redactions: [] });
+  ctx.atCheckLimit = () => false;
+  await handleClientLine(toolCall(8, "hello"), ctx);
+  assert.strictEqual(rec.starts, 1);
+  assert.strictEqual(rec.settles, 1);
+  assert.strictEqual(rec.toChild.length, 1);
+});
+
+test("checkText fails closed on an oversized ingest response", async () => {
+  const big = Buffer.alloc(MAX_VERDICT_BYTES + 4096, 0x20);
+  const srv = http.createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    // Far more than any verdict: the client must abort instead of buffering it.
+    res.write(big);
+    res.write(big);
+    res.end();
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const url = `http://127.0.0.1:${srv.address().port}/v1/promptfence/check`;
+  try {
+    const v = await checkText("some prompt text", url, 5000);
+    assert.strictEqual(v.action, "block");
+    assert.match(v.reason, /too large/i);
+  } finally {
+    srv.close();
+  }
 });

@@ -167,3 +167,101 @@ func TestSHMServerConnectionCapRejectsFlood(t *testing.T) {
 		t.Fatal("expected the over-cap connection to be closed")
 	}
 }
+
+// --- resource bounds and lifecycle ------------------------------------------
+
+// hangingEval blocks until its context is canceled (or forever if it is not).
+type hangingEval struct {
+	entered chan struct{}
+	ctxDone chan error
+}
+
+func (h *hangingEval) Evaluate(ctx context.Context, _ model.InterceptRequest) (model.Verdict, error) {
+	select {
+	case h.entered <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	select {
+	case h.ctxDone <- ctx.Err():
+	default:
+	}
+	return model.Verdict{}, ctx.Err()
+}
+
+// TestSHMServerBoundsEvaluationTime: a connection owns its arena slot for its
+// whole lifetime, so an evaluator that never returns parks that slot forever and
+// enough hangs wedge the transport for every capture surface. The per-call
+// deadline must turn that into a failed request instead.
+func TestSHMServerBoundsEvaluationTime(t *testing.T) {
+	cfg := shmTestConfig(t)
+	cfg.CallTimeoutMS = 150 // server-side evaluation deadline
+	he := &hangingEval{entered: make(chan struct{}, 1), ctxDone: make(chan error, 1)}
+	srv, err := serveSHM(cfg, he)
+	if err != nil {
+		t.Fatalf("serveSHM: %v", err)
+	}
+	defer srv.Close()
+
+	cli, err := newSHMClient(cfg)
+	if err != nil {
+		t.Fatalf("newSHMClient: %v", err)
+	}
+	defer cli.Close()
+
+	// Give the client a generous deadline so the SERVER's deadline is what fires.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := cli.Evaluate(ctx, model.InterceptRequest{ID: "x", Body: []byte("{}")}); err == nil {
+		t.Fatal("expected an error when the evaluator hangs")
+	}
+
+	select {
+	case <-he.ctxDone:
+		// The server canceled the evaluation: the slot is reclaimable.
+	case <-time.After(5 * time.Second):
+		t.Fatal("evaluation context was never canceled: a hung evaluator can park a slot forever")
+	}
+}
+
+// TestSHMClientUntracksDiscardedConns: every failed round trip discards its conn
+// and dials a replacement. Without untracking, the discarded conns accumulate in
+// the tracking slice for the process lifetime — an unbounded leak on a process
+// meant to run for weeks against a flaky S1.
+func TestSHMClientUntracksDiscardedConns(t *testing.T) {
+	cfg := shmTestConfig(t)
+	cfg.Slots = 1
+	cfg.CallTimeoutMS = 100
+	he := &hangingEval{entered: make(chan struct{}, 1), ctxDone: make(chan error, 1)}
+	srv, err := serveSHM(cfg, he)
+	if err != nil {
+		t.Fatalf("serveSHM: %v", err)
+	}
+	defer srv.Close()
+
+	c, err := newSHMClient(cfg)
+	if err != nil {
+		t.Fatalf("newSHMClient: %v", err)
+	}
+	defer c.Close()
+	sc := c.(*shmClient)
+
+	sc.mu.Lock()
+	initial := len(sc.all)
+	sc.mu.Unlock()
+
+	// Force several dirty round trips: each times out client-side, discards its
+	// conn and dials a replacement.
+	for i := 0; i < 5; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		_, _ = c.Evaluate(ctx, model.InterceptRequest{ID: "x", Body: []byte("{}")})
+		cancel()
+	}
+
+	sc.mu.Lock()
+	after := len(sc.all)
+	sc.mu.Unlock()
+	if after > initial {
+		t.Errorf("tracked conns grew from %d to %d across discards: the tracking slice leaks", initial, after)
+	}
+}

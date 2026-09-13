@@ -33,6 +33,7 @@ const (
 	defaultIdleTimeoutMS         = 120_000
 	defaultShutdownTimeoutMS     = 10_000
 	defaultMaxConns              = 1_024
+	defaultMaxInflight           = 16
 	defaultUpDialTimeoutMS       = 5_000
 	defaultUpRespHeaderTimeoutMS = 30_000
 	defaultUpTLSHandshakeMS      = 10_000
@@ -44,14 +45,24 @@ const (
 	// below this ceiling; the ceiling only rejects pathological config.
 	maxAllowedBodyBytes = 512 << 20 // 512 MiB
 
-	defaultSlots        = 8
-	defaultSlotBytes    = 16 << 20 // 16 MiB (>= default body + envelope)
-	defaultDialMS       = 2_000
-	defaultCallMS       = 5_000
-	defaultKeepaliveMS  = 30_000
-	defaultControlSock  = "unix:///run/promptfence/s1-control.sock"
-	defaultArenaPath    = "/run/promptfence/s1-arena"
-	defaultGRPCAddress  = "unix:///run/promptfence/s1.sock"
+	// Shared-memory arena ceilings. The arena is a single file-backed mmap sized
+	// slots*(4+slot_bytes)+header, created eagerly at startup and resident for the
+	// process lifetime. Without ceilings a typo (slots: 100000) either overflows
+	// the int64 size computation or asks the kernel for a mapping far larger than
+	// a low-end laptop has address space/page cache for. These bound the geometry
+	// itself; arena_bytes bounds the product.
+	maxAllowedSlots      = 256
+	maxAllowedSlotBytes  = 512 << 20 // 512 MiB, matches the body ceiling
+	maxAllowedArenaBytes = 1 << 30   // 1 GiB total mapping
+
+	defaultSlots       = 8
+	defaultSlotBytes   = 16 << 20 // 16 MiB (>= default body + envelope)
+	defaultDialMS      = 2_000
+	defaultCallMS      = 5_000
+	defaultKeepaliveMS = 30_000
+	defaultControlSock = "unix:///run/promptfence/s1-control.sock"
+	defaultArenaPath   = "/run/promptfence/s1-arena"
+	defaultGRPCAddress = "unix:///run/promptfence/s1.sock"
 
 	// Capture-surface defaults. The ingest endpoint is the cert-free entry point
 	// shared by the browser and MCP surfaces; MITM binds its own port.
@@ -125,6 +136,14 @@ type GatewayConfig struct {
 	// a runaway local client cannot exhaust file descriptors/goroutines. 0 means
 	// unlimited.
 	MaxConns int `yaml:"max_conns"`
+
+	// MaxInflight bounds how many requests may hold a buffered body at once,
+	// across every surface (they share one limiter). MaxConns alone does not bound
+	// memory: each admitted request buffers up to MaxBodyBytes, so peak RSS is
+	// MaxInflight*MaxBodyBytes rather than MaxConns*MaxBodyBytes. Requests over
+	// the limit wait briefly, then are refused (fail-closed 503). 0 means
+	// unlimited, which is only appropriate for tests.
+	MaxInflight int `yaml:"max_inflight"`
 
 	UpstreamDialTimeoutMS           int `yaml:"upstream_dial_timeout_ms"`
 	UpstreamResponseHeaderTimeoutMS int `yaml:"upstream_response_header_timeout_ms"`
@@ -202,6 +221,7 @@ func (c *Config) applyDefaults() {
 	setDefaultInt(&g.IdleTimeoutMS, defaultIdleTimeoutMS)
 	setDefaultInt(&g.ShutdownTimeoutMS, defaultShutdownTimeoutMS)
 	setDefaultInt(&g.MaxConns, defaultMaxConns)
+	setDefaultInt(&g.MaxInflight, defaultMaxInflight)
 	setDefaultInt(&g.UpstreamDialTimeoutMS, defaultUpDialTimeoutMS)
 	setDefaultInt(&g.UpstreamResponseHeaderTimeoutMS, defaultUpRespHeaderTimeoutMS)
 	setDefaultInt(&g.UpstreamTLSHandshakeTimeoutMS, defaultUpTLSHandshakeMS)
@@ -227,19 +247,19 @@ func (c *Config) applyDefaults() {
 	setDefaultInt(&t.GRPC.CallTimeoutMS, defaultCallMS)
 	setDefaultInt(&t.GRPC.KeepaliveMS, defaultKeepaliveMS)
 
-	cap := &c.Capture
-	if cap.IngestListen == "" {
-		cap.IngestListen = defaultIngestListen
+	cp := &c.Capture
+	if cp.IngestListen == "" {
+		cp.IngestListen = defaultIngestListen
 	}
-	if cap.MITM.Listen == "" {
-		cap.MITM.Listen = defaultMITMListen
+	if cp.MITM.Listen == "" {
+		cp.MITM.Listen = defaultMITMListen
 	}
 	// Make every surface's default-on explicit so validation and all call sites
 	// see a concrete bool rather than a nil pointer.
-	setDefaultBool(&cap.Browser.Enabled, true)
-	setDefaultBool(&cap.MCP.Enabled, true)
-	setDefaultBool(&cap.BaseURL.Enabled, true)
-	setDefaultBool(&cap.MITM.Enabled, true)
+	setDefaultBool(&cp.Browser.Enabled, true)
+	setDefaultBool(&cp.MCP.Enabled, true)
+	setDefaultBool(&cp.BaseURL.Enabled, true)
+	setDefaultBool(&cp.MITM.Enabled, true)
 }
 
 // Validate enforces required fields and the loopback security invariant.
@@ -339,6 +359,7 @@ func (g GatewayConfig) validate() error {
 		{"gateway.idle_timeout_ms", g.IdleTimeoutMS},
 		{"gateway.shutdown_timeout_ms", g.ShutdownTimeoutMS},
 		{"gateway.max_conns", g.MaxConns},
+		{"gateway.max_inflight", g.MaxInflight},
 		{"gateway.upstream_dial_timeout_ms", g.UpstreamDialTimeoutMS},
 		{"gateway.upstream_response_header_timeout_ms", g.UpstreamResponseHeaderTimeoutMS},
 		{"gateway.upstream_tls_handshake_timeout_ms", g.UpstreamTLSHandshakeTimeoutMS},
@@ -386,6 +407,20 @@ func (s SharedMemoryConfig) validate(maxBody int64) error {
 	}
 	if s.SlotBytes < maxBody {
 		return fmt.Errorf("config: transport.shared_memory.slot_bytes (%d) must be >= gateway.max_body_bytes (%d), plus envelope headroom", s.SlotBytes, maxBody)
+	}
+	// Bound the geometry before anything multiplies it. slots*slot_bytes is the
+	// size of a single eagerly created mmap; unbounded it can overflow the int64
+	// size computation in transport/arena.go (yielding a negative/garbage size) or
+	// request an allocation no endpoint device can serve. Each factor is checked
+	// first so the product below cannot overflow.
+	if s.Slots > maxAllowedSlots {
+		return fmt.Errorf("config: transport.shared_memory.slots (%d) exceeds the %d ceiling", s.Slots, maxAllowedSlots)
+	}
+	if s.SlotBytes > maxAllowedSlotBytes {
+		return fmt.Errorf("config: transport.shared_memory.slot_bytes (%d) exceeds the %d-byte ceiling", s.SlotBytes, maxAllowedSlotBytes)
+	}
+	if total := int64(s.Slots) * (s.SlotBytes + 4); total > maxAllowedArenaBytes {
+		return fmt.Errorf("config: transport.shared_memory arena size (slots %d x slot_bytes %d = %d) exceeds the %d-byte ceiling", s.Slots, s.SlotBytes, total, maxAllowedArenaBytes)
 	}
 	return nil
 }

@@ -24,6 +24,7 @@ import (
 	"github.com/promptfence/s0/config"
 	"github.com/promptfence/s0/enforce"
 	"github.com/promptfence/s0/internal/httpx"
+	"github.com/promptfence/s0/internal/inflight"
 	"github.com/promptfence/s0/internal/logger"
 	"github.com/promptfence/s0/model"
 	"github.com/promptfence/s0/normalize"
@@ -38,6 +39,11 @@ const blockedHeader = "X-PromptFence-Blocked"
 
 // maxNoticeLen bounds the notice header so a hostile S1 Reason cannot bloat it.
 const maxNoticeLen = 256
+
+// admitWait bounds how long a request waits for an in-flight slot before the
+// gateway refuses it. A short queue absorbs ordinary bursts (a waiting request
+// holds only a socket, not a body buffer); past it, refusing beats buffering.
+const admitWait = 2 * time.Second
 
 // Verdicter is S1: given a normalized request, it returns the enforcement
 // verdict. The gateway depends only on this seam, so the engine (or a future
@@ -54,10 +60,19 @@ type Gateway struct {
 	client   *http.Client
 	target   model.Target
 	logger   *logger.Logger
+	// limiter bounds how many requests hold a buffered body simultaneously. It
+	// may be nil (unlimited); *inflight.Limiter handles that case.
+	limiter *inflight.Limiter
 }
 
 // Option customizes a Gateway at construction.
 type Option func(*Gateway)
+
+// WithLimiter makes the gateway share an in-flight limiter with the other
+// surfaces, so the memory bound is process-wide rather than per-surface.
+func WithLimiter(l *inflight.Limiter) Option {
+	return func(g *Gateway) { g.limiter = l }
+}
 
 // WithLogger sets the structured logger. It never receives request content.
 func WithLogger(l *logger.Logger) Option {
@@ -99,6 +114,9 @@ func New(cfg config.GatewayConfig, v Verdicter, opts ...Option) (*Gateway, error
 		target:   target,
 		client:   defaultUpstreamClient(cfg),
 		logger:   logger.Nop(),
+		// Bounded by default from config; a host that runs several surfaces
+		// replaces this with one shared limiter via WithLimiter.
+		limiter: inflight.New(cfg.MaxInflight),
 	}
 	for _, o := range opts {
 		o(g)
@@ -141,9 +159,23 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // forward. Every early return is a fail-closed refusal; the upstream is contacted
 // only on the ALLOW/WARN/REDACT forward paths.
 func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, id string) {
-	// 1. Read the body, bounded. MaxBytesReader makes over-limit reads error.
-	limited := http.MaxBytesReader(w, r.Body, g.cfg.MaxBodyBytes)
-	body, err := io.ReadAll(limited)
+	// 0. Admission control. Every step below holds a full body buffer in memory,
+	// so the number of requests allowed past this point is what bounds RSS —
+	// max_conns bounds sockets, not bytes. Refuse (503) rather than buffer beyond
+	// the limit; refusing is fail-closed (nothing is forwarded).
+	release := g.limiter.Acquire(r.Context(), admitWait)
+	if release == nil {
+		g.logger.Warn("gateway: refused, too many requests in flight", zap.String("request_id", id))
+		refuse(w, http.StatusServiceUnavailable, "too many requests in flight")
+		return
+	}
+	// Released here for every path that does not reach forward(); forward()
+	// releases earlier (as soon as the upstream responds) so a long stream does
+	// not hold a slot. Double release is a no-op.
+	defer release()
+
+	// 1. Read the body, bounded. Over-limit reads error rather than truncate.
+	body, err := httpx.ReadBody(w, r, g.cfg.MaxBodyBytes)
 	if err != nil {
 		g.logger.Warn("gateway: body read failed", zap.String("request_id", id))
 		refuse(w, http.StatusRequestEntityTooLarge, "request body exceeds limit or is unreadable")
@@ -191,13 +223,13 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, id string) {
 			refuse(w, http.StatusBadGateway, "redaction failed")
 			return
 		}
-		g.forward(w, r, id, buf.Bytes(), enforce.Notice(verdict))
+		g.forward(w, r, id, buf.Bytes(), enforce.Notice(verdict), release)
 
 	case model.ActionWarn:
-		g.forward(w, r, id, ir.Body, enforce.Notice(verdict))
+		g.forward(w, r, id, ir.Body, enforce.Notice(verdict), release)
 
 	case model.ActionAllow:
-		g.forward(w, r, id, ir.Body, "")
+		g.forward(w, r, id, ir.Body, "", release)
 
 	default:
 		// Unknown action from S1 => fail closed rather than forward blindly.
@@ -208,7 +240,11 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, id string) {
 
 // forward relays the (possibly rewritten) body to the upstream and streams the
 // response back untouched. Hop-by-hop headers are stripped in both directions.
-func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, id string, body []byte, notice string) {
+// release frees this request's in-flight slot; forward calls it as soon as the
+// upstream has responded, because from that point on the body buffer is dead and
+// the request may live for minutes (a streamed completion) — holding the slot for
+// the whole stream would let a handful of open streams starve admission.
+func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, id string, body []byte, notice string, release func()) {
 	target := *g.upstream
 	target.Path = singleJoin(g.upstream.Path, r.URL.Path)
 	target.RawQuery = r.URL.RawQuery
@@ -225,6 +261,10 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, id string, bod
 	out.ContentLength = int64(len(body))
 
 	resp, err := g.client.Do(out)
+	// The request body is no longer referenced by anything we own once Do returns,
+	// so the in-flight slot goes back now rather than after the (possibly long)
+	// response stream drains.
+	release()
 	if err != nil {
 		g.logger.Warn("gateway: upstream request failed", zap.String("request_id", id))
 		refuse(w, http.StatusBadGateway, "upstream request failed")
@@ -239,7 +279,32 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, id string, bod
 		dst.Set(noticeHeader, sanitizeHeaderValue(notice))
 	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body) // egress-only: response is not inspected
+	streamBody(w, resp.Body) // egress-only: response is not inspected
+}
+
+// streamBody relays the upstream response to the client, flushing after each
+// chunk. A plain io.Copy is not enough for SSE: net/http buffers up to 2 KiB
+// before it starts chunking, so the small per-token events that make up a
+// streamed completion arrive at the client in clumps (or not at all until the
+// stream ends), which looks like PromptFence broke streaming. Flushing per read
+// preserves the upstream's own event boundaries.
+func streamBody(w http.ResponseWriter, body io.Reader) {
+	flusher := http.NewResponseController(w)
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := body.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return
+			}
+			// ErrNotSupported on a ResponseWriter that cannot flush is fine: the
+			// copy is still correct, just not incremental.
+			_ = flusher.Flush()
+		}
+		if err != nil {
+			return // io.EOF or a read error: nothing more to relay either way
+		}
+	}
 }
 
 // refuse writes a content-free JSON error. It never echoes request content.

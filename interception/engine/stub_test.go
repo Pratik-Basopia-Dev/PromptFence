@@ -89,3 +89,42 @@ func TestStubBlockBeatsRedact(t *testing.T) {
 		t.Errorf("action = %q, want block (block outranks redact)", v.Action)
 	}
 }
+
+func TestStubWarnIsCaseInsensitive(t *testing.T) {
+	// The warn scan must keep matching regardless of case now that it no longer
+	// lowercases a copy of the span.
+	for _, text := range []string{"internal", "INTERNAL", "InTeRnAl", "an Internal doc"} {
+		v, _ := NewStub().Evaluate(context.Background(), irWith(text))
+		if v.Action != model.ActionWarn {
+			t.Errorf("%q: action = %q, want warn", text, v.Action)
+		}
+	}
+}
+
+func TestStubWarnRejectsNearMisses(t *testing.T) {
+	for _, text := range []string{"intern", "externally", "inter nal", "intzrnal"} {
+		v, _ := NewStub().Evaluate(context.Background(), irWith(text))
+		if v.Action != model.ActionAllow {
+			t.Errorf("%q: action = %q, want allow", text, v.Action)
+		}
+	}
+}
+
+func TestStubBoundsRedactionCount(t *testing.T) {
+	// A body that is nothing but credential-shaped tokens must not produce an
+	// unbounded redaction list; it fails closed instead.
+	var b strings.Builder
+	for i := 0; i < maxRedactions+50; i++ {
+		b.WriteString("sk-ABCDEFGHIJKLMNOPQRSTUV ")
+	}
+	v, err := NewStub().Evaluate(context.Background(), irWith(b.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Action != model.ActionBlock {
+		t.Fatalf("action = %q, want block past the redaction cap", v.Action)
+	}
+	if len(v.Redactions) != 0 {
+		t.Errorf("block verdict carried %d redactions, want none", len(v.Redactions))
+	}
+}

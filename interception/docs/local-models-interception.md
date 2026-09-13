@@ -40,14 +40,21 @@ are never truncated.
 `ServeHTTP` assigns a request id, installs a `recover()` (panic → refuse 500), and
 runs `serve`:
 
-1. **Read** the body bounded by `http.MaxBytesReader(w, r.Body, max_body_bytes)` —
-   over-limit → `refuse(413)`.
-2. **Normalize** — `normalize.Normalize(id, SourceLocalGateway, target, r.Host,
+1. **Admit** — take an in-flight slot (`gateway.max_inflight`, shared with the other
+   HTTP surfaces) before a single body byte is buffered, waiting at most 2 s →
+   `refuse(503, "too many requests in flight")`. The slot is released as soon as the
+   upstream response headers arrive, so a slow stream does not hold it.
+2. **Read** the body bounded by `max_body_bytes` (`internal/httpx.ReadBody`, shared
+   with the other buffering surfaces: `http.MaxBytesReader` for the bound, plus a
+   buffer pre-sized from a `Content-Length` clamped to the cap, so an 8 MiB body is
+   one allocation instead of `io.ReadAll`'s ~14 doublings) — over-limit →
+   `refuse(413)`.
+3. **Normalize** — `normalize.Normalize(id, SourceLocalGateway, target, r.Host,
    r.URL.Path, body)`; parse error → `refuse(400, "request could not be
    inspected")`.
-3. **Evaluate** — `g.v.Evaluate(ctx, ir)` across the `Verdicter` seam; error →
+4. **Evaluate** — `g.v.Evaluate(ctx, ir)` across the `Verdicter` seam; error →
    `refuse(502, "policy engine unavailable")`.
-4. **Enforce** on the action:
+5. **Enforce** on the action:
    - **ALLOW** → `forward(body, "")`.
    - **WARN** → `forward(body, Notice)` — attaches a sanitized `X-PromptFence-Notice`.
    - **REDACT** → empty spans → `refuse(502, "policy decision was incomplete")`;
@@ -120,10 +127,15 @@ plain-HTTP loopback transport, and the OpenAI-compatible default parser.
 - Enabled by `capture.base_url` (default on); `cmd/pfcapture` starts
   `gateway.New(...)` on `gateway.listen` (default `127.0.0.1:8787`), validated as
   loopback at config load.
-- Fail-closed matrix (from `serve`): 413 over-limit body · 400 unparseable
-  known-target body · 502 `Evaluate` error · 502 empty/failed REDACT · 502 unknown
-  action · 502 upstream request failure · 500 recovered panic. Nothing reaches the
-  model on any of these.
+- Resource bounds (`gateway.*`, all shared with the other HTTP surfaces):
+  `max_conns` accepted connections per listener, `max_inflight` concurrently
+  buffered bodies, `max_body_bytes` per body. Streaming responses are relayed with
+  a fixed 32 KiB buffer and an explicit flush per chunk, so an SSE reply is
+  incremental and its size never enters the memory budget.
+- Fail-closed matrix (from `serve`): 503 over `max_inflight` · 413 over-limit body ·
+  400 unparseable known-target body · 502 `Evaluate` error · 502 empty/failed
+  REDACT · 502 unknown action · 502 upstream request failure · 500 recovered panic.
+  Nothing reaches the model on any of these.
 
 See [core-architecture.md](core-architecture.md) §3–§6 for the shared pipeline and
 fail-closed matrix.

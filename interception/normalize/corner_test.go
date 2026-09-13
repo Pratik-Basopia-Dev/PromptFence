@@ -71,3 +71,103 @@ func TestOpenAI_InlineBase64SpanIsByteAccurate(t *testing.T) {
 		t.Fatalf("attachment span = %q, want the base64 payload %q", got, "QUJD")
 	}
 }
+
+// --- resource ceilings -------------------------------------------------------
+
+// TestNormalizeBoundsSpanCount asserts a body carrying more text spans than the
+// ceiling is refused rather than normalized. Without the ceiling, a body of tiny
+// messages produces hundreds of thousands of spans, and reqToProto then turns
+// each into a heap-allocated proto message: tens of MB for one 8 MiB request.
+func TestNormalizeBoundsSpanCount(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`{"messages":[`)
+	for i := 0; i < maxSpans+10; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(`{"role":"user","content":"x"}`)
+	}
+	b.WriteString(`]}`)
+
+	_, err := Normalize("id", model.SourceBrowser, model.TargetOpenAI, "api.openai.com", "/v1/chat/completions", []byte(b.String()))
+	if err == nil {
+		t.Fatal("expected refusal past the span ceiling")
+	}
+}
+
+// TestNormalizeAcceptsUpToSpanCeiling guards the other side of the bound: a body
+// just under the ceiling must still normalize, so the limit cannot silently
+// reject ordinary traffic.
+func TestNormalizeAcceptsUpToSpanCeiling(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`{"messages":[`)
+	for i := 0; i < 1000; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(`{"role":"user","content":"x"}`)
+	}
+	b.WriteString(`]}`)
+
+	ir, err := Normalize("id", model.SourceBrowser, model.TargetOpenAI, "api.openai.com", "/v1/chat/completions", []byte(b.String()))
+	if err != nil {
+		t.Fatalf("a body well under the ceiling was refused: %v", err)
+	}
+	if len(ir.PromptSpans) != 1000 {
+		t.Errorf("spans = %d, want 1000", len(ir.PromptSpans))
+	}
+}
+
+// TestNormalizeBoundsAttachmentCount is the attachment-side equivalent.
+func TestNormalizeBoundsAttachmentCount(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`{"messages":[{"role":"user","content":[`)
+	for i := 0; i < maxAttachments+10; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(`{"type":"image_url","image_url":{"url":"https://e.test/a.png"}}`)
+	}
+	b.WriteString(`]}]}`)
+
+	if _, err := Normalize("id", model.SourceBrowser, model.TargetOpenAI, "api.openai.com", "/v1/chat/completions", []byte(b.String())); err == nil {
+		t.Fatal("expected refusal past the attachment ceiling")
+	}
+}
+
+// TestNormalizeBoundsJSONDepth asserts deep nesting is rejected by a depth
+// ceiling rather than by exhausting the goroutine stack.
+func TestNormalizeBoundsJSONDepth(t *testing.T) {
+	depth := maxJSONDepth + 50
+	body := []byte(`{"messages":[{"role":"user","content":"x"}],"x":` +
+		strings.Repeat("[", depth) + strings.Repeat("]", depth) + `}`)
+	if _, err := Normalize("id", model.SourceBrowser, model.TargetOpenAI, "api.openai.com", "/v1/chat/completions", body); err == nil {
+		t.Fatal("expected refusal past the nesting ceiling")
+	}
+}
+
+// TestNormalizeErrorsCarryNoBodyContent is a DLP guard: normalize errors reach
+// the logs via zap.Error on some paths, so an error text that quoted the body
+// (e.g. a duplicate key name, or a json.SyntaxError echoing input) would write
+// prompt content into the log file the product promises never to contain it.
+func TestNormalizeErrorsCarryNoBodyContent(t *testing.T) {
+	const secret = "sk-SUPERSECRETVALUE12345"
+	bodies := [][]byte{
+		// duplicate key whose NAME is a secret
+		[]byte(`{"messages":[{"role":"user","content":"hi"}],"` + secret + `":1,"` + secret + `":2}`),
+		// syntax error adjacent to a secret
+		[]byte(`{"messages":[{"role":"user","content":"` + secret + `"}],,}`),
+		// deep nesting alongside a secret
+		[]byte(`{"messages":[{"role":"user","content":"` + secret + `"}],"x":` +
+			strings.Repeat("[", maxJSONDepth+10) + strings.Repeat("]", maxJSONDepth+10) + `}`),
+	}
+	for i, body := range bodies {
+		_, err := Normalize("id", model.SourceBrowser, model.TargetOpenAI, "api.openai.com", "/v1/chat/completions", body)
+		if err == nil {
+			t.Fatalf("case %d: expected an error", i)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("case %d: error text leaked body content: %q", i, err.Error())
+		}
+	}
+}

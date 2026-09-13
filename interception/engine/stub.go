@@ -15,6 +15,51 @@ import (
 // access-key IDs). Deliberately crude: the stub only needs *something* to redact.
 var secretRe = regexp.MustCompile(`sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}`)
 
+// maxRedactions bounds the redaction list. A body that is nothing but
+// credential-shaped tokens would otherwise produce hundreds of thousands of
+// Redaction values (tens of MB) for one request, and the enforcement path then
+// sorts and rewrites all of them. Past the cap the request is refused outright,
+// which is both cheaper and the fail-closed answer for suspected secrets.
+const maxRedactions = 4096
+
+// containsFold reports whether haystack contains needle, comparing ASCII
+// letters case-insensitively. needle must be lowercase ASCII. It allocates
+// nothing, unlike lowercasing the haystack first.
+func containsFold(haystack []byte, needle string) bool {
+	n := len(needle)
+	if n == 0 {
+		return true
+	}
+	// Look for the first byte in either case, then verify the rest.
+	first := needle[0]
+	upperFirst := first - ('a' - 'A')
+	for i := 0; i+n <= len(haystack); i++ {
+		b := haystack[i]
+		if b != first && b != upperFirst {
+			continue
+		}
+		if equalFold(haystack[i:i+n], needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// equalFold compares equal-length byte slices for ASCII case-insensitive
+// equality. needle must be lowercase ASCII.
+func equalFold(got []byte, needle string) bool {
+	for i := 0; i < len(needle); i++ {
+		c := got[i]
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != needle[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // Stub is a fixed-rule stand-in for the real S1 engine. It carries no state.
 type Stub struct{}
 
@@ -36,11 +81,21 @@ func (s *Stub) Evaluate(_ context.Context, ir model.InterceptRequest) (model.Ver
 			}, nil
 		}
 		for _, loc := range secretRe.FindAllIndex(seg, -1) {
+			if len(redactions) >= maxRedactions {
+				return model.Verdict{
+					Action:   model.ActionBlock,
+					Reason:   "too many credential-like tokens to redact",
+					Findings: []model.FindingMeta{{Category: "secret", Rule: "api-key"}},
+				}, nil
+			}
 			redactions = append(redactions, model.Redaction{
 				Span: model.Span{Offset: sp.Offset + loc[0], Len: loc[1] - loc[0]},
 			})
 		}
-		if bytes.Contains(bytes.ToLower(seg), []byte("internal")) {
+		// Skip the scan once WARN is already decided, and never lowercase a copy of
+		// the span: bytes.ToLower allocates a duplicate of every span, so a large
+		// body churned a second full copy of itself through the heap per request.
+		if !warn && containsFold(seg, "internal") {
 			warn = true
 		}
 	}

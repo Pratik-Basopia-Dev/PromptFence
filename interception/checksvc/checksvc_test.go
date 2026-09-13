@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/promptfence/s0/internal/inflight"
 	"github.com/promptfence/s0/internal/logger"
 	"github.com/promptfence/s0/model"
 )
@@ -477,5 +478,103 @@ func TestCheckService_DefaultMaxBodyBytes(t *testing.T) {
 
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+}
+
+// --- admission control -------------------------------------------------------
+
+// blockingClient parks inside Evaluate until released, holding an in-flight slot.
+type blockingClient struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingClient) Evaluate(context.Context, model.InterceptRequest) (model.Verdict, error) {
+	b.entered <- struct{}{}
+	<-b.release
+	return model.Verdict{Action: model.ActionAllow}, nil
+}
+
+func (b *blockingClient) Close() error { return nil }
+
+// TestChecksvcRefusesPastInflightLimit: the cert-free surfaces buffer the whole
+// body in memory before evaluating, so without admission control the resident
+// bytes are bounded only by the connection cap. Past the limit the service must
+// refuse (fail closed, i.e. a BLOCK verdict) rather than admit and allocate.
+func TestChecksvcRefusesPastInflightLimit(t *testing.T) {
+	bc := &blockingClient{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	handler := New(bc, Options{
+		Logger:        logger.Nop(),
+		DefaultSource: model.SourceBrowser,
+		Limiter:       inflight.New(1),
+	})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	body := `{"model":"gpt-4","messages":[{"role":"user","content":"test"}]}`
+	newReq := func(ctx context.Context) *http.Request {
+		req, _ := http.NewRequestWithContext(ctx, "POST", srv.URL+"/v1/promptfence/check", strings.NewReader(body))
+		req.Header.Set("X-PromptFence-Target", "openai")
+		return req
+	}
+
+	// Occupy the single slot.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		resp, err := srv.Client().Do(newReq(context.Background()))
+		if err == nil {
+			resp.Body.Close()
+		}
+	}()
+	<-bc.entered
+
+	// The second request should be refused after admitWait rather than queued
+	// indefinitely or admitted.
+	resp, err := srv.Client().Do(newReq(context.Background()))
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusServiceUnavailable)
+	}
+	var result response
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	// Fail closed: the caller must be told to block, never to allow.
+	if result.Action != "block" {
+		t.Errorf("action = %q, want block on refusal", result.Action)
+	}
+
+	close(bc.release)
+	<-done
+}
+
+// TestChecksvcReleasesInflightSlot asserts capacity is restored after each
+// request, so a burst does not permanently wedge the endpoint.
+func TestChecksvcReleasesInflightSlot(t *testing.T) {
+	client := &fakeClient{verdict: model.Verdict{Action: model.ActionAllow}}
+	handler := New(client, Options{
+		Logger:        logger.Nop(),
+		DefaultSource: model.SourceBrowser,
+		Limiter:       inflight.New(1),
+	})
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	for i := 0; i < 5; i++ {
+		body := `{"model":"gpt-4","messages":[{"role":"user","content":"test"}]}`
+		req, _ := http.NewRequest("POST", srv.URL+"/v1/promptfence/check", strings.NewReader(body))
+		req.Header.Set("X-PromptFence-Target", "openai")
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("request %d failed: %v", i, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("request %d: status = %d, want 200 (slot not released?)", i, resp.StatusCode)
+		}
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"bytes"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -26,10 +27,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/promptfence/s0/enforce"
 	"github.com/promptfence/s0/internal/httpx"
+	"github.com/promptfence/s0/internal/inflight"
 	"github.com/promptfence/s0/internal/logger"
-	"github.com/promptfence/s0/surfaces/mitm/ca"
 	"github.com/promptfence/s0/model"
 	"github.com/promptfence/s0/normalize"
+	"github.com/promptfence/s0/surfaces/mitm/ca"
 	"github.com/promptfence/s0/transport"
 	"go.uber.org/zap"
 )
@@ -43,6 +45,9 @@ const (
 	maxNoticeLen = 256
 	// defaultMaxBodyBytes mirrors the gateway/config default (8 MiB).
 	defaultMaxBodyBytes = 8 << 20
+	// admitWait bounds how long a request waits for an in-flight slot before the
+	// proxy refuses it (gateway parity).
+	admitWait = 2 * time.Second
 )
 
 // gateway-mirrored upstream timeout defaults (config.defaultUp*).
@@ -59,6 +64,11 @@ type Options struct {
 	UpstreamDialTimeout           time.Duration
 	UpstreamResponseHeaderTimeout time.Duration
 	UpstreamTLSHandshakeTimeout   time.Duration
+
+	// Limiter bounds how many requests may hold a buffered body at once. It is
+	// normally the host's process-wide limiter, shared with the other surfaces.
+	// nil means unlimited.
+	Limiter *inflight.Limiter
 }
 
 // New builds a goproxy MITM server bound to the S0 verdict pipeline. c mints
@@ -92,6 +102,7 @@ func New(c *ca.CA, v transport.Client, opts Options) (*goproxy.ProxyHttpServer, 
 	if tlsTimeout <= 0 {
 		tlsTimeout = defaultTLSHandshakeTimeout
 	}
+	limiter := opts.Limiter // may be nil (unlimited); *inflight.Limiter handles it
 
 	p := goproxy.NewProxyHttpServer()
 	p.Verbose = false
@@ -165,18 +176,29 @@ func New(c *ca.CA, v transport.Client, opts Options) (*goproxy.ProxyHttpServer, 
 
 		id := uuid.NewString()
 
-		// Read the body bounded. LimitReader(+1) lets us detect over-limit
-		// without trusting Content-Length.
-		limited := io.LimitReader(req.Body, maxBody+1)
-		body, err := io.ReadAll(limited)
+		// Admission control before the body read: this is what bounds memory to
+		// max_inflight x max_body_bytes instead of max_conns x max_body_bytes.
+		// The slot is held only for read+normalize+evaluate+rewrite (the window
+		// where this surface owns a full copy of the body); goproxy's own
+		// round-trip happens after DoFunc returns.
+		release := limiter.Acquire(req.Context(), admitWait)
+		if release == nil {
+			log.Warn("proxy: refused, too many requests in flight", zap.String("request_id", id), zap.String("host", host))
+			return req, refuse(req, http.StatusServiceUnavailable, "too many requests in flight")
+		}
+		defer release()
+
+		// Read the body bounded. Reading one byte past the cap is how over-limit is
+		// detected without trusting Content-Length.
+		body, err := httpx.ReadBodyLimited(req.Body, req.ContentLength, maxBody)
 		_ = req.Body.Close()
+		if errors.Is(err, httpx.ErrBodyTooLarge) {
+			log.Warn("proxy: body exceeds limit", zap.String("request_id", id), zap.String("host", host), zap.Int64("limit", maxBody))
+			return req, refuse(req, http.StatusRequestEntityTooLarge, "request body exceeds limit")
+		}
 		if err != nil {
 			log.Warn("proxy: body read failed", zap.String("request_id", id), zap.String("host", host))
 			return req, refuse(req, http.StatusBadGateway, "request body unreadable")
-		}
-		if int64(len(body)) > maxBody {
-			log.Warn("proxy: body exceeds limit", zap.String("request_id", id), zap.String("host", host), zap.Int("size", len(body)))
-			return req, refuse(req, http.StatusRequestEntityTooLarge, "request body exceeds limit")
 		}
 		// Restore the body for the forward path (verdict may leave it unchanged).
 		req.Body = io.NopCloser(bytes.NewReader(body))

@@ -98,32 +98,53 @@ function mapBodySpansToText(text, spans) {
     model: "unknown",
     messages: [{ role: "user", content: text }],
   });
-  if (body !== PREFIX + esc + SUFFIX) return null; // unexpected body shape
+  // Shape check without concatenating another full copy of the escaped text:
+  // startsWith(esc, PREFIX.length) compares in place.
+  if (
+    body.length !== PREFIX.length + esc.length + SUFFIX.length ||
+    !body.startsWith(PREFIX) ||
+    !body.startsWith(esc, PREFIX.length) ||
+    !body.endsWith(SUFFIX)
+  ) {
+    return null; // unexpected body shape
+  }
 
   const prefixBytes = Buffer.byteLength(PREFIX, "utf8");
   const escBytes = Buffer.byteLength(esc, "utf8");
 
   // byteToUnit[b] = code-unit index in `text` of the char occupying esc byte b.
-  // isBoundary[b] = true when esc byte b is the first byte of a char's escape
-  // (or the trailing sentinel). A span endpoint that is not a boundary landed
-  // in the middle of a multi-byte char or escape sequence and must be rejected.
-  const byteToUnit = new Array(escBytes + 1);
-  const isBoundary = new Array(escBytes + 1).fill(false);
+  // isBoundary[b] = 1 when esc byte b is the first byte of a char's escape (or
+  // the trailing sentinel). A span endpoint that is not a boundary landed in the
+  // middle of a multi-byte char or escape sequence and must be rejected.
+  //
+  // Typed arrays, not `new Array(n)`: these are indexed by BYTE of the escaped
+  // text, so a large prompt allocates one entry per byte. Boxed arrays cost ~8
+  // bytes per slot (~16 bytes/byte across the two), which turned a few-MB prompt
+  // into a tens-of-MB spike on a low-memory laptop. Uint32Array + Uint8Array
+  // cost exactly 5 bytes/byte and are pre-zeroed (no fill pass).
+  const byteToUnit = new Uint32Array(escBytes + 1);
+  const isBoundary = new Uint8Array(escBytes + 1);
   let bi = 0;
   let unit = 0;
-  let rebuilt = "";
+  let escCursor = 0; // how much of `esc` the rebuild has matched so far
   for (const cp of text) {
     // JSON escaping of exactly this code point, matching JSON.stringify(text).
     const e = JSON.stringify(cp).slice(1, -1);
-    rebuilt += e;
+    // Compare against `esc` in place rather than accumulating a `rebuilt` string:
+    // the concatenation was a second full copy of the escaped prompt.
+    if (!esc.startsWith(e, escCursor)) return null;
+    escCursor += e.length;
     const nb = Buffer.byteLength(e, "utf8");
-    isBoundary[bi] = true; // start of this char's escape
+    if (bi + nb > escBytes) return null;
+    isBoundary[bi] = 1; // start of this char's escape
     for (let b = 0; b < nb; b++) byteToUnit[bi++] = unit;
     unit += cp.length; // 1 (BMP) or 2 (astral) code units
   }
   byteToUnit[bi] = unit; // sentinel == text.length
-  isBoundary[bi] = true; // end-of-content is a valid boundary
-  if (rebuilt !== esc || bi !== escBytes || unit !== text.length) return null;
+  isBoundary[bi] = 1; // end-of-content is a valid boundary
+  if (escCursor !== esc.length || bi !== escBytes || unit !== text.length) {
+    return null;
+  }
 
   const out = [];
   for (const s of spans) {
@@ -158,13 +179,25 @@ function rewriteWithRedactions(msg, leaves, text, spans) {
   const textSpans = mapBodySpansToText(text, spans);
   if (!textSpans || textSpans.length === 0) return null;
 
+  // Sort spans by start once so each leaf can scan only the spans that can
+  // possibly reach it. The previous full scan per leaf was O(leaves x spans):
+  // a message with many leaves and many detections walked the whole span list
+  // for every leaf, which is the shape that turns a large prompt into seconds
+  // of CPU on an endpoint.
+  textSpans.sort((x, y) => x.s - y.s);
+  let first = 0; // spans before this end at or before the current leaf's start
+
   let cursor = 0;
   for (const leaf of leaves) {
     const ls = cursor;
     const le = cursor + leaf.value.length;
+    // `ls` only ever increases, so a span already behind it stays behind it.
+    while (first < textSpans.length && textSpans[first].e <= ls) first++;
     // Intra-leaf ranges (leaf-relative) for every span overlapping this leaf.
     const ranges = [];
-    for (const sp of textSpans) {
+    for (let i = first; i < textSpans.length; i++) {
+      const sp = textSpans[i];
+      if (sp.s >= le) break; // sorted by start: nothing further can overlap
       const a = Math.max(sp.s, ls);
       const b = Math.min(sp.e, le);
       if (b > a) ranges.push([a - ls, b - ls]);

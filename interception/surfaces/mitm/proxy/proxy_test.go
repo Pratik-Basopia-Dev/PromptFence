@@ -16,9 +16,10 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/promptfence/s0/internal/inflight"
 	"github.com/promptfence/s0/internal/logger"
-	"github.com/promptfence/s0/surfaces/mitm/ca"
 	"github.com/promptfence/s0/model"
+	"github.com/promptfence/s0/surfaces/mitm/ca"
 )
 
 // fakeVerdicter is a transport.Client returning a canned verdict (or error) and
@@ -508,11 +509,11 @@ func TestTrailingDotHostIsInspected(t *testing.T) {
 
 func TestHostWithoutPortTrailingDot(t *testing.T) {
 	cases := map[string]string{
-		"api.openai.com.":       "api.openai.com",
-		"API.OpenAI.Com.:443":   "api.openai.com",
-		"api.openai.com...":     "api.openai.com",
-		"api.openai.com":        "api.openai.com",
-		"example.com.:8443":     "example.com",
+		"api.openai.com.":     "api.openai.com",
+		"API.OpenAI.Com.:443": "api.openai.com",
+		"api.openai.com...":   "api.openai.com",
+		"api.openai.com":      "api.openai.com",
+		"example.com.:8443":   "example.com",
 	}
 	for in, want := range cases {
 		if got := hostWithoutPort(in); got != want {
@@ -548,5 +549,110 @@ func TestSanitizeHeaderValue(t *testing.T) {
 	long := strings.Repeat("x", 400)
 	if got := sanitizeHeaderValue(long); len(got) != maxNoticeLen {
 		t.Fatalf("sanitize len = %d, want %d", len(got), maxNoticeLen)
+	}
+}
+
+// --- admission control -------------------------------------------------------
+
+// TestProxyRefusesPastInflightLimit: the MITM surface buffers each inspected
+// body in memory, so without admission control resident bytes are bounded only
+// by the connection cap (max_conns x max_body_bytes). Past the limit the proxy
+// must refuse with 503 and never forward.
+func TestProxyRefusesPastInflightLimit(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	verd := &fakeVerdicter{fn: func(model.InterceptRequest) (model.Verdict, error) {
+		entered <- struct{}{}
+		<-release
+		return model.Verdict{Action: model.ActionAllow}, nil
+	}}
+	h := newHarness(t, verd, Options{Logger: logger.Nop(), Limiter: inflight.New(1)})
+	c := h.client(t)
+
+	// Occupy the single slot.
+	first := make(chan *http.Response, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodPost, openaiURL, strings.NewReader(openaiBody("hi")))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := c.Do(req)
+		if err == nil {
+			first <- resp
+		} else {
+			close(first)
+		}
+	}()
+	<-entered
+
+	// The second request waits admitWait and is then refused, not buffered.
+	resp := post(t, h.client(t), openaiURL, openaiBody("also hi"))
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusServiceUnavailable)
+	}
+	if resp.Header.Get(blockedHeader) != "1" {
+		t.Error("a PromptFence refusal must carry the blocked header")
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(body), "in flight") {
+		t.Errorf("refusal body = %q, want an in-flight explanation", body)
+	}
+
+	close(release)
+	if r, ok := <-first; ok {
+		defer r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Errorf("the admitted request should have completed; got %d", r.StatusCode)
+		}
+	}
+}
+
+// TestProxyReleasesInflightSlot asserts the slot is returned per request so a
+// burst does not permanently reduce capacity.
+func TestProxyReleasesInflightSlot(t *testing.T) {
+	verd := &fakeVerdicter{verdict: model.Verdict{Action: model.ActionAllow}}
+	h := newHarness(t, verd, Options{Logger: logger.Nop(), Limiter: inflight.New(1)})
+	c := h.client(t)
+	for i := 0; i < 5; i++ {
+		resp := post(t, c, openaiURL, openaiBody("hi"))
+		code := resp.StatusCode
+		resp.Body.Close()
+		if code != http.StatusOK {
+			t.Fatalf("request %d: status = %d, want 200 (slot not released?)", i, code)
+		}
+	}
+}
+
+// TestProxyPassthroughNotSubjectToLimit: a request with nothing to inspect never
+// buffers a body, so it must not consume an in-flight slot (doing so would let
+// bodyless traffic starve inspected traffic).
+func TestProxyPassthroughNotSubjectToLimit(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	verd := &fakeVerdicter{fn: func(model.InterceptRequest) (model.Verdict, error) {
+		entered <- struct{}{}
+		<-release
+		return model.Verdict{Action: model.ActionAllow}, nil
+	}}
+	h := newHarness(t, verd, Options{Logger: logger.Nop(), Limiter: inflight.New(1)})
+	c := h.client(t)
+
+	go func() {
+		req, _ := http.NewRequest(http.MethodPost, openaiURL, strings.NewReader(openaiBody("hi")))
+		req.Header.Set("Content-Type", "application/json")
+		if resp, err := c.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	<-entered
+	defer close(release)
+
+	// A GET carries no body to inspect: it should sail through the occupied limiter.
+	resp, err := h.client(t).Get(openaiURL)
+	if err != nil {
+		t.Fatalf("GET through the proxy: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusServiceUnavailable {
+		t.Error("an uninspected passthrough consumed an in-flight slot")
 	}
 }

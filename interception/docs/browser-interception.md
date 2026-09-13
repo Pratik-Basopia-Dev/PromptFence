@@ -132,8 +132,11 @@ prompt text needed for the check leaves the page, to loopback only), and
   `AllowSource`; a `browser` request is refused `403 "capture source disabled"`
   if `capture.browser` is off.
 - `checksvc` fails closed on a missing/unknown `X-PromptFence-Source` (400), a
-  body over `max_body_bytes` (413), an unparseable body (400), and an
-  `Evaluate` error (502) — each of which the extension treats as BLOCK.
+  body over `max_body_bytes` (413), an unparseable body (400), an `Evaluate` error
+  (502), and more than `gateway.max_inflight` bodies buffered at once (503) — each
+  of which the extension treats as BLOCK. The 503 refusal carries an
+  `action: "block"` body, so a client that reads only the verdict still fails
+  closed rather than defaulting to allow.
 - The loopback ingest port (`capture.ingest_listen`, default `127.0.0.1:8788`) is
   validated as loopback at config load.
 

@@ -11,6 +11,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// noFollow has no Windows equivalent in the os package's flag set; symlink
+// creation there requires privilege by default, so the open flags are unchanged.
+const noFollow = 0
+
 type winMapping struct {
 	addr   uintptr
 	handle windows.Handle

@@ -25,12 +25,19 @@ const grpcShutdownTimeout = 5 * time.Second
 // cover protobuf framing/metadata around the request body.
 const grpcEnvelopeHeadroom = 1 << 20 // 1 MiB
 
+// grpcMaxConcurrentStreams bounds concurrent in-flight RPCs per connection.
+// Unbounded (the default) means one misbehaving client can open thousands of
+// simultaneous Evaluate calls, each holding a full request body plus an
+// evaluator goroutine — the memory the surfaces carefully bound on their side
+// would then be unbounded on this one. 64 comfortably exceeds the slot counts
+// the shm transport uses while keeping the worst case bounded.
+const grpcMaxConcurrentStreams = 64
+
 type grpcServer struct {
 	pb.UnimplementedS1Server
 	eval  Evaluator
 	token string
 	gs    *grpc.Server
-	ln    net.Listener
 }
 
 func serveGRPC(cfg config.GRPCConfig, maxBody int64, e Evaluator) (Server, error) {
@@ -45,9 +52,19 @@ func serveGRPC(cfg config.GRPCConfig, maxBody int64, e Evaluator) (Server, error
 	if err != nil {
 		return nil, fmt.Errorf("grpc: listen: %w", err)
 	}
-	srv := &grpcServer{eval: e, token: os.Getenv(cfg.AuthTokenEnv), ln: ln}
+	if network == "unix" {
+		// Requests carry prompt content, so the socket must not be reachable by
+		// every local account. The token is optional and TLS is not used over a
+		// UDS, making the filesystem mode the actual access control here.
+		if err := os.Chmod(address, 0o600); err != nil {
+			ln.Close()
+			return nil, fmt.Errorf("grpc: chmod socket: %w", err)
+		}
+	}
+	srv := &grpcServer{eval: e, token: os.Getenv(cfg.AuthTokenEnv)}
 	var opts []grpc.ServerOption
 	opts = append(opts, grpc.UnaryInterceptor(srv.authInterceptor))
+	opts = append(opts, grpc.MaxConcurrentStreams(grpcMaxConcurrentStreams))
 	// Align the receive limit with the body the surfaces accept (plus framing),
 	// so switching from shm to gRPC does not silently 502 large-but-valid
 	// requests at the gRPC default (4 MiB).

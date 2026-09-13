@@ -168,12 +168,26 @@ sequenceDiagram
 ## 6. Certificate pinning — the known hard case
 
 Some clients **pin** their upstream certificate and reject our MITM leaf — the
-single biggest risk to coverage. S0 detects the rejected leaf and applies the
-configured pinned-host policy (Phase 1 default: **fail-closed → block**, so
-unmonitored egress cannot slip through; configurable to allow-with-warning). This
-is precisely why MITM is a scoped last resort: wherever a client can be captured
-cert-free (browser extension or MCP redirect — both pre-send), that surface is
-preferred and we never rely on MITM'ing a pinned client.
+single biggest risk to coverage.
+
+**What happens today (Phase 1):** there is **no pinned-host detection and no
+pinned-host policy setting**. A pinned client fails the client↔proxy TLS handshake
+against our leaf, so the request is never produced and nothing reaches the
+provider through S0 — fail-closed by construction rather than by decision. Two
+honest caveats an operator must know:
+
+- The failure is **not surfaced**: a rejected handshake dies inside the TLS layer
+  before any request exists, so `pfcapture` logs nothing and the user sees only
+  their app's own network error. This is the one place S0 is effectively silent,
+  and closing it (a handshake-failure counter per host) is listed under future
+  work, not implemented.
+- Coverage loss is silent too: an app that pins and then *retries outside* the
+  proxy (or never honored the proxy setting) egresses unmonitored. S0 cannot see
+  what never reaches it.
+
+This is precisely why MITM is a scoped last resort: wherever a client can be
+captured cert-free (browser extension or MCP redirect — both pre-send), that
+surface is preferred and we never rely on MITM'ing a pinned client.
 
 ---
 
@@ -181,12 +195,22 @@ preferred and we never rely on MITM'ing a pinned client.
 
 MITM does two TLS handshakes per intercepted connection (client↔proxy and
 proxy↔upstream). To amortize that, the upstream transport pools keep-alive
-connections and should enable TLS session resumption and HTTP/2. Two Go footguns:
-upstream resumption is off unless `ClientSessionCache` is set, and a custom
-`TLSClientConfig` silently disables HTTP/2 unless `ForceAttemptHTTP2=true`. Pool
-size is bounded modestly (`MaxIdleConnsPerHost` in the single digits, an
-`IdleConnTimeout` to reap idle sockets) — with h2 multiplexing few connections are
-needed, and the working host set is tiny by §3.
+connections. What `proxy.New` actually sets on `p.Tr`:
+
+| Setting | Value | Why |
+|---|---|---|
+| `MaxIdleConnsPerHost` | 10 | the working host set is tiny (§3), so a small pool covers it |
+| `MaxIdleConns` | 100 | global ceiling; reaps with the timeout below |
+| `IdleConnTimeout` | 90 s | releases idle sockets on a laptop that goes quiet |
+| `DialContext` timeout / `KeepAlive` | `upstream_dial_timeout` / 30 s | bounded connection setup |
+| `TLSHandshakeTimeout`, `ResponseHeaderTimeout` | configurable | bound the two blocking phases |
+| overall request timeout | **deliberately none** | a total timeout truncates long SSE streams |
+| `ForceAttemptHTTP2` | **false** | keeps request bodies simple/replayable on the rewrite path |
+| `TLSClientConfig` | unset (Go defaults) | so no `ClientSessionCache`: **upstream TLS session resumption is off** |
+
+The last two are conscious trade-offs, not oversights — they cost a handshake and
+some multiplexing in exchange for a simpler rewrite path. Enabling h2 and a
+session cache is future tuning work; both are benchmark-driven, not architectural.
 
 ---
 
@@ -195,10 +219,14 @@ needed, and the working host set is tiny by §3.
 - Enabled by `capture.mitm` (default on); `cmd/pfcapture` calls `ca.Load` then
   `proxy.New` on `capture.mitm.listen` (default `127.0.0.1:8080`, validated as
   loopback). `capture.mitm.ca_dir` overrides the `-ca-dir` default.
+- `capture.mitm` shares `gateway.max_body_bytes`, `gateway.max_conns` and
+  `gateway.max_inflight` with the other HTTP surfaces; the in-flight limiter is one
+  instance shared process-wide, so all three surfaces together cannot buffer more
+  than `max_inflight` bodies.
 - Fail-closed matrix: 413 over-limit body · 502 unreadable body · 400 unparseable
   body · 502 `Evaluate` error · 502 empty/failed REDACT · 502 unknown action · 502
-  recovered panic · pinned host → configured policy (default block). Nothing
-  reaches the provider on any of these.
+  recovered panic · 503 over `max_inflight` · pinned host → client-side handshake
+  failure (§6). Nothing reaches the provider on any of these.
 
 See [core-architecture.md](core-architecture.md) §3–§6 for the shared pipeline and
 fail-closed matrix.

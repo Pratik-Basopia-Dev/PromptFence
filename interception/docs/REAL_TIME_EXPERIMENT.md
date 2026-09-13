@@ -60,13 +60,19 @@ All four surfaces ask the **same** stub engine. Its rules, in precedence order
 
 ### Reading the result server-side
 
-Every check appears in the `pfcapture` log regardless of surface:
+Every check appears in the `pfcapture` log, but the message differs per surface
+family — grep for `action` rather than for one message:
 
-```
-msg":"check completed" target":"openai" action":"block" size":97 duration":5
-```
+| Surface | Log line |
+|---|---|
+| browser, mcp (via `checksvc`) | `msg":"check completed" id":… target":"openai" action":"block" size":97 duration":5` |
+| gateway | `msg":"gateway: verdict" request_id":… target":"openai" action":"block"` |
+| mitm | `msg":"proxy: verdict" request_id":… host":… action":"block"` |
 
-`action` is the verdict; `duration` is milliseconds for the whole S0↔S1 round-trip.
+`action` is the verdict. `duration` (checksvc only) is the whole S0↔S1 round-trip.
+Refusals log their own reason instead — `body exceeds limit`, `normalize failed`,
+`verdict unavailable`, `too many requests in flight`. No line ever carries prompt
+bytes.
 
 ---
 

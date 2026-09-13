@@ -14,6 +14,18 @@ gateway:
   upstream: "http://127.0.0.1:11434"  # real AI endpoint (e.g. Ollama / OpenAI-compatible)
   max_body_bytes: 8388608             # 8 MiB; larger requests fail closed
 
+  # Resource bounds. These are shared by EVERY HTTP capture surface (gateway,
+  # checksvc ingest, mitm), not just the gateway listener.
+  #   max_conns    bounds accepted connections per listener (fds + goroutines).
+  #   max_inflight bounds how many request bodies may be buffered AT ONCE, across
+  #                all surfaces together (one shared limiter). This — not
+  #                max_conns — is what caps resident request memory:
+  #                worst case ≈ max_inflight × max_body_bytes (16 × 8 MiB = 128 MiB).
+  #                Over the limit a request waits 2s, then is refused 503
+  #                (fail-closed; nothing is forwarded uninspected). 0 = unlimited.
+  max_conns: 1024
+  max_inflight: 16
+
   # HTTP server / upstream client tuning (milliseconds). The upstream client
   # deliberately has no total timeout so streamed responses are not truncated;
   # it bounds connection setup instead.

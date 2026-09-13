@@ -23,8 +23,8 @@ import (
 
 // CA holds a persisted root CA and an in-memory leaf-cert cache.
 type CA struct {
-	root  tls.Certificate        // root key+cert with parsed Leaf
-	mu    sync.RWMutex            // guards cache
+	root  tls.Certificate             // root key+cert with parsed Leaf
+	mu    sync.RWMutex                // guards cache
 	cache map[string]*tls.Certificate // leaf certs by normalized host
 }
 
@@ -67,7 +67,8 @@ func Load(dir string) (*CA, error) {
 	var root tls.Certificate
 	var err error
 
-	if certErr == nil && keyErr == nil {
+	switch {
+	case certErr == nil && keyErr == nil:
 		// Both files exist; refuse to trust a signing key any other local user
 		// can read before loading it.
 		if err := enforceKeyPerms(keyPath); err != nil {
@@ -87,7 +88,26 @@ func Load(dir string) (*CA, error) {
 		if err != nil {
 			return nil, fmt.Errorf("parse loaded CA cert: %w", err)
 		}
-	} else {
+		if err := validateRoot(root.Leaf, certPath); err != nil {
+			return nil, err
+		}
+
+	case certErr == nil || keyErr == nil:
+		// Exactly one half of the keypair is present. Falling through to
+		// generation here would OVERWRITE the surviving half: if the cert is the
+		// survivor, the CA the user installed in their OS/browser trust store is
+		// silently replaced, and every MITM'd request then fails an opaque TLS
+		// verification until they notice and re-trust. Refuse and say which file
+		// is missing so the operator decides.
+		missing, present := keyPath, certPath
+		if certErr != nil {
+			missing, present = certPath, keyPath
+		}
+		return nil, fmt.Errorf("CA store is incomplete: %s exists but %s is missing; "+
+			"restore it, or delete %s to generate a new CA (which must then be re-trusted)",
+			present, missing, present)
+
+	default:
 		// Generate new CA
 		root, err = generateRootCA()
 		if err != nil {
@@ -107,6 +127,29 @@ func Load(dir string) (*CA, error) {
 		root:  root,
 		cache: make(map[string]*tls.Certificate),
 	}, nil
+}
+
+// validateRoot checks that a loaded certificate can actually act as our signing
+// root. Without these checks a truncated, swapped, or expired file loads
+// successfully and every failure surfaces later as an unexplained TLS error in
+// the user's AI client, with no hint that the CA store is the cause.
+func validateRoot(leaf *x509.Certificate, certPath string) error {
+	if !leaf.IsCA {
+		return fmt.Errorf("CA cert %s is not a CA certificate (basicConstraints CA=false)", certPath)
+	}
+	if leaf.KeyUsage != 0 && leaf.KeyUsage&x509.KeyUsageCertSign == 0 {
+		return fmt.Errorf("CA cert %s cannot sign certificates (keyUsage lacks certSign)", certPath)
+	}
+	now := time.Now()
+	if now.After(leaf.NotAfter) {
+		return fmt.Errorf("CA cert %s expired on %s; delete it and the key to generate a new CA (which must then be re-trusted)",
+			certPath, leaf.NotAfter.Format(time.RFC3339))
+	}
+	if now.Before(leaf.NotBefore) {
+		return fmt.Errorf("CA cert %s is not valid until %s (check the system clock)",
+			certPath, leaf.NotBefore.Format(time.RFC3339))
+	}
+	return nil
 }
 
 // generateRootCA creates a new ECDSA P-256 root CA certificate.
@@ -232,7 +275,7 @@ func (c *CA) LeafFor(host string) (*tls.Certificate, error) {
 
 	// Double-checked locking: read lock first
 	c.mu.RLock()
-	if cert, ok := c.cache[normalized]; ok {
+	if cert, ok := c.cache[normalized]; ok && leafUsable(cert) {
 		c.mu.RUnlock()
 		return cert, nil
 	}
@@ -243,7 +286,7 @@ func (c *CA) LeafFor(host string) (*tls.Certificate, error) {
 	defer c.mu.Unlock()
 
 	// Check again (another goroutine may have created it)
-	if cert, ok := c.cache[normalized]; ok {
+	if cert, ok := c.cache[normalized]; ok && leafUsable(cert) {
 		return cert, nil
 	}
 
@@ -255,6 +298,26 @@ func (c *CA) LeafFor(host string) (*tls.Certificate, error) {
 
 	c.cache[normalized] = cert
 	return cert, nil
+}
+
+// leafRenewBefore is how long before a cached leaf's NotAfter it is treated as
+// stale and re-minted. It only needs to exceed the longest a handshake plus the
+// connection it protects can plausibly live.
+const leafRenewBefore = time.Hour
+
+// leafUsable reports whether a cached leaf is still safely inside its validity
+// window. The cache is keyed by host with no expiry, and this process is meant
+// to run for months on an endpoint: without this check a leaf minted at first
+// launch is served unchanged past its NotAfter, and every AI client on the
+// machine starts failing TLS verification with no obvious cause. Re-minting is
+// cheap (one P-256 keygen) and happens at most once per host per validity
+// period.
+func leafUsable(cert *tls.Certificate) bool {
+	if cert == nil || cert.Leaf == nil {
+		return false
+	}
+	now := time.Now()
+	return now.After(cert.Leaf.NotBefore) && now.Before(cert.Leaf.NotAfter.Add(-leafRenewBefore))
 }
 
 // normalizeHost strips the port and lowercases the host.
@@ -282,15 +345,25 @@ func (c *CA) mintLeaf(host string) (*tls.Certificate, error) {
 	}
 
 	now := time.Now()
+	// ~397 days (CA/B max), but never outliving the root that signs it: a leaf
+	// valid past its issuer's NotAfter fails verification the moment the root
+	// expires, and caching such a leaf would keep serving it.
+	notAfter := now.AddDate(0, 0, 397)
+	if c.root.Leaf != nil && c.root.Leaf.NotAfter.Before(notAfter) {
+		notAfter = c.root.Leaf.NotAfter
+	}
 	template := x509.Certificate{
 		SerialNumber: serial,
 		Subject: pkix.Name{
 			CommonName: host,
 		},
 		NotBefore:   now.Add(-5 * time.Minute), // clock skew
-		NotAfter:    now.AddDate(0, 0, 397),    // ~397 days (CA/B max)
+		NotAfter:    notAfter,
 		KeyUsage:    x509.KeyUsageDigitalSignature,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		// Emit basicConstraints with CA=false rather than omitting the extension:
+		// verifiers that require it on a server cert otherwise reject the leaf.
+		BasicConstraintsValid: true,
 	}
 
 	// Add SAN: DNS or IP
