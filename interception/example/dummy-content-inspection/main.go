@@ -1,6 +1,8 @@
-// Command s1 hosts the throwaway stub engine behind the configured S0<->S1
-// transport (shared_memory or grpc), so the gateway can reach it across a real
-// process boundary. It replaces nothing in S0's decision logic.
+// Command dummy-content-inspection hosts the throwaway stub engine (the "dummy"
+// S1) behind the configured S0<->S1 transport (shared_memory or grpc), so the
+// capture host can reach it across a real process boundary. It is an EXAMPLE
+// stand-in — a crude fixed rule set — and replaces nothing in S0's decision
+// logic; the real detection engine (S1) lives elsewhere.
 package main
 
 import (

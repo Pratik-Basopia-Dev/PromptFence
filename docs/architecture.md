@@ -182,7 +182,7 @@ flowchart TB
 ### Why Vectorscan is the deterministic engine (benchmarked)
 
 We benchmarked Vectorscan against Go stdlib `regexp` on this machine, identical patterns and
-corpora ([_bench/](../interception/_bench/)):
+corpora:
 
 | | Vectorscan | Go `regexp` (seq) |
 |---|---|---|
@@ -638,7 +638,7 @@ live** — that is where async-UX, chunking, parallelism, and quantization go.
 1. **Text Extraction (S2):** confirm xberg/Kreuzberg C++ wrapping + license/version pin; OCR
    engine choice (image-heavy docs are another async case).
 2. **GLiNER2-PII:** verify weight license; build + test the C++ decode glue; benchmark on the
-   target CPU class (mirror [_bench/](../interception/_bench/)).
+   target CPU class (mirror the Vectorscan-vs-`regexp` benchmark methodology used for S3).
 3. **Kingfisher subset:** identify + FFI-wrap/port only the needed rules + detection code;
    pin commit; document exactly what was taken.
 4. **Vectorscan:** use the BSD-3 5.4 fork (not closed Hyperscan 5.5+); cache the compiled DB.
@@ -648,11 +648,3 @@ live** — that is where async-UX, chunking, parallelism, and quantization go.
    `large_payload_threshold_bytes`.
 7. **Control plane detail:** policy authoring, dashboard, billing schemas (this doc focuses on
    the data plane + rule-pack channel).
-
----
-
-## 16. Benchmark artifacts
-
-- [_bench/gen.py](../interception/_bench/gen.py) — identical pattern sets + corpora generator
-- [_bench/hs_bench.cpp](../interception/_bench/hs_bench.cpp) — Vectorscan block-mode harness
-- [_bench/bench.go](../interception/_bench/bench.go) — Go `regexp` harness (seq + alt modes)

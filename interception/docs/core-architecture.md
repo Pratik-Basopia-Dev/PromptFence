@@ -179,7 +179,8 @@ func Notice(v model.Verdict) string
 
 ## 4. Verdict transport (S0 ↔ S1)
 
-S1 runs in a **separate process** (`cmd/s1`). S0 reaches it through one seam —
+S1 runs in a **separate process** (in Phase 1 the throwaway stub host
+`example/dummy-content-inspection`). S0 reaches it through one seam —
 `transport.Client.Evaluate(ctx, ir) (model.Verdict, error)` — which is exactly the
 `gateway.Verdicter` interface. The concrete carrier is config-driven
 (`transport.mode`):
@@ -262,8 +263,8 @@ S1 transport client:
   enabled surfaces. **Zero enabled surfaces is an error.**
 
 ```
-# Terminal 1 — the S1 host (stub engine)
-go run ./cmd/s1 -config promptfence.yaml
+# Terminal 1 — the S1 host (throwaway stub engine; see example/)
+go run ./example/dummy-content-inspection -config promptfence.yaml
 # Terminal 2 — the capture host (starts only the enabled surfaces)
 go run ./cmd/pfcapture -config promptfence.yaml
 ```

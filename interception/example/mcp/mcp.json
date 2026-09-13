@@ -1,0 +1,21 @@
+{
+  "// note": "Example MCP client config. The PromptFence wrapper is launched INSTEAD of the real server; the real server command is passed as its arguments (everything after index.js). Use absolute paths. Adjust the index.js path and the wrapped server for your machine.",
+
+  "mcpServers": {
+    "filesystem-guarded": {
+      "command": "node",
+      "args": [
+        "/home/ns-pbasopia/PromptFence/interception/clients/mcp-proxy/index.js",
+        "npx",
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "/home/ns-pbasopia/projects"
+      ],
+      "env": {
+        "PROMPTFENCE_INGEST_URL": "http://127.0.0.1:8788/v1/promptfence/check",
+        "PROMPTFENCE_TIMEOUT_MS": "3000",
+        "PROMPTFENCE_DEBUG": "0"
+      }
+    }
+  }
+}

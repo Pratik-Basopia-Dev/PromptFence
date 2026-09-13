@@ -38,7 +38,7 @@ interception/    S0 — Interception & Enforcement (Go), the implemented data-pl
 
 **S0** and a throwaway **S1** stub exist in code today; S0↔S1 communicate over a configurable
 transport (`shared_memory` default, or `grpc` local/remote). The stub engine runs in a
-separate process (`interception/cmd/s1`) so the whole S0↔S1 data path can be exercised
+separate process (`interception/example/dummy-content-inspection`) so the whole S0↔S1 data path can be exercised
 end-to-end. S2–S4 are described in [docs/architecture.md](docs/architecture.md).
 
 ## Quick start (S0)
@@ -46,7 +46,7 @@ end-to-end. S2–S4 are described in [docs/architecture.md](docs/architecture.md
 ```sh
 cd interception
 go test ./...                        # run the full suite
-go run ./cmd/s1 -config promptfence.yaml   # start the stub S1 engine host
+go run ./example/dummy-content-inspection -config promptfence.yaml   # start the stub S1 engine host
 go run ./cmd/pfcapture -config promptfence.yaml  # start the enabled capture surfaces
 ```
 
