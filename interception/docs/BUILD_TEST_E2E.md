@@ -45,11 +45,13 @@ Go prints `(cached)` and reuses previous results for unchanged packages:
 go test -count=1 ./...
 ```
 
-JavaScript surface tests (run from each surface directory):
+JavaScript surface tests. `node --test` discovers `*.test.js` in the directory
+it runs from, so `cd` into each surface (the subshells below leave you back in
+`interception/`):
 
 ```sh
-node --test surfaces/browser-ext
-node --test surfaces/mcp-proxy
+(cd surfaces/browser-ext && node --test)
+(cd surfaces/mcp-proxy && node --test)
 ```
 
 ## End-to-End Testing
