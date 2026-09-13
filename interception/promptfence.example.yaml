@@ -6,8 +6,7 @@
 #
 # The unified capture host (cmd/pfcapture) reads this same file. It starts only
 # the capture surfaces enabled under `capture:` below, all bound to loopback,
-# each running the same verdict pipeline (ALLOW/WARN/REDACT/BLOCK). The
-# standalone MITM host (cmd/pfproxy) also reuses this file unchanged. See
+# each running the same verdict pipeline (ALLOW/WARN/REDACT/BLOCK). See
 # docs/mitm.md and ../docs/architecture.md §3.
 
 gateway:

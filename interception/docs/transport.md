@@ -178,9 +178,9 @@ go run ./cmd/s1 -config promptfence.yaml \
 the structural `gateway.Verdicter` interface — the gateway never imports `transport`,
 keeping the dependency one-directional.
 
-**Demo:** [`cmd/demo/`](../cmd/demo/) spawns `cmd/s1` as a child process, writes a temp
-config with `mode: shared_memory`, and drives the four actions (ALLOW/WARN/REDACT/BLOCK)
-across the real process boundary.
+**End-to-end:** run the S1 host (`cmd/s1`) and the capture host (`cmd/pfcapture`) as
+two processes over `mode: shared_memory` and drive the four actions
+(ALLOW/WARN/REDACT/BLOCK) across the real process boundary.
 
 ---
 

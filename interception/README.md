@@ -37,11 +37,8 @@ optional TLS/mTLS). See [Transports](#transports) and [docs/transport.md](docs/t
 | [transport/](transport/) | S0↔S1 transport layer: `shared_memory` (mmap arena + UDS) and `grpc` (UDS/TCP + TLS/mTLS). |
 | [internal/logger/](internal/logger/) | The single, common logging module (Zap + Lumberjack). See its [README](internal/logger/README.md). |
 | [cmd/s1/](cmd/s1/) | The S1 host process — serves `engine.Stub` over the configured transport. |
-| [cmd/demo/](cmd/demo/) | Two-process demo: spawns `cmd/s1`, drives the four actions across the transport boundary. |
 | [cmd/pfcapture/](cmd/pfcapture/) | **Unified capture host**: starts only the surfaces enabled in `capture.*` (base-URL gateway, shared cert-free ingest, scoped MITM), all loopback. |
-| [cmd/pfproxy/](cmd/pfproxy/) | Standalone MITM-surface host + optional ingest endpoint; capture via `HTTP(S)_PROXY`. |
-| [cmd/pfshim/](cmd/pfshim/) | CLI shim: injects proxy + CA-trust env vars, then `exec`s the wrapped command. |
-| [clients/](../clients/) | Cert-free client artifacts: [browser-ext](../clients/browser-ext/) and [mcp-proxy](../clients/mcp-proxy/) — all post to the ingest endpoint. |
+| [clients/](clients/) | Cert-free client artifacts: [browser-ext](clients/browser-ext/) and [mcp-proxy](clients/mcp-proxy/) — all post to the ingest endpoint. |
 
 ## Build, test, run
 
@@ -51,27 +48,16 @@ go vet ./...            # static checks
 go test ./...           # unit + fuzz + security tests
 ```
 
-### The demo — two-process end-to-end
+### Running S1 and the capture host
 
-The demo spawns `cmd/s1` as a child process over the `shared_memory` transport and drives
-the four actions (ALLOW / WARN / REDACT / BLOCK) across the real S0↔S1 boundary:
-
-```sh
-go run ./cmd/demo
-```
-
-It stands up a fake upstream, writes a temporary config, spawns the S1 host, builds the
-gateway with the transport client, and prints what the upstream actually received — proving
-REDACT scrubs the wire and BLOCK never contacts the upstream.
-
-### Running S1 and the gateway separately
+S0 and S1 run as two processes over the `shared_memory` transport (default) or `grpc`:
 
 ```sh
-# Terminal 1 — the S1 host
+# Terminal 1 — the S1 host (stub engine)
 go run ./cmd/s1 -config promptfence.yaml
 
-# Terminal 2 — a gateway (or the demo)
-go run ./cmd/demo
+# Terminal 2 — the capture host (starts only the surfaces enabled in capture.*)
+go run ./cmd/pfcapture -config promptfence.yaml
 ```
 
 `cmd/s1` accepts standard logging flags (`-log-level`, `-log-file`, `-log-format`,
@@ -90,8 +76,8 @@ contract. `cmd/pfcapture` starts only the enabled ones. Three are
 
 | Surface | Config key | Mechanism | CA? |
 |---|---|---|---|
-| **Web AI** (browser) | `capture.browser.enabled` | [browser extension](../clients/browser-ext/) → ingest endpoint | No |
-| **MCP clients** | `capture.mcp.enabled` | [`mcp.json` redirect](../clients/mcp-proxy/) → ingest endpoint | No |
+| **Web AI** (browser) | `capture.browser.enabled` | [browser extension](clients/browser-ext/) → ingest endpoint | No |
+| **MCP clients** | `capture.mcp.enabled` | [`mcp.json` redirect](clients/mcp-proxy/) → ingest endpoint | No |
 | **Local model servers / config-URL apps** | `capture.base_url.enabled` | base-URL redirect → reverse-proxy `gateway` (`gateway.listen`) | No |
 | **Native chat apps (no other capture path)** | `capture.mitm.enabled` | scoped HTTPS MITM (`mitm/proxy`) + MDM-pushed CA | **Yes** |
 
@@ -103,12 +89,11 @@ by its config toggle and fails closed on an unknown/omitted source.
 
 - **base-URL** — point a local runtime (Ollama, LM Studio) or a config-URL app
   at the gateway port; the gateway is a reverse proxy that enforces inline.
-- **MITM** — `cmd/pfproxy` (or `cmd/pfcapture`'s mitm surface) runs an
-  `elazarl/goproxy` forward proxy that decrypts TLS **only for known providers**
-  and tunnels everything else opaquely. Point a client with
-  `HTTPS_PROXY=http://127.0.0.1:8080` after trusting the local CA
-  (`go run ./cmd/pfproxy -print-ca`). `cmd/pfshim -- <command>` injects the
-  proxy + CA-trust env vars for any proxy-aware CLI tool.
+- **MITM** — `cmd/pfcapture`'s mitm surface runs an `elazarl/goproxy` forward
+  proxy that decrypts TLS **only for known providers** and tunnels everything
+  else opaquely. Point a client with `HTTPS_PROXY=http://127.0.0.1:8080` after
+  trusting the local CA (`go run ./cmd/pfcapture -print-ca` prints its path; MDM
+  pushes both the proxy setting and the CA in production).
 
 All hosts reuse the same `promptfence.yaml`. See
 [docs/interception-enforcement-design.md](docs/interception-enforcement-design.md)
@@ -142,7 +127,7 @@ and the fail-closed matrix.
 - [docs/pure-core-normalizer-enforcer-design.md](docs/pure-core-normalizer-enforcer-design.md) — the pure core: data model + normalizer + enforcer.
 - [docs/gateway.md](docs/gateway.md) — the I/O shell: gateway request lifecycle, config, fail-closed matrix.
 - [docs/transport.md](docs/transport.md) — S0↔S1 transport: `shared_memory` + `grpc` protocol, config, fail-closed.
-- [docs/mitm.md](docs/mitm.md) — the MITM surface: local CA trust model, MITM proxy, CLI shim; usage + security.
+- [docs/mitm.md](docs/mitm.md) — the MITM surface: local CA trust model, MITM proxy; usage + security.
 
 **Reference:**
 

@@ -44,8 +44,9 @@ end-to-end. S2–S4 are described in [docs/architecture.md](docs/architecture.md
 
 ```sh
 cd interception
-go test ./...           # run the full suite
-go run ./cmd/demo       # watch one request travel capture → verdict → enforce → forward
+go test ./...                        # run the full suite
+go run ./cmd/s1 -config promptfence.yaml   # start the stub S1 engine host
+go run ./cmd/pfcapture -config promptfence.yaml  # start the enabled capture surfaces
 ```
 
 See **[interception/README.md](interception/README.md)** for the package map,

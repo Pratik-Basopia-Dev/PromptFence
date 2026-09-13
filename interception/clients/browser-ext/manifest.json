@@ -17,20 +17,28 @@
     "type": "module"
   },
 
-  "// content_scripts": "One entry covering every supported web-AI surface. document_idle keeps us out of the critical render path; we hook submit affordances after the app has mounted.",
+  "// content_scripts": "Two entries per surface. inpage.js runs in the page's MAIN world so it can wrap the page's own fetch (the real prompt-send request); content.js runs in the isolated world so it can reach chrome.* (the loopback service worker) and render the banner. Both at document_start so the fetch wrapper is installed before the site's bundle captures a fetch reference.",
   "content_scripts": [
     {
       "matches": [
         "https://chatgpt.com/*",
         "https://chat.openai.com/*",
-        "https://claude.ai/*",
-        "https://gemini.google.com/*",
-        "https://copilot.microsoft.com/*",
-        "https://www.perplexity.ai/*",
-        "https://perplexity.ai/*"
+        "https://claude.ai/*"
+      ],
+      "js": ["inpage.js"],
+      "world": "MAIN",
+      "run_at": "document_start",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://chatgpt.com/*",
+        "https://chat.openai.com/*",
+        "https://claude.ai/*"
       ],
       "js": ["content.js"],
-      "run_at": "document_idle",
+      "world": "ISOLATED",
+      "run_at": "document_start",
       "all_frames": false
     }
   ],

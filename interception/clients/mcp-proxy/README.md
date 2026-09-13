@@ -67,7 +67,7 @@ arguments. See `mcp.json.example`:
     "filesystem-guarded": {
       "command": "node",
       "args": [
-        "/home/ns-pbasopia/PromptFence/clients/mcp-proxy/index.js",
+        "/home/ns-pbasopia/PromptFence/interception/clients/mcp-proxy/index.js",
         "npx", "-y", "@modelcontextprotocol/server-filesystem",
         "/home/ns-pbasopia/projects"
       ],

@@ -281,7 +281,7 @@ func dialS1(tc config.TransportConfig, log *logger.Logger, stop <-chan os.Signal
 }
 
 // defaultCADir returns the OS-appropriate default CA storage directory, matching
-// pfproxy so a CA trusted for one host works for the other.
+// mitm/ca's default so a CA trusted once stays valid across restarts.
 func defaultCADir() string {
 	if configDir, err := os.UserConfigDir(); err == nil && configDir != "" {
 		return filepath.Join(configDir, "promptfence", "ca")

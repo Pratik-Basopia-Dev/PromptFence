@@ -1,4 +1,4 @@
-# The MITM surface — local CA, MITM proxy, CLI shim
+# The MITM surface — local CA and MITM proxy
 
 S0 captures AI-bound traffic across **four surfaces** (see
 [interception-enforcement-design.md](interception-enforcement-design.md) §4 and
@@ -21,9 +21,8 @@ token, or secret content).
 
 | Component | Package | Source tag | Role |
 |-----------|---------|------------|------|
-| HTTPS MITM proxy | [`mitm/proxy`](../mitm/proxy/) + [`cmd/pfproxy`](../cmd/pfproxy/) | `SourceProxy` | Standard `HTTP(S)_PROXY`; decrypts TLS for known providers |
+| HTTPS MITM proxy | [`mitm/proxy`](../mitm/proxy/) (hosted by [`cmd/pfcapture`](../cmd/pfcapture/)) | `SourceProxy` | Standard `HTTP(S)_PROXY`; decrypts TLS for known providers |
 | Local root CA | [`mitm/ca`](../mitm/ca/) | — | Mints per-host leaf certs; MDM-pushed in production |
-| CLI shim | [`cmd/pfshim`](../cmd/pfshim/) | *(sets env only)* | Injects proxy + CA env vars, then `exec`s the child |
 
 > **The three cert-free surfaces (browser, MCP, base-URL) are documented
 > elsewhere** — they never touch a CA. The browser/MCP surfaces share the
@@ -62,7 +61,7 @@ a certificate the client trusts for e.g. `api.openai.com`. `mitm/ca` generates a
 Print the cert path without starting anything:
 
 ```sh
-go run ./cmd/pfproxy -print-ca
+go run ./cmd/pfcapture -print-ca
 # -> /home/you/.config/promptfence/ca/ca-cert.pem
 ```
 
@@ -71,9 +70,10 @@ Install it where your clients look for trust roots:
 - **System store** — Linux: copy to `/usr/local/share/ca-certificates/` +
   `update-ca-certificates`. macOS: `security add-trusted-cert`. Windows:
   `certutil -addstore -user Root ca-cert.pem` (or the Certificates MMC).
-- **Per-tool env** — the CLI shim sets these for the child process
-  automatically (see §3): `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`,
-  `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`.
+- **Per-tool env** — set these for a single tool without touching the system
+  store: `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `SSL_CERT_FILE`,
+  `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`. In production MDM pushes both the proxy
+  setting and the CA together.
 
 > **Note — the replace-style CA env vars fail closed for non-provider HTTPS.**
 > `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, and `CURL_CA_BUNDLE` *replace* the
@@ -87,27 +87,29 @@ Install it where your clients look for trust roots:
 
 ---
 
-## 2. HTTPS MITM proxy ([`cmd/pfproxy`](../cmd/pfproxy/))
+## 2. HTTPS MITM proxy ([`mitm/proxy`](../mitm/proxy/))
 
-`pfproxy` runs an [`elazarl/goproxy`](https://github.com/elazarl/goproxy) forward
-proxy wired to the verdict pipeline, plus the optional shared ingest endpoint (§4).
+When `capture.mitm.enabled` is set, [`cmd/pfcapture`](../cmd/pfcapture/) starts
+the [`elazarl/goproxy`](https://github.com/elazarl/goproxy) forward proxy wired
+to the verdict pipeline, alongside whatever other surfaces `capture.*` enables.
 
 ```sh
 # Terminal 1 — the S1 host
 go run ./cmd/s1 -config promptfence.yaml
 
-# Terminal 2 — the proxy (starts in any order; it retries the S1 dial)
-go run ./cmd/pfproxy -config promptfence.yaml
+# Terminal 2 — the capture host (starts in any order; it retries the S1 dial)
+go run ./cmd/pfcapture -config promptfence.yaml
 
 # Terminal 3 — a client, trusting the CA and pointed at the proxy
 export HTTPS_PROXY=http://127.0.0.1:8080
 curl https://api.openai.com/v1/chat/completions -d @prompt.json
 ```
 
-**Flags:** `-config` (reuses `promptfence.yaml`, no new schema), `-listen`
-(default `127.0.0.1:8080`, loopback-enforced), `-ca-dir`, `-check-listen`
-(default `127.0.0.1:8788`; empty disables checksvc), `-print-ca`, and the
-standard `-log-*` flags.
+**Flags:** `-config` (reuses `promptfence.yaml`, no new schema), `-ca-dir`,
+`-print-ca`, and the standard `-log-*` flags. Listen addresses are config-driven:
+the MITM proxy binds `capture.mitm.listen` (default `127.0.0.1:8080`,
+loopback-enforced) and the shared ingest endpoint binds `capture.ingest_listen`
+(default `127.0.0.1:8788`).
 
 **Selective decryption — a deliberate privacy choice.** On `CONNECT`, the proxy
 MITM-decrypts **only known provider hosts** (`normalize.DetectTarget(host) !=
@@ -133,36 +135,28 @@ the upstream client bounds connection *setup* only, not total duration.
 
 ---
 
-## 3. CLI shim ([`cmd/pfshim`](../cmd/pfshim/))
+## 3. Pointing a client at the proxy
 
-`pfshim` is an environment injector for tools that honor `HTTP(S)_PROXY`
-(curl, git, node, python-requests, most SDKs). It sets the proxy and CA-trust
-variables, then **replaces itself** with the target command so there is no
-extra process, pipe, or latency in the data path.
+Any tool that honors `HTTP(S)_PROXY` (curl, git, node, python-requests, most
+SDKs) routes through the MITM surface once it (a) trusts the CA (§1) and
+(b) points at the proxy:
 
 ```sh
-# Route a tool's AI traffic through a running pfproxy:
-go run ./cmd/pfshim -- curl https://api.openai.com/v1/chat/completions -d @prompt.json
-go run ./cmd/pfshim -proxy 127.0.0.1:8080 -ca-cert ~/.config/promptfence/ca/ca-cert.pem -- python app.py
+export HTTPS_PROXY=http://127.0.0.1:8080
+export NODE_EXTRA_CA_CERTS=~/.config/promptfence/ca/ca-cert.pem   # per-tool trust, additive
+curl https://api.openai.com/v1/chat/completions -d @prompt.json
 ```
 
-**Flags** (before the `--`): `-proxy` (default `127.0.0.1:8080`), `-ca-cert`
-(path to trust; when set, the CA env vars in §1 are exported), `-no-proxy`
-(merged with any existing `NO_PROXY`). Everything after `--` is the child
-command and its arguments, run verbatim.
+In production, **MDM pushes both settings together** — the proxy configuration
+and the CA into the system trust store — so managed machines are covered without
+per-tool setup. Selective decryption (§2) means a machine-wide proxy setting is
+safe: only known provider hosts are decrypted; everything else tunnels opaquely.
 
-> **Note — NO_PROXY cannot silently disable interception.** After merging the
-> inherited `NO_PROXY` with `-no-proxy`, the shim **strips** any `*` and any
-> entry that resolves to a known provider host (`normalize.DetectTarget != Unknown`)
-> from the final value it hands the child, printing one line to stderr when it
-> does. A pre-existing `NO_PROXY=api.openai.com` (or `*`) therefore cannot make
-> the child bypass the proxy for exactly the hosts S0 must inspect.
-
-**Cross-platform exec:** on Unix the shim uses `syscall.Exec` (the child *becomes*
-the shim's PID — signals and exit codes are the child's directly). On Windows,
-where `exec` semantics differ, it launches the child as a subprocess, relays
-signals, and propagates the exit code. The shim never inspects or logs the
-child's traffic — that is the proxy's job.
+> **Note — a `NO_PROXY` covering a provider host disables interception for it.**
+> If you set a machine-wide proxy, audit any inherited `NO_PROXY`: an entry like
+> `api.openai.com` (or `*`) lets a tool bypass the proxy for exactly the hosts S0
+> must inspect. MDM-managed proxy config should not include provider hosts in
+> `NO_PROXY`.
 
 ---
 
@@ -171,7 +165,7 @@ child's traffic — that is the proxy's job.
 The two cert-free client-side surfaces — **browser** and **MCP** —
 never terminate TLS. Instead of transparent interception they perform an
 **explicit pre-send check** against one shared loopback ingest endpoint that
-`cmd/pfproxy` can co-host (`-check-listen`) and that `cmd/pfcapture` runs when any
+`cmd/pfcapture` runs (`capture.ingest_listen`) when any
 of those surfaces is enabled. `checksvc` exposes one endpoint:
 
 ```
@@ -193,8 +187,8 @@ from `X-PromptFence-Source`, **gates each surface by its `capture.*` toggle**, a
 **fails closed** (403 block) on a missing, unknown, or disabled source.
 
 The cert-free client artifacts that post here live under
-[`clients/`](../../clients/): the [browser extension](../../clients/browser-ext/)
-(`X-PromptFence-Source: browser`) and the [MCP proxy](../../clients/mcp-proxy/)
+[`clients/`](../clients/): the [browser extension](../clients/browser-ext/)
+(`X-PromptFence-Source: browser`) and the [MCP proxy](../clients/mcp-proxy/)
 (`mcp`). Each fails closed
 to BLOCK on any network error, timeout, or malformed response, and never logs
 prompt text — only the action and reason. Redaction spans are applied over the
@@ -205,8 +199,9 @@ characters are handled correctly.
 
 ## Security summary
 
-- **Loopback-only listeners.** Both `-listen` and `-check-listen` are rejected
-  at startup unless they resolve to `127.0.0.0/8`, `::1`, or `localhost`.
+- **Loopback-only listeners.** Both `capture.mitm.listen` and
+  `capture.ingest_listen` are rejected at startup unless they resolve to
+  `127.0.0.0/8`, `::1`, or `localhost`.
 - **Fail-closed everywhere.** No verdict, a malformed body, an over-limit body,
   a redact verdict with no spans, or an unknown action all refuse the request;
   nothing reaches the provider on an error.

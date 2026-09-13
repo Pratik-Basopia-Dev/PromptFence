@@ -21,6 +21,10 @@ const INGEST_URL = "http://127.0.0.1:8788/v1/promptfence/check";
 const SOURCE = "browser"; // X-PromptFence-Source value for this surface.
 const REQUEST_TIMEOUT_MS = 3000;
 
+// Replacement text substituted for each detected sensitive span on a redact
+// verdict. The model receives this instead of the original secret.
+const REDACTION_PLACEHOLDER = "[REDACTED]";
+
 // A synthetic block verdict used on every failure path. Kept as a factory so
 // callers get a fresh object (no shared-mutable-state surprises).
 function failClosed(reason) {
@@ -106,7 +110,68 @@ async function checkPrompt(promptText, host) {
     return failClosed(`PromptFence returned HTTP ${resp.status}`);
   }
 
-  return await safeParseVerdict(resp);
+  const verdict = await safeParseVerdict(resp);
+
+  // For a redact verdict, turn the server's byte spans (which index into the
+  // exact `body` we posted) into the redacted PROMPT TEXT the caller should
+  // send onward. We apply the spans to that same body, then parse the prompt
+  // back out. If anything about the spans is inconsistent (would break the
+  // JSON, out-of-range offset), we fail closed rather than forward the secret.
+  if (verdict.action === "redact") {
+    const redactedText = redactPromptFromBody(body, verdict.redactions);
+    if (redactedText === null) {
+      return failClosed("PromptFence could not apply redaction safely");
+    }
+    verdict.redactedText = redactedText;
+  }
+
+  return verdict;
+}
+
+/**
+ * Applies redaction spans to the request body string and extracts the redacted
+ * user prompt. `body` is the exact JSON we POSTed (so the server's offsets line
+ * up with it). Returns the redacted prompt string, or null if the result is not
+ * safe to use (fail closed).
+ */
+function redactPromptFromBody(body, spans) {
+  if (!Array.isArray(spans) || spans.length === 0) return null;
+
+  // Validate every span lies within the body before touching anything.
+  for (const s of spans) {
+    if (
+      !s ||
+      typeof s.offset !== "number" ||
+      typeof s.len !== "number" ||
+      s.offset < 0 ||
+      s.len <= 0 ||
+      s.offset + s.len > body.length
+    ) {
+      return null;
+    }
+  }
+
+  // Apply spans right-to-left so earlier offsets stay valid as we splice.
+  const ordered = [...spans].sort((a, b) => b.offset - a.offset);
+  let out = body;
+  for (const s of ordered) {
+    out = out.slice(0, s.offset) + REDACTION_PLACEHOLDER + out.slice(s.offset + s.len);
+  }
+
+  // The result must still be the well-formed body we built, with the secret
+  // replaced inside the user message content.
+  let parsed;
+  try {
+    parsed = JSON.parse(out);
+  } catch (_e) {
+    return null;
+  }
+  const content =
+    parsed &&
+    Array.isArray(parsed.messages) &&
+    parsed.messages[0] &&
+    parsed.messages[0].content;
+  return typeof content === "string" ? content : null;
 }
 
 /**

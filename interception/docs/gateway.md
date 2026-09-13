@@ -32,7 +32,6 @@ enforce/     pure functions producing bytes: RewriteBody (REDACT), BlockResponse
 config/      loads + validates promptfence.yaml (gateway settings only)
 engine/      throwaway stub S1 (fixed rule set) so S0 runs end-to-end
 gateway/     loopback reverse proxy: capture → normalize → Evaluate → enforce → forward
-cmd/demo/    self-contained end-to-end demo of the whole request path in one process
 ```
 
 ### The seam
@@ -90,15 +89,15 @@ be loopback, so S0 never exposes the capture port off-device.
 ## 6. Testing
 
 Unit + fuzz + security tests across all packages. Highlights: normalizer fuzzing,
-OOB-span rejection in `enforce`, and the `cmd/demo` end-to-end run proving REDACT
+OOB-span rejection in `enforce`, and end-to-end tests proving REDACT
 scrubs the wire and BLOCK never reaches the upstream.
 
 ## 7. Out of scope for this package
 
 The `gateway` package is only the **base-URL surface** (the reverse proxy a client
 is pointed at explicitly). The other capture surfaces live in sibling packages and
-reuse the same verdict core: the scoped MITM proxy + CA in [`mitm/`](../mitm/)
-(hosted by [`cmd/pfproxy`](../cmd/pfproxy/)), and the cert-free browser/MCP
+reuse the same verdict core: the scoped MITM proxy + CA in [`mitm/`](../mitm/),
+and the cert-free browser/MCP
 ingest in [`checksvc`](../checksvc/). The unified host
 [`cmd/pfcapture`](../cmd/pfcapture/) starts whichever surfaces `capture.*` enables.
 Still genuinely deferred: a document / streaming tier, attachment byte transfer to
