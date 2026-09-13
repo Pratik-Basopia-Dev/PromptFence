@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -535,6 +537,58 @@ func TestRunStopsBeforeS1(t *testing.T) {
 func TestDefaultCADir(t *testing.T) {
 	if defaultCADir() == "" {
 		t.Fatal("defaultCADir returned empty path")
+	}
+}
+
+// TestDefaultCADirFallback forces os.UserConfigDir to fail (no XDG_CONFIG_HOME
+// and no HOME) and confirms defaultCADir falls back to a relative path rather
+// than returning empty.
+func TestDefaultCADirFallback(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("HOME", "")
+	got := defaultCADir()
+	want := filepath.Join(".", "promptfence", "ca")
+	if got != want {
+		t.Errorf("defaultCADir() = %q, want fallback %q", got, want)
+	}
+}
+
+// --- pfmain (entry point) ----------------------------------------------------
+
+// TestPfmainPrintCA confirms -print-ca prints the CA path to stdout and exits 0
+// without binding any socket or requiring an S1.
+func TestPfmainPrintCA(t *testing.T) {
+	caDir := t.TempDir()
+	var out, errOut bytes.Buffer
+	code := pfmain([]string{"-print-ca", "-ca-dir", caDir}, &out, &errOut)
+	if code != 0 {
+		t.Fatalf("pfmain(-print-ca) = %d, want 0; stderr=%q", code, errOut.String())
+	}
+	got := strings.TrimSpace(out.String())
+	if !strings.HasPrefix(got, caDir) || !strings.HasSuffix(got, "ca-cert.pem") {
+		t.Errorf("printed CA path = %q, want under %q ending in ca-cert.pem", got, caDir)
+	}
+}
+
+// TestPfmainFlagParseError confirms an unknown flag yields exit code 2.
+func TestPfmainFlagParseError(t *testing.T) {
+	code := pfmain([]string{"-nope"}, io.Discard, io.Discard)
+	if code != 2 {
+		t.Errorf("pfmain(bad flag) = %d, want 2", code)
+	}
+}
+
+// TestPfmainRunError confirms a config load failure yields exit code 1 and an
+// error line on stderr.
+func TestPfmainRunError(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "nope.yaml")
+	var errOut bytes.Buffer
+	code := pfmain([]string{"-config", missing}, io.Discard, &errOut)
+	if code != 1 {
+		t.Fatalf("pfmain(missing config) = %d, want 1", code)
+	}
+	if !strings.Contains(errOut.String(), "pfcapture:") {
+		t.Errorf("stderr = %q, want a pfcapture: error line", errOut.String())
 	}
 }
 

@@ -2,7 +2,7 @@
 # MCP example: drive the PromptFence stdio wrapper directly (no MCP client) and
 # watch it block a tools/call whose argument carries a confidential marker.
 #
-# Prereqs (see ../README.md): the dummy engine and cmd/pfcapture are running
+# Prereqs (see ../../docs/core-architecture.md §5): the dummy engine and cmd/pfcapture are running
 # against promptfence.yaml, with capture.mcp enabled (ingest on 127.0.0.1:8788).
 set -euo pipefail
 

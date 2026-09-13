@@ -3,7 +3,7 @@
 # proxy on 127.0.0.1:8080 and show PromptFence decrypting a known provider host
 # and enforcing a verdict inline.
 #
-# Prereqs (see ../README.md): the dummy engine and cmd/pfcapture are running
+# Prereqs (see ../../docs/core-architecture.md §5): the dummy engine and cmd/pfcapture are running
 # against promptfence.yaml, with capture.mitm enabled.
 set -euo pipefail
 

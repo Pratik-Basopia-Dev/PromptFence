@@ -2,7 +2,7 @@
 # Gateway (base-URL redirect) example: send a prompt through the reverse proxy
 # on 127.0.0.1:8787 and show PromptFence enforcing a verdict inline.
 #
-# Prereqs (see ../README.md): the dummy engine and cmd/pfcapture are running
+# Prereqs (see ../../docs/core-architecture.md §5): the dummy engine and cmd/pfcapture are running
 # against promptfence.yaml, with capture.base_url enabled.
 set -euo pipefail
 

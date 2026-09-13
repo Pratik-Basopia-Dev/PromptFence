@@ -8,6 +8,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"syscall"
@@ -19,25 +20,36 @@ import (
 	"go.uber.org/zap"
 )
 
-func main() {
-	cfgPath := flag.String("config", "promptfence.yaml", "path to promptfence.yaml")
+func main() { os.Exit(s1main(os.Args[1:], os.Stderr)) }
+
+// s1main is the real entry point, split from main() for testability: it parses
+// its argv with a local FlagSet and returns an exit code (0 ok, 1 run error, 2
+// flag-parse error) rather than calling os.Exit itself.
+func s1main(argv []string, stderr io.Writer) int {
+	fs := flag.NewFlagSet("dummy-content-inspection", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath := fs.String("config", "promptfence.yaml", "path to promptfence.yaml")
 	logCfg := logger.DefaultConfig()
-	flag.StringVar(&logCfg.Level, "log-level", logCfg.Level, "log level: debug|info|warn|error")
-	flag.StringVar(&logCfg.FilePath, "log-file", logCfg.FilePath, "log file path (empty = stderr)")
-	format := flag.String("log-format", "json", "log format: json|console")
-	flag.IntVar(&logCfg.MaxSizeMB, "log-max-size-mb", logCfg.MaxSizeMB, "rotate at size (MB)")
-	flag.IntVar(&logCfg.MaxBackups, "log-max-backups", logCfg.MaxBackups, "rotated files to keep")
-	flag.IntVar(&logCfg.MaxAgeDays, "log-max-age-days", logCfg.MaxAgeDays, "days to keep rotated files")
-	flag.BoolVar(&logCfg.Compress, "log-compress", logCfg.Compress, "gzip rotated files")
-	flag.Parse()
+	fs.StringVar(&logCfg.Level, "log-level", logCfg.Level, "log level: debug|info|warn|error")
+	fs.StringVar(&logCfg.FilePath, "log-file", logCfg.FilePath, "log file path (empty = stderr)")
+	format := fs.String("log-format", "json", "log format: json|console")
+	fs.IntVar(&logCfg.MaxSizeMB, "log-max-size-mb", logCfg.MaxSizeMB, "rotate at size (MB)")
+	fs.IntVar(&logCfg.MaxBackups, "log-max-backups", logCfg.MaxBackups, "rotated files to keep")
+	fs.IntVar(&logCfg.MaxAgeDays, "log-max-age-days", logCfg.MaxAgeDays, "days to keep rotated files")
+	fs.BoolVar(&logCfg.Compress, "log-compress", logCfg.Compress, "gzip rotated files")
+	if err := fs.Parse(argv); err != nil {
+		return 2
+	}
 	logCfg.Development = (*format == "console")
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(stop)
 	if err := run(*cfgPath, logCfg, stop); err != nil {
-		fmt.Fprintln(os.Stderr, "s1:", err)
-		os.Exit(1)
+		fmt.Fprintln(stderr, "s1:", err)
+		return 1
 	}
+	return 0
 }
 
 func run(cfgPath string, logCfg logger.Config, stop <-chan os.Signal) error {

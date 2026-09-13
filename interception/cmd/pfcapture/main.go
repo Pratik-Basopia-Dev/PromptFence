@@ -42,40 +42,52 @@ var errStopped = errors.New("stopped before s1 became reachable")
 // so the two processes can start in any order. A var so tests can shrink it.
 var s1ConnectBudget = 30 * time.Second
 
-func main() {
-	cfgPath := flag.String("config", "promptfence.yaml", "path to promptfence.yaml")
-	caDir := flag.String("ca-dir", defaultCADir(), "CA storage directory (MITM surface)")
-	printCA := flag.Bool("print-ca", false, "print CA cert path and exit")
+func main() { os.Exit(pfmain(os.Args[1:], os.Stdout, os.Stderr)) }
+
+// pfmain is the real entry point, split from main() for testability: it takes
+// its argv and output streams explicitly and returns a process exit code (0 ok,
+// 1 run error, 2 flag-parse error) instead of calling os.Exit itself. It uses a
+// local FlagSet so it can be invoked repeatedly from tests without global state.
+func pfmain(argv []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("pfcapture", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath := fs.String("config", "promptfence.yaml", "path to promptfence.yaml")
+	caDir := fs.String("ca-dir", defaultCADir(), "CA storage directory (MITM surface)")
+	printCA := fs.Bool("print-ca", false, "print CA cert path and exit")
 	logCfg := logger.DefaultConfig()
-	flag.StringVar(&logCfg.Level, "log-level", logCfg.Level, "log level: debug|info|warn|error")
-	flag.StringVar(&logCfg.FilePath, "log-file", logCfg.FilePath, "log file path (empty = stderr)")
-	format := flag.String("log-format", "json", "log format: json|console")
-	flag.IntVar(&logCfg.MaxSizeMB, "log-max-size-mb", logCfg.MaxSizeMB, "rotate at size (MB)")
-	flag.IntVar(&logCfg.MaxBackups, "log-max-backups", logCfg.MaxBackups, "rotated files to keep")
-	flag.IntVar(&logCfg.MaxAgeDays, "log-max-age-days", logCfg.MaxAgeDays, "days to keep rotated files")
-	flag.BoolVar(&logCfg.Compress, "log-compress", logCfg.Compress, "gzip rotated files")
-	flag.Parse()
+	fs.StringVar(&logCfg.Level, "log-level", logCfg.Level, "log level: debug|info|warn|error")
+	fs.StringVar(&logCfg.FilePath, "log-file", logCfg.FilePath, "log file path (empty = stderr)")
+	format := fs.String("log-format", "json", "log format: json|console")
+	fs.IntVar(&logCfg.MaxSizeMB, "log-max-size-mb", logCfg.MaxSizeMB, "rotate at size (MB)")
+	fs.IntVar(&logCfg.MaxBackups, "log-max-backups", logCfg.MaxBackups, "rotated files to keep")
+	fs.IntVar(&logCfg.MaxAgeDays, "log-max-age-days", logCfg.MaxAgeDays, "days to keep rotated files")
+	fs.BoolVar(&logCfg.Compress, "log-compress", logCfg.Compress, "gzip rotated files")
+	if err := fs.Parse(argv); err != nil {
+		return 2
+	}
 	logCfg.Development = (*format == "console")
 
 	if *printCA {
-		fmt.Println(ca.CertPath(*caDir))
-		return
+		fmt.Fprintln(stdout, ca.CertPath(*caDir))
+		return 0
 	}
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(stop)
 
 	args := runArgs{
 		cfgPath: *cfgPath,
 		caDir:   *caDir,
 		logCfg:  logCfg,
 		stop:    stop,
-		stderr:  os.Stderr,
+		stderr:  stderr,
 	}
 	if err := run(args); err != nil {
-		fmt.Fprintln(os.Stderr, "pfcapture:", err)
-		os.Exit(1)
+		fmt.Fprintln(stderr, "pfcapture:", err)
+		return 1
 	}
+	return 0
 }
 
 // runArgs groups run() parameters for testability.
