@@ -25,10 +25,10 @@ import (
 
 	"github.com/promptfence/s0/checksvc"
 	"github.com/promptfence/s0/config"
-	"github.com/promptfence/s0/gateway"
+	"github.com/promptfence/s0/surfaces/gateway"
 	"github.com/promptfence/s0/internal/logger"
-	"github.com/promptfence/s0/mitm/ca"
-	"github.com/promptfence/s0/mitm/proxy"
+	"github.com/promptfence/s0/surfaces/mitm/ca"
+	"github.com/promptfence/s0/surfaces/mitm/proxy"
 	"github.com/promptfence/s0/model"
 	"github.com/promptfence/s0/transport"
 	"go.uber.org/zap"

@@ -26,7 +26,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/promptfence/s0/enforce"
 	"github.com/promptfence/s0/internal/logger"
-	"github.com/promptfence/s0/mitm/ca"
+	"github.com/promptfence/s0/surfaces/mitm/ca"
 	"github.com/promptfence/s0/model"
 	"github.com/promptfence/s0/normalize"
 	"github.com/promptfence/s0/transport"

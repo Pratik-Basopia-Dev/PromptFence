@@ -11,7 +11,7 @@ each gated JSON-RPC request against S1 through the shared ingest endpoint and
 enforces the verdict before the line reaches the downstream server. No TLS, no CA:
 the proxy reads the JSON-RPC stream where it is already plaintext.
 
-Client artifacts live under [../clients/mcp-proxy/](../clients/mcp-proxy/).
+Client artifacts live under [../surfaces/mcp-proxy/](../surfaces/mcp-proxy/).
 
 ---
 

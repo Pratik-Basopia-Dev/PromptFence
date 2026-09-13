@@ -108,7 +108,7 @@ flowchart TB
 > | **Web AI** (ChatGPT, Claude.ai, Gemini, Copilot, Perplexity, any site) | Browser extension → cert-free ingest endpoint (`checksvc`) | `capture.browser.enabled` | on | No |
 > | **MCP clients** (Claude Desktop, Cursor, …) | `mcp.json` stdio redirect → cert-free ingest | `capture.mcp.enabled` | on | No |
 > | **Local model servers** (Ollama, LM Studio) + config-URL apps | Base-URL redirect → reverse-proxy gateway (`gateway`) | `capture.base_url.enabled` | on | No |
-> | **Native chat apps** (ChatGPT / Claude desktop, and similar) | Scoped HTTPS MITM (`mitm/proxy` + local CA in `mitm/ca`) + MDM-pushed CA | `capture.mitm.enabled` | on | **Yes** |
+> | **Native chat apps** (ChatGPT / Claude desktop, and similar) | Scoped HTTPS MITM (`surfaces/mitm/proxy` + local CA in `surfaces/mitm/ca`) + MDM-pushed CA | `capture.mitm.enabled` | on | **Yes** |
 >
 > The certificate-free surfaces (browser and MCP) POST plaintext to a single
 > shared loopback **ingest endpoint** (`checksvc`, `capture.ingest_listen`) and
@@ -116,7 +116,7 @@ flowchart TB
 > `X-PromptFence-Source` header and is gated per-surface. The base-URL surface
 > reuses the reverse-proxy gateway; the MITM surface decrypts only known
 > provider hosts and tunnels all other TLS opaquely. Client artifacts live under
-> [interception/clients/](../interception/clients/). See
+> [interception/surfaces/](../interception/surfaces/). See
 > [interception/docs/core-architecture.md](../interception/docs/core-architecture.md)
 > and [interception/docs/native-chat-apps-interception.md](../interception/docs/native-chat-apps-interception.md).
 

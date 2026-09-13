@@ -10,7 +10,7 @@ endpoint, and enforces the verdict client-side. No TLS is terminated and no CA i
 trusted: the extension reads the prompt where it is already plaintext — in the
 `fetch` the page is about to make.
 
-Client artifacts live under [../clients/browser-ext/](../clients/browser-ext/).
+Client artifacts live under [../surfaces/browser-ext/](../surfaces/browser-ext/).
 
 ---
 

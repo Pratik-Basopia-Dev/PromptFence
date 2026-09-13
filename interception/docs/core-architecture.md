@@ -54,7 +54,7 @@ all loopback, and all converge on one verdict pipeline (§3). Three are
 | **Web AI** (browser) | `capture.browser` | `browser` | Browser extension → ingest endpoint | client-side | No |
 | **MCP clients** | `capture.mcp` | `mcp` | `mcp.json` stdio redirect → ingest endpoint | client-side | No |
 | **Local models / config-URL apps** | `capture.base_url` | `local_gateway` | Base-URL redirect → reverse-proxy `gateway` | server-side | No |
-| **Native chat apps** | `capture.mitm` | `proxy` | Scoped HTTPS MITM (`mitm/proxy`) + MDM-pushed CA | server-side | **Yes** |
+| **Native chat apps** | `capture.mitm` | `proxy` | Scoped HTTPS MITM (`surfaces/mitm/proxy`) + MDM-pushed CA | server-side | **Yes** |
 
 **Certificate-free is a hard rule, not a preference:** use a cert-free surface
 whenever the target exposes one (browser, MCP redirect, or a configurable base
@@ -89,7 +89,7 @@ flowchart LR
     end
     subgraph IP["In-path surfaces (enforce server-side)"]
         GW["gateway (base_url)"]
-        MI["mitm/proxy (native apps)"]
+        MI["surfaces/mitm/proxy (native apps)"]
     end
 
     BR -->|POST + X-PromptFence-Source: browser| CS["checksvc\n:8788 ingest\n(verdict-only)"]

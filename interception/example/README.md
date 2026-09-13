@@ -3,7 +3,7 @@
 Runnable, end-to-end examples for each of the four capture surfaces, all driven
 against the same throwaway engine so you can watch ALLOW / WARN / REDACT / BLOCK
 happen on real traffic. Nothing here duplicates the product code — each surface
-example points at the real client (`../clients/…`) or the real listener in
+example points at the real client (`../surfaces/…`) or the real listener in
 `cmd/pfcapture`.
 
 ## The two processes every example needs

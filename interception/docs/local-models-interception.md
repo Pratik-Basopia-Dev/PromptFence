@@ -12,7 +12,7 @@ lowest-overhead capture path of all. The gateway inspects the request inline,
 enforces the verdict, and forwards to the real endpoint itself (server-side
 enforcement).
 
-Implemented in the [`gateway/`](../gateway/) package.
+Implemented in the [`surfaces/gateway/`](../surfaces/gateway/) package.
 
 ---
 

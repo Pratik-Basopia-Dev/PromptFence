@@ -7,7 +7,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-WRAPPER="${SCRIPT_DIR}/../../clients/mcp-proxy/index.js"
+WRAPPER="${SCRIPT_DIR}/../../surfaces/mcp-proxy/index.js"
 
 # A tools/call whose arguments contain "CONFIDENTIAL" -> the dummy engine BLOCKs.
 # `cat` stands in as an inert downstream server; a blocked request never reaches

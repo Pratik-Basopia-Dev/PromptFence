@@ -68,7 +68,7 @@ arguments. See the runnable example at
     "filesystem-guarded": {
       "command": "node",
       "args": [
-        "/home/ns-pbasopia/PromptFence/interception/clients/mcp-proxy/index.js",
+        "/home/ns-pbasopia/PromptFence/interception/surfaces/mcp-proxy/index.js",
         "npx", "-y", "@modelcontextprotocol/server-filesystem",
         "/home/ns-pbasopia/projects"
       ],

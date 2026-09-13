@@ -12,12 +12,12 @@ trusts, minted by a **local root CA**. It decrypts **only known providers** and
 tunnels every other TLS connection opaquely, then enforces the verdict inline and
 forwards upstream itself (server-side enforcement).
 
-Implemented in [`mitm/proxy/`](../mitm/proxy/) (the goproxy handler) and
-[`mitm/ca/`](../mitm/ca/) (the CA + leaf minting).
+Implemented in [`surfaces/mitm/proxy/`](../surfaces/mitm/proxy/) (the goproxy handler) and
+[`surfaces/mitm/ca/`](../surfaces/mitm/ca/) (the CA + leaf minting).
 
 ---
 
-## 1. The local root CA (`mitm/ca`)
+## 1. The local root CA (`surfaces/mitm/ca`)
 
 `ca.Load(dir)` reloads an existing CA or generates one on first run:
 
@@ -131,8 +131,8 @@ with `X-PromptFence-Blocked: 1`.
 ```mermaid
 sequenceDiagram
     participant AP as Native app (HTTPS_PROXY set)
-    participant PX as mitm/proxy :8080
-    participant CA as mitm/ca
+    participant PX as surfaces/mitm/proxy :8080
+    participant CA as surfaces/mitm/ca
     participant NORM as normalize
     participant S1 as S1 (via S0 transport)
     participant UP as Provider (api.openai.com …)

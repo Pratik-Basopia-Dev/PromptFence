@@ -5,7 +5,7 @@
 [`../../docs/mcp-interception.md`](../../docs/mcp-interception.md)
 
 The MCP client launches the PromptFence stdio wrapper
-([`../../clients/mcp-proxy/`](../../clients/mcp-proxy/)) **in place of** a real
+([`../../surfaces/mcp-proxy/`](../../surfaces/mcp-proxy/)) **in place of** a real
 MCP server. The wrapper spawns the real server as a child, inspects outbound
 `tools/call` / `prompts/get` content against the ingest endpoint, and returns a
 JSON-RPC error on a block verdict.
@@ -36,4 +36,4 @@ wrapper. Expected output — a JSON-RPC error, and the request is never forwarde
 Drop [`mcp.json`](mcp.json) into your client's config (adjust the absolute path
 to `index.js` and the wrapped server command), then restart the client. It
 launches the wrapper instead of the server; every `tools/call` is gated. See the
-wrapper's own [README](../../clients/mcp-proxy/README.md) for the full contract.
+wrapper's own [README](../../surfaces/mcp-proxy/README.md) for the full contract.
