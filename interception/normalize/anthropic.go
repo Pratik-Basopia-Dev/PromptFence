@@ -31,7 +31,14 @@ func parseAnthropic(c *spanCollector) error {
 	if _, dt, _, err := jsonparser.Get(body, "messages"); err != nil || dt != jsonparser.Array {
 		return errBadBody("anthropic", "missing messages array")
 	}
-	_, _ = jsonparser.ArrayEach(body, func(msg []byte, dt jsonparser.ValueType, _ int, _ error) {
+	// scanErr captures any per-element parse error surfaced by ArrayEach so a
+	// malformed element cannot silently truncate the scan (fail-closed).
+	var scanErr error
+	_, aeErr := jsonparser.ArrayEach(body, func(msg []byte, dt jsonparser.ValueType, _ int, cbErr error) {
+		if cbErr != nil {
+			scanErr = cbErr
+			return
+		}
 		if dt != jsonparser.Object {
 			return
 		}
@@ -43,13 +50,26 @@ func parseAnthropic(c *spanCollector) error {
 		case jsonparser.String:
 			c.addText(content)
 		case jsonparser.Array:
-			_, _ = jsonparser.ArrayEach(content, func(block []byte, bdt jsonparser.ValueType, _ int, _ error) {
+			_, innerErr := jsonparser.ArrayEach(content, func(block []byte, bdt jsonparser.ValueType, _ int, bErr error) {
+				if bErr != nil {
+					scanErr = bErr
+					return
+				}
 				if bdt == jsonparser.Object {
 					anthropicBlock(c, block)
 				}
 			})
+			if innerErr != nil {
+				scanErr = innerErr
+			}
 		}
 	}, "messages")
+	if aeErr != nil {
+		return errBadBody("anthropic", "malformed messages array")
+	}
+	if scanErr != nil {
+		return errBadBody("anthropic", "malformed message element")
+	}
 	return nil
 }
 

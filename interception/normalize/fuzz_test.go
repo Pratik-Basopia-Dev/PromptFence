@@ -14,6 +14,11 @@ func FuzzNormalize(f *testing.F) {
 	f.Add([]byte(`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,YWJj"}}]}]}`))
 	f.Add([]byte(`{`))
 	f.Add([]byte(``))
+	// Parser-differential corpus (B1): duplicate keys and trailing garbage must
+	// fail closed rather than scan a subset of what a backend would send.
+	f.Add([]byte(`{"messages":[{"role":"user","content":"a"}],"messages":[{"role":"user","content":"b"}]}`))
+	f.Add([]byte(`{"messages":[{"role":"user","content":"a","content":"b"}]}`))
+	f.Add([]byte(`{"messages":[{"role":"user","content":"hi"}]}{}`))
 
 	check := func(t *testing.T, ir model.InterceptRequest) {
 		for _, s := range ir.PromptSpans {

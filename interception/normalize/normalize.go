@@ -4,7 +4,10 @@
 package normalize
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"unsafe"
 
@@ -119,13 +122,26 @@ func Normalize(id string, src model.Source, target model.Target, host, path stri
 	c := &spanCollector{ir: &ir}
 
 	switch target {
-	case model.TargetAnthropic:
-		if err := parseAnthropic(c); err != nil {
-			return model.InterceptRequest{}, err
+	case model.TargetAnthropic, model.TargetOpenAI:
+		// SECURITY (parser-differential defense): before span-scanning a
+		// known-provider body with jsonparser (which is lenient and takes the
+		// FIRST match for a key), reject anything a real provider backend could
+		// interpret differently from us. jsonparser would scan the first
+		// `messages` array while a last-wins backend sends a second one — the
+		// bytes we inspect would not be the bytes that leave. strictJSON fails
+		// closed on invalid JSON and on any duplicate object key, closing that
+		// differential. The caller treats the error as a block.
+		if err := strictJSON(body); err != nil {
+			return model.InterceptRequest{}, errBadBody(string(target), err.Error())
 		}
-	case model.TargetOpenAI:
-		if err := parseOpenAI(c); err != nil {
-			return model.InterceptRequest{}, err
+		var perr error
+		if target == model.TargetAnthropic {
+			perr = parseAnthropic(c)
+		} else {
+			perr = parseOpenAI(c)
+		}
+		if perr != nil {
+			return model.InterceptRequest{}, perr
 		}
 	default:
 		// Unknown target: leave opaque. S1/policy decides what to do.
@@ -140,4 +156,77 @@ func Normalize(id string, src model.Source, target model.Target, host, path stri
 // errBadBody is the single error type parsers return for unparseable input.
 func errBadBody(provider, why string) error {
 	return fmt.Errorf("normalize: %s: %s", provider, why)
+}
+
+// strictJSON rejects any body that a lenient scanner (jsonparser) and a strict
+// last-wins provider backend could interpret differently. It fails closed on:
+//   - invalid JSON (trailing garbage, truncation, bad syntax), and
+//   - a duplicate key within ANY object — the classic parser-differential
+//     bypass, where we scan the first occurrence and the backend keeps the last.
+//
+// It walks the full token stream once with encoding/json's decoder. This costs
+// one extra pass over the body, which is acceptable: this runs only for
+// known-provider bodies we are about to inspect as a security boundary.
+func strictJSON(body []byte) error {
+	// json.Valid rejects trailing data after the top-level value, which the
+	// token walk below does not observe on its own.
+	if !json.Valid(body) {
+		return fmt.Errorf("invalid JSON body")
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+
+	// One frame per open container. keys != nil means the frame is an object;
+	// expectKey tracks whether the next string token is a key (vs a value).
+	type frame struct {
+		keys      map[string]struct{}
+		expectKey bool
+	}
+	var stack []*frame
+
+	// afterValue flips the enclosing object back to expecting a key once a
+	// complete value (scalar or nested container) has been consumed.
+	afterValue := func() {
+		if n := len(stack); n > 0 && stack[n-1].keys != nil {
+			stack[n-1].expectKey = true
+		}
+	}
+
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if d, ok := tok.(json.Delim); ok {
+			switch d {
+			case '{':
+				stack = append(stack, &frame{keys: map[string]struct{}{}, expectKey: true})
+			case '[':
+				stack = append(stack, &frame{})
+			case '}', ']':
+				stack = stack[:len(stack)-1]
+				afterValue()
+			}
+			continue
+		}
+		// A scalar or string token. If it names a key in the current object,
+		// check it for duplication; otherwise it is a value.
+		if n := len(stack); n > 0 {
+			f := stack[n-1]
+			if f.keys != nil && f.expectKey {
+				key, _ := tok.(string)
+				if _, dup := f.keys[key]; dup {
+					return fmt.Errorf("duplicate key %q", key)
+				}
+				f.keys[key] = struct{}{}
+				f.expectKey = false
+				continue
+			}
+		}
+		afterValue()
+	}
+	return nil
 }

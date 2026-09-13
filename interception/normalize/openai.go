@@ -20,7 +20,14 @@ func parseOpenAI(c *spanCollector) error {
 	if _, dt, _, err := jsonparser.Get(body, "messages"); err != nil || dt != jsonparser.Array {
 		return errBadBody("openai", "missing messages array")
 	}
-	_, _ = jsonparser.ArrayEach(body, func(msg []byte, dt jsonparser.ValueType, _ int, _ error) {
+	// scanErr captures any per-element parse error surfaced by ArrayEach so a
+	// malformed element cannot silently truncate the scan (fail-closed).
+	var scanErr error
+	_, aeErr := jsonparser.ArrayEach(body, func(msg []byte, dt jsonparser.ValueType, _ int, cbErr error) {
+		if cbErr != nil {
+			scanErr = cbErr
+			return
+		}
 		if dt != jsonparser.Object {
 			return
 		}
@@ -32,14 +39,27 @@ func parseOpenAI(c *spanCollector) error {
 		case jsonparser.String:
 			c.addText(content) // raw inner bytes, aliased to body
 		case jsonparser.Array:
-			_, _ = jsonparser.ArrayEach(content, func(part []byte, pdt jsonparser.ValueType, _ int, _ error) {
+			_, innerErr := jsonparser.ArrayEach(content, func(part []byte, pdt jsonparser.ValueType, _ int, pErr error) {
+				if pErr != nil {
+					scanErr = pErr
+					return
+				}
 				if pdt != jsonparser.Object {
 					return
 				}
 				openAIPart(c, part)
 			})
+			if innerErr != nil {
+				scanErr = innerErr
+			}
 		}
 	}, "messages")
+	if aeErr != nil {
+		return errBadBody("openai", "malformed messages array")
+	}
+	if scanErr != nil {
+		return errBadBody("openai", "malformed message element")
+	}
 	return nil
 }
 
