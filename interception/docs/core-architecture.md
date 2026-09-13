@@ -82,6 +82,7 @@ capture → normalize.Normalize(...) → transport.Client.Evaluate(...) → enfo
 ```
 
 ```mermaid
+%%{init: {'theme':'base','themeVariables':{'darkMode':true,'primaryColor':'#2d2d2d','primaryBorderColor':'#ff6b6b','primaryTextColor':'#ff6b6b','lineColor':'#ff6b6b','textColor':'#ff6b6b','clusterBkg':'#252525','clusterBorder':'#ff6b6b','edgeLabelBackground':'#1e1e1e','nodeBorder':'#ff6b6b'}}}%%
 flowchart LR
     subgraph CF["Cert-free surfaces (enforce client-side)"]
         BR["Browser extension"]
@@ -204,6 +205,7 @@ matrix are inline below; see the `transport/` package for the implementation.
 ### 4.1 Overall request sequence
 
 ```mermaid
+%%{init: {'theme':'base','themeVariables':{'darkMode':true,'primaryColor':'#2d2d2d','primaryBorderColor':'#ff6b6b','primaryTextColor':'#ff6b6b','lineColor':'#ff6b6b','textColor':'#ff6b6b','actorBkg':'#2d2d2d','actorBorder':'#ff6b6b','actorTextColor':'#ff6b6b','signalColor':'#ff6b6b','signalTextColor':'#ff6b6b','labelBoxBkgColor':'#2d2d2d','labelBoxBorderColor':'#ff6b6b','labelTextColor':'#ff6b6b','loopTextColor':'#ff6b6b','noteBkgColor':'#3a2d2d','noteTextColor':'#ffd0d0','noteBorderColor':'#ff6b6b','activationBkgColor':'#3a2d2d','activationBorderColor':'#ff6b6b'}}}%%
 sequenceDiagram
     participant C as AI client (any surface)
     participant S0 as S0 capture surface
