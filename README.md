@@ -23,7 +23,8 @@ interception/    S0 — Interception & Enforcement (Go), the implemented data-pl
   whole system: service map (S0–S4), the two-stage detection design, worked examples,
   transport, rule-pack lifecycle, technology choices, and open items.
 - **[interception/](interception/)** — the S0 service, the only component implemented so
-  far. See **[interception/README.md](interception/README.md)** to build and run it.
+  far. See **[interception/docs/core-architecture.md](interception/docs/core-architecture.md)**
+  to build, run, and understand it.
 
 ## Service map (at a glance)
 
@@ -49,5 +50,10 @@ go run ./cmd/s1 -config promptfence.yaml   # start the stub S1 engine host
 go run ./cmd/pfcapture -config promptfence.yaml  # start the enabled capture surfaces
 ```
 
-See **[interception/README.md](interception/README.md)** for the package map,
-configuration, and the component documentation index.
+See the S0 documentation set for the architecture and per-surface details:
+
+- **[core-architecture.md](interception/docs/core-architecture.md)** — the shared verdict pipeline, data model, transport, and unified host.
+- **[browser-interception.md](interception/docs/browser-interception.md)** — Web AI via the browser extension.
+- **[mcp-interception.md](interception/docs/mcp-interception.md)** — MCP clients via the `mcp.json` stdio redirect.
+- **[local-models-interception.md](interception/docs/local-models-interception.md)** — local model servers / config-URL apps via the reverse-proxy gateway.
+- **[native-chat-apps-interception.md](interception/docs/native-chat-apps-interception.md)** — native chat apps via the scoped HTTPS MITM + local CA.

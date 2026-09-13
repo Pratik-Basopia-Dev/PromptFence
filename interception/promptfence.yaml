@@ -7,7 +7,7 @@
 # The unified capture host (cmd/pfcapture) reads this same file. It starts only
 # the capture surfaces enabled under `capture:` below, all bound to loopback,
 # each running the same verdict pipeline (ALLOW/WARN/REDACT/BLOCK). See
-# docs/mitm.md and ../docs/architecture.md §3.
+# docs/core-architecture.md and ../docs/architecture.md §3.
 
 gateway:
   listen: "127.0.0.1:8787"            # loopback only (validated)

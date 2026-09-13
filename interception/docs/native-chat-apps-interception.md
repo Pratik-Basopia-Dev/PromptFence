@@ -1,0 +1,203 @@
+# Native Chat Apps Interception (MITM surface)
+
+**Surface:** Native chat apps · **Config key:** `capture.mitm` · **Source tag:** `proxy`
+· **CA:** **required** (the only surface that terminates TLS)
+**Parent:** [core-architecture.md](core-architecture.md)
+
+The MITM surface is the **scoped last resort** for native apps that cannot be
+captured any other way — no browser extension, not MCP, and no configurable base
+URL (standalone ChatGPT / Claude desktop and similar). To read their HTTPS request
+bodies S0 must terminate TLS, which means presenting a certificate the client
+trusts, minted by a **local root CA**. It decrypts **only known providers** and
+tunnels every other TLS connection opaquely, then enforces the verdict inline and
+forwards upstream itself (server-side enforcement).
+
+Implemented in [`mitm/proxy/`](../mitm/proxy/) (the goproxy handler) and
+[`mitm/ca/`](../mitm/ca/) (the CA + leaf minting).
+
+---
+
+## 1. The local root CA (`mitm/ca`)
+
+`ca.Load(dir)` reloads an existing CA or generates one on first run:
+
+- **Root:** ECDSA P-256, CN `PromptFence Local Root CA`, `IsCA`, ~10-year validity.
+- **Storage:** `<dir>/ca-cert.pem` (mode `0644`) and `ca-key.pem` (mode `0600`)
+  under a `0700` directory. Default `<dir>` is
+  `os.UserConfigDir()/promptfence/ca`. `Load` is idempotent, so trust installed
+  once stays valid across restarts.
+- **Leaves:** `CA.LeafFor(host)` mints an ECDSA P-256 per-host leaf (CN = host,
+  ≤397-day validity, `ExtKeyUsageServerAuth`, one SAN — DNS name, or IP for a
+  literal address), signed by the root and **cached** in memory behind a
+  double-checked lock keyed by the normalized host.
+
+Print the cert path without starting anything:
+
+```sh
+go run ./cmd/pfcapture -print-ca
+# -> /home/you/.config/promptfence/ca/ca-cert.pem
+```
+
+> **The CA private key is a machine trust anchor.** Anyone who reads `ca-key.pem`
+> can impersonate any TLS site to software that trusts this CA. Keep the
+> `0600`/`0700` permissions, never copy it off the machine, never commit it. To
+> revoke, delete the CA directory and remove the cert from every trust store; the
+> next run mints a fresh, unrelated CA.
+
+### Trusting the CA
+
+- **System store** — Linux: copy to `/usr/local/share/ca-certificates/` +
+  `update-ca-certificates`. macOS: `security add-trusted-cert`. Windows:
+  `certutil -addstore -user Root ca-cert.pem`.
+- **Per-tool env** — `NODE_EXTRA_CA_CERTS` and `GIT_SSL_CAINFO` are **additive**;
+  `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, and `CURL_CA_BUNDLE` **replace** the
+  child's entire trust store (safe but restrictive — that tool can then verify
+  only the hosts we MITM).
+- **Production** — MDM pushes the proxy setting and the CA into the system store
+  together, so managed machines are covered without per-tool setup.
+
+Trust-store injection is **per-target**: browsers read the OS store (or Firefox's
+NSS store), Electron/Node tools read the OS store plus `NODE_EXTRA_CA_CERTS`, Go
+tools read the OS store or `SSL_CERT_FILE`. Because selective decryption (§3)
+limits MITM to a tiny fixed host set, a machine-wide proxy setting is safe.
+
+---
+
+## 2. Pointing a client at the proxy
+
+Any tool honoring `HTTP(S)_PROXY` routes through the MITM surface once it trusts
+the CA and points at the proxy:
+
+```sh
+export HTTPS_PROXY=http://127.0.0.1:8080
+export NODE_EXTRA_CA_CERTS=~/.config/promptfence/ca/ca-cert.pem   # additive per-tool trust
+curl https://api.openai.com/v1/chat/completions -d @prompt.json
+```
+
+> **A `NO_PROXY` covering a provider host disables interception for it.** If you
+> set a machine-wide proxy, audit any inherited `NO_PROXY`: an entry like
+> `api.openai.com` (or `*`) lets a tool bypass the proxy for exactly the hosts S0
+> must inspect. MDM-managed proxy config must not list provider hosts in `NO_PROXY`.
+
+---
+
+## 3. Selective decryption — a deliberate privacy choice
+
+`cmd/pfcapture` builds the proxy via `proxy.New(ca, client, opts)` on an
+`elazarl/goproxy` server. On each `CONNECT`, the handler reads the host and
+decides with `normalize.DetectTarget`:
+
+- **Known provider host** (`DetectTarget != TargetUnknown`) → `ConnectMitm`:
+  terminate TLS with a CA-minted leaf and inspect.
+- **Anything else** (banking, email, updates, telemetry) → `OkConnect`: splice
+  through as an **opaque TCP tunnel**, never decrypted, inspected, or logged.
+
+Host matching is normalized (`hostWithoutPort` strips the port, lowercases, and
+trims trailing dots) so a `api.openai.com.` variant cannot bypass the gate. Only
+AI hosts pay the double-TLS crypto cost — a major footprint/latency win on low-end
+devices, and the reason MITM stays viable as a scoped surface.
+
+---
+
+## 4. Per-request pipeline
+
+For a decrypted (known-provider) request, `OnRequest().DoFunc` runs with a
+`recover()` guard (panic → refuse 502):
+
+1. **Scope check** — passthrough (`req, nil`) if the host is unknown, the body is
+   nil, or the method carries no body (`methodHasBody` = POST/PUT/PATCH/DELETE).
+2. **Read** the body via `io.LimitReader(req.Body, max_body_bytes+1)`: read error →
+   refuse 502; over-limit → refuse 413; body restored to `req.Body`.
+3. **Normalize** — `normalize.Normalize(id, SourceProxy, target, req.Host,
+   req.URL.Path, body)`; error → refuse 400.
+4. **Evaluate** — `v.Evaluate(ctx, ir)`; error → refuse 502.
+5. **Enforce:**
+   - **BLOCK** → `enforce.BlockResponse` → `goproxy.NewResponse(...)` with
+     `X-PromptFence-Blocked: 1`; upstream never contacted.
+   - **REDACT** → empty spans → refuse 502; else `enforce.RewriteBody`, set the
+     rewritten `req.Body`/`ContentLength`, stash the notice in `ctx.UserData`.
+   - **WARN** → stash `Notice` in `ctx.UserData`, forward.
+   - **ALLOW** → forward.
+   - **unknown action** → refuse 502.
+
+`OnResponse().DoFunc` attaches a sanitized `X-PromptFence-Notice` header when
+`ctx.UserData` holds a notice string. `refuse` returns a content-free JSON body
+with `X-PromptFence-Blocked: 1`.
+
+---
+
+## 5. Sequence
+
+```mermaid
+sequenceDiagram
+    participant AP as Native app (HTTPS_PROXY set)
+    participant PX as mitm/proxy :8080
+    participant CA as mitm/ca
+    participant NORM as normalize
+    participant S1 as S1 (via S0 transport)
+    participant UP as Provider (api.openai.com …)
+
+    AP->>PX: CONNECT host:443
+    alt DetectTarget(host) == unknown
+        PX-->>AP: OkConnect — opaque TCP tunnel (never decrypted)
+    else known provider
+        PX->>CA: LeafFor(host)
+        CA-->>PX: cached ECDSA leaf signed by local root
+        AP->>PX: TLS handshake (trusts root) ✓ — request decrypted here
+        PX->>PX: scope check → read body (413 over-limit, 502 unreadable)
+        PX->>NORM: Normalize(id, proxy, target, host, path, body)
+        NORM-->>PX: InterceptRequest | error → refuse 400
+        PX->>S1: Evaluate(ctx, ir)
+        S1-->>PX: model.Verdict | error → refuse 502
+        alt ALLOW / WARN
+            PX->>UP: forward (WARN stashes notice → X-PromptFence-Notice on response)
+            UP-->>AP: response streamed back untouched
+        else REDACT
+            PX->>PX: RewriteBody(body, spans) (empty spans → refuse 502)
+            PX->>UP: forward rewritten body + notice
+            UP-->>AP: response streamed back untouched
+        else BLOCK
+            PX-->>AP: provider-native 403 + X-PromptFence-Blocked (upstream NEVER contacted)
+        end
+    end
+```
+
+---
+
+## 6. Certificate pinning — the known hard case
+
+Some clients **pin** their upstream certificate and reject our MITM leaf — the
+single biggest risk to coverage. S0 detects the rejected leaf and applies the
+configured pinned-host policy (Phase 1 default: **fail-closed → block**, so
+unmonitored egress cannot slip through; configurable to allow-with-warning). This
+is precisely why MITM is a scoped last resort: wherever a client can be captured
+cert-free (browser extension or MCP redirect — both pre-send), that surface is
+preferred and we never rely on MITM'ing a pinned client.
+
+---
+
+## 7. Connection reuse (latency)
+
+MITM does two TLS handshakes per intercepted connection (client↔proxy and
+proxy↔upstream). To amortize that, the upstream transport pools keep-alive
+connections and should enable TLS session resumption and HTTP/2. Two Go footguns:
+upstream resumption is off unless `ClientSessionCache` is set, and a custom
+`TLSClientConfig` silently disables HTTP/2 unless `ForceAttemptHTTP2=true`. Pool
+size is bounded modestly (`MaxIdleConnsPerHost` in the single digits, an
+`IdleConnTimeout` to reap idle sockets) — with h2 multiplexing few connections are
+needed, and the working host set is tiny by §3.
+
+---
+
+## 8. Configuration & fail-closed
+
+- Enabled by `capture.mitm` (default on); `cmd/pfcapture` calls `ca.Load` then
+  `proxy.New` on `capture.mitm.listen` (default `127.0.0.1:8080`, validated as
+  loopback). `capture.mitm.ca_dir` overrides the `-ca-dir` default.
+- Fail-closed matrix: 413 over-limit body · 502 unreadable body · 400 unparseable
+  body · 502 `Evaluate` error · 502 empty/failed REDACT · 502 unknown action · 502
+  recovered panic · pinned host → configured policy (default block). Nothing
+  reaches the provider on any of these.
+
+See [core-architecture.md](core-architecture.md) §3–§6 for the shared pipeline and
+fail-closed matrix.
