@@ -109,7 +109,7 @@ Because `checksvc` is **verdict-only** (it returns the action and redaction
   `redactPromptFromBody`, applying the server's byte-offset spans to the body it
   posted **right-to-left**, re-parsing, and extracting `messages[0].content`; any
   inconsistency fails closed.
-- **`content.js`** renders the developer-visible notice (`announce`) — a banner
+- **`content.js`** renders the user-visible notice (`announce`) — a banner
   for warn/redact/block, silent for allow — and fails closed to BLOCK if the
   worker returns no verdict.
 - **`inpage.js`** applies the decision to the actual `fetch`: `allow`/`warn`

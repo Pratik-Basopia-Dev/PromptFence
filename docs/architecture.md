@@ -2,7 +2,7 @@
 
 **Status:** Design (validated)
 **Date:** 2026-09-04
-**Scope:** local-first DLP for AI coding workflows
+**Scope:** local-first DLP for AI and data-aware applications
 **This is the single source of truth.** It covers the goals, the service topology, the
 detection design (with worked examples), the model choices, and the open items.
 
@@ -10,16 +10,18 @@ detection design (with worked examples), the model choices, and the open items.
 
 ## 1. What PromptFence is
 
-PromptFence sits between a developer's AI coding workflow (Cursor, Claude Code, Copilot,
-web LLMs) and the external AI model, and prevents **secrets, source code / IP, PII, PCI,
-and PHI** from leaving the machine.
+PromptFence sits between applications and external AI/model services, inspecting data
+before it leaves the device and enforcing configurable DLP policies to prevent sensitive
+information — **secrets, source code / IP, PII, PCI, PHI, and other protected data** —
+from being transmitted. It is not limited to AI coding tools: any AI or data-aware
+application (chat clients, MCP tools, local-model apps, native desktop apps) is in scope.
 
 Two hard product commitments drive every decision:
 
 1. **Local-first.** Sensitive content is inspected and enforced **on the customer's
    machine**. Raw prompt/document bytes never transit our SaaS. No per-request cloud call.
 2. **Never silent.** Every enforcement action (ALLOW / WARN / REDACT / BLOCK) is visible to
-   the developer. Slow scans show progress; they never freeze the workflow unexplained.
+   the user. Slow scans show progress; they never freeze the workflow unexplained.
 
 **Target buyer:** CTO / CISO at 20–200-developer teams. **Fail-closed for secrets.**
 
@@ -545,7 +547,7 @@ transport:
   base-URL and MITM surfaces enforce inline before forwarding.
 - **Fail-closed for secrets:** any confirmed secret → BLOCK, even offline, even while an
   async NER job is still running.
-- **Always visible:** every action carries a developer-facing reason.
+- **Always visible:** every action carries a user-facing reason.
 
 ---
 

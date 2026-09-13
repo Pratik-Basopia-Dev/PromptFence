@@ -16,7 +16,7 @@ Per-surface documents build on this one:
 
 ## 1. Responsibility & boundaries
 
-S0 is the **only** part of PromptFence that touches live developer traffic. It does
+S0 is the **only** part of PromptFence that touches live application traffic. It does
 three things and nothing more:
 
 1. **Capture** the outbound AI request (prompt, attachments, params) before it leaves the machine.

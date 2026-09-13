@@ -1,16 +1,17 @@
 # PromptFence
 
-**Local-first data-loss prevention (DLP) for AI coding workflows.** PromptFence sits
-between a developer's AI tooling (Cursor, Claude Code, Copilot, web LLMs) and the
-external model, and stops **secrets, source code / IP, PII, PCI, and PHI** from leaving
-the machine.
+**Local-first data-loss prevention (DLP) for AI and data-aware applications.**
+PromptFence sits between applications and external AI/model services, inspecting
+data before it leaves the device and enforcing configurable DLP policies to
+prevent sensitive information — including **secrets, source code / IP, PII, PCI,
+PHI, and other protected data** — from being transmitted.
 
 Two commitments drive every design decision:
 
-1. **Local-first** — sensitive content is inspected and enforced *on the developer's
-   machine*. Raw prompt/document bytes never transit a SaaS backend.
+1. **Local-first** — sensitive content is inspected and enforced *on the device*.
+   Raw prompt/document bytes never transit a SaaS backend.
 2. **Never silent** — every enforcement action (ALLOW / WARN / REDACT / BLOCK) is
-   visible to the developer, with a reason. Fail-closed for secrets.
+   visible to the user, with a reason. Fail-closed for secrets.
 
 ## Repository layout
 
