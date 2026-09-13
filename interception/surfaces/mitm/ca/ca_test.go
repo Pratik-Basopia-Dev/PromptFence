@@ -101,6 +101,48 @@ func TestLoad_FilePermissions(t *testing.T) {
 	_ = ca // unused
 }
 
+// TestLoad_RejectsGroupReadableKey proves Load refuses a CA whose private key
+// is readable by group/others — a signing key any local user could read.
+func TestLoad_RejectsGroupReadableKey(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission semantics")
+	}
+	dir := t.TempDir()
+	if _, err := Load(dir); err != nil {
+		t.Fatalf("initial Load: %v", err)
+	}
+	// Loosen the key so any group member could read it, then reload.
+	if err := os.Chmod(KeyPath(dir), 0640); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	if _, err := Load(dir); err == nil {
+		t.Fatal("expected Load to reject a group-readable CA key")
+	}
+}
+
+// TestLoad_TightensPreexistingLooseDir proves Load chmods an existing CA dir
+// that was left group/other-accessible down to 0700.
+func TestLoad_TightensPreexistingLooseDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission semantics")
+	}
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "ca")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatalf("mkdir loose: %v", err)
+	}
+	if _, err := Load(dir); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if info.Mode().Perm() != 0700 {
+		t.Errorf("dir mode = %o, want 0700 after Load tightened it", info.Mode().Perm())
+	}
+}
+
 func TestLeafFor_VerifiesAgainstRoot(t *testing.T) {
 	ca := mustLoadCA(t)
 

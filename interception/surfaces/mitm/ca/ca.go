@@ -49,9 +49,15 @@ func Load(dir string) (*CA, error) {
 	certPath := CertPath(dir)
 	keyPath := KeyPath(dir)
 
-	// Ensure directory exists with proper permissions
+	// Ensure directory exists with proper permissions. MkdirAll only applies the
+	// mode to directories it creates (and even then it is masked by umask), so an
+	// explicit Chmod tightens both a freshly created dir and a pre-existing one
+	// that was left group/other-accessible.
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, fmt.Errorf("mkdir ca dir: %w", err)
+	}
+	if err := tightenDir(dir); err != nil {
+		return nil, err
 	}
 
 	// Try loading existing CA
@@ -62,6 +68,11 @@ func Load(dir string) (*CA, error) {
 	var err error
 
 	if certErr == nil && keyErr == nil {
+		// Both files exist; refuse to trust a signing key any other local user
+		// can read before loading it.
+		if err := enforceKeyPerms(keyPath); err != nil {
+			return nil, err
+		}
 		// Both files exist; load them
 		root, err = tls.LoadX509KeyPair(certPath, keyPath)
 		if err != nil {
@@ -172,6 +183,43 @@ func persistKey(path string, key any, mode os.FileMode) error {
 	data := pem.EncodeToMemory(block)
 	if err := os.WriteFile(path, data, mode); err != nil {
 		return fmt.Errorf("write key %s: %w", path, err)
+	}
+	// WriteFile's mode applies only on create and is masked by umask; Chmod
+	// guarantees the private key lands at exactly the intended (restrictive) mode
+	// even if the file already existed or umask cleared bits.
+	if err := os.Chmod(path, mode); err != nil {
+		return fmt.Errorf("chmod key %s: %w", path, err)
+	}
+	return nil
+}
+
+// tightenDir clears any group/other permission bits on the CA directory so a
+// pre-existing dir left group/other-accessible cannot expose the signing key.
+// It only clears bits (never grants them), so a deliberately owner-restricted
+// dir (e.g. no owner-write) keeps its owner bits.
+func tightenDir(dir string) error {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("stat ca dir: %w", err)
+	}
+	if perm := info.Mode().Perm(); perm&0077 != 0 {
+		if err := os.Chmod(dir, perm&^0077); err != nil {
+			return fmt.Errorf("chmod ca dir: %w", err)
+		}
+	}
+	return nil
+}
+
+// enforceKeyPerms refuses to load a CA private key readable by group or others.
+// A group/world-readable signing key lets any local user mint leaf certs the
+// system trusts, defeating the MITM CA's isolation.
+func enforceKeyPerms(keyPath string) error {
+	info, err := os.Stat(keyPath)
+	if err != nil {
+		return fmt.Errorf("stat ca key %s: %w", keyPath, err)
+	}
+	if perm := info.Mode().Perm(); perm&0077 != 0 {
+		return fmt.Errorf("ca key %s has insecure permissions %#o: must not be readable by group or others (chmod 600)", keyPath, perm)
 	}
 	return nil
 }
