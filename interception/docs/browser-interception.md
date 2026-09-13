@@ -85,7 +85,7 @@ sequenceDiagram
     CS-->>BG: 200 {action, reason, notice, redactions:[{offset,len}]} | 403 block
     Note over BG: non-200/non-403, timeout, runtime error → failClosed (BLOCK)
     BG-->>CT: verdict
-    CT->>CT: announce() banner (warn/redact/block; allow silent)
+    CT->>CT: announce() banner (warn/redact/block, allow silent)
     CT-->>IP: postMessage {__pfDir:"res", verdict}
     alt allow / warn
         IP->>UP: forward the real request
