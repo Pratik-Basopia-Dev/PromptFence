@@ -12,19 +12,37 @@ from the `interception/` directory unless noted.
 
 ## Build
 
+Build the capture-host binary. `-o pfcapture` is required to get an executable
+on disk — see the note below on why:
+
 ```sh
 cd interception
+go build -o pfcapture ./cmd/pfcapture
+```
+
+This writes an executable named `pfcapture` (~20 MB) into the current directory.
+Run `./pfcapture -h` to confirm it works. There are two `main` packages in the
+repo — `./cmd/pfcapture` (the real capture host) and
+`./example/dummy-content-inspection` (the stub engine used for E2E below).
+
+To just verify the *whole* tree compiles without producing a binary:
+
+```sh
 go build ./...
 ```
 
-A clean build prints nothing and exits 0.
+> **Why `go build ./...` produces nothing:** when `go build` is given multiple
+> packages (which `./...` expands to), it compiles them only as a check and
+> discards the results — no binary is written and no output means success. Only
+> `go build -o <name> <single-main-package>` writes an executable.
 
 ## Run Unit Tests
 
-Go tests (the full S0 suite):
+Go tests (the full S0 suite). Use `-count=1` to force a real run — without it,
+Go prints `(cached)` and reuses previous results for unchanged packages:
 
 ```sh
-go test ./...
+go test -count=1 ./...
 ```
 
 JavaScript surface tests (run from each surface directory):
@@ -62,8 +80,11 @@ Troubleshooting).
 
 ## Expected Result
 
-- **Build:** no output, exit 0.
-- **Unit tests:** all Go and JS tests report `ok` / `pass` with 0 failures.
+- **Build:** an executable `pfcapture` appears in `interception/`; `go build
+  ./...` prints nothing and exits 0.
+- **Unit tests:** every Go package prints `ok <package> <time>` (the `proto`
+  package shows `[no test files]`, which is expected); JS tests report `pass`
+  with 0 failures.
 - **E2E (MCP):** the wrapper answers with a JSON-RPC error (code `-32001`) and
   the blocked `tools/call` is never forwarded downstream.
 - **E2E (gateway/mitm):** an HTTP error response carrying the
