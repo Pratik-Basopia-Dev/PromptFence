@@ -124,11 +124,23 @@ curl -sS -i http://127.0.0.1:8788/v1/promptfence/check \
 
 ## 2. MCP proxy (MCP clients: Claude Desktop, Cursor, …)
 
-The proxy is launched **instead of** the real MCP server; the real server
-command is passed as its arguments. It inspects each `tools/call` and answers the
-client with a JSON-RPC error on BLOCK — the call never reaches the real server.
+**How it fits together.** MCP clients speak JSON-RPC over stdio to an MCP
+*server* they launch as a child process. PromptFence inserts itself by being
+that child: the client launches the **wrapper** (`surfaces/mcp-proxy/index.js`),
+and the wrapper launches the **real server**, passed as its arguments:
 
-**Quick experiment (no MCP client needed):**
+```
+MCP client  <--stdio-->  PromptFence wrapper  <--stdio-->  real MCP server
+                                |
+                                +--POST /v1/promptfence/check--> checksvc :8788
+```
+
+The wrapper forwards every JSON-RPC message both ways untouched **except**
+`tools/call`: it extracts the call's arguments, asks `checksvc` for a verdict,
+and on BLOCK answers the client with a JSON-RPC error (`-32001`) so the call
+**never reaches the real server**.
+
+### 2a. Smoke test (no real server, no client)
 
 ```sh
 ./example/mcp/run.sh
@@ -136,19 +148,67 @@ client with a JSON-RPC error on BLOCK — the call never reaches the real server
 #     "message":"PromptFence: request contains a confidential marker",...}}
 ```
 
-It pipes a `tools/call` whose argument contains `CONFIDENTIAL` through the
-wrapper (with `cat` as an inert downstream stub) and shows the `-32001` block.
-
-**Drive it by hand with other verdicts** (swap the marker text):
+Pipes a `tools/call` containing `CONFIDENTIAL` through the wrapper (with `cat` as
+an inert stand-in server) and shows the `-32001` block. Swap the content for a
+benign string and `cat` echoes it back (ALLOW):
 
 ```sh
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"/tmp/x","content":"hello world"}}}' \
   | node surfaces/mcp-proxy/index.js cat
-# ALLOW: the request is forwarded to `cat`, which echoes it back unchanged.
 ```
 
-**Wire it into a real MCP client:** point the client's config at the wrapper,
-passing the real server as arguments. See [example/mcp/mcp.json](../example/mcp/mcp.json):
+### 2b. End-to-end with a REAL MCP server (no GUI client needed)
+
+Here the "client" is a scripted stdio session and the server is the real
+`@modelcontextprotocol/server-filesystem` (fetched on demand by `npx`). This
+exercises the full protocol: `initialize` → `tools/list` → `tools/call`.
+
+Create a sandbox the server is allowed to write to, and a session file:
+
+```sh
+mkdir -p /tmp/pf-mcp-sandbox
+cat > /tmp/pf-mcp-session.jsonl <<'EOF'
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"pf-test-client","version":"0.0.1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"/tmp/pf-mcp-sandbox/leak.txt","content":"this memo is CONFIDENTIAL"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"/tmp/pf-mcp-sandbox/ok.txt","content":"hello world, nothing sensitive"}}}
+EOF
+```
+
+Run the session through the wrapper wrapping the real server:
+
+```sh
+node surfaces/mcp-proxy/index.js \
+  npx -y @modelcontextprotocol/server-filesystem /tmp/pf-mcp-sandbox \
+  < /tmp/pf-mcp-session.jsonl
+```
+
+What you get back (order varies; wrapper replies to the blocked call itself):
+
+```text
+id:1  initialize    -> real server handshake (serverInfo: secure-filesystem-server)
+id:2  tools/list    -> the real server's tool list (read_file, write_file, …)
+id:3  write leak.txt (CONFIDENTIAL) -> {"error":{"code":-32001,...}}   BLOCKED
+id:4  write ok.txt  (benign)        -> {"result":{..."Successfully wrote"...}}  ALLOWED
+```
+
+**The decisive proof** — check the sandbox:
+
+```sh
+ls /tmp/pf-mcp-sandbox/
+# ok.txt        <- the allowed write reached the real server
+# (no leak.txt) <- the blocked write never reached it
+```
+
+The blocked `tools/call` produced no file because PromptFence answered the client
+directly and never forwarded it. The corresponding `pfcapture` log line shows
+`action":"block"`.
+
+### 2c. Wire it into a real GUI client (Claude Desktop, Cursor, …)
+
+Put the wrapper in the client's MCP config, passing the real server as its
+arguments (absolute paths). See [example/mcp/mcp.json](../example/mcp/mcp.json):
 
 ```json
 {
@@ -165,8 +225,12 @@ passing the real server as arguments. See [example/mcp/mcp.json](../example/mcp/
 }
 ```
 
-Use absolute paths. Then a tool call carrying `CONFIDENTIAL` is blocked before it
-reaches the filesystem server.
+Config file locations: **Claude Desktop** —
+`~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) or
+`%APPDATA%\Claude\claude_desktop_config.json` (Windows); **Cursor** —
+`~/.cursor/mcp.json`. Restart the client after editing. Then ask the model to
+write a file whose content contains `CONFIDENTIAL`: the tool call is blocked
+before the filesystem server runs; a benign write succeeds.
 
 ---
 
