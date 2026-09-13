@@ -63,7 +63,7 @@ func run(cfgPath string, logCfg logger.Config, stop <-chan os.Signal) error {
 	}
 	defer log.Sync()
 
-	srv, err := transport.Serve(cfg.Transport, engine.NewStub())
+	srv, err := transport.Serve(cfg.Transport, cfg.Gateway.MaxBodyBytes, engine.NewStub())
 	if err != nil {
 		return err
 	}

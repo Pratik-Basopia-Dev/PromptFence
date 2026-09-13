@@ -46,8 +46,11 @@ func NewClient(cfg config.TransportConfig) (Client, error) {
 	}
 }
 
-// Serve hosts e for S0 clients per cfg.Mode.
-func Serve(cfg config.TransportConfig, e Evaluator) (Server, error) {
+// Serve hosts e for S0 clients per cfg.Mode. maxBody is the largest request
+// body the surfaces will forward (gateway.max_body_bytes); the gRPC carrier
+// sizes its receive limit from it so switching transports does not silently
+// reject bodies the HTTP surfaces accept.
+func Serve(cfg config.TransportConfig, maxBody int64, e Evaluator) (Server, error) {
 	if e == nil {
 		return nil, fmt.Errorf("transport: nil evaluator")
 	}
@@ -55,7 +58,7 @@ func Serve(cfg config.TransportConfig, e Evaluator) (Server, error) {
 	case config.ModeSharedMemory:
 		return serveSHM(cfg.SharedMemory, e)
 	case config.ModeGRPC:
-		return serveGRPC(cfg.GRPC, e)
+		return serveGRPC(cfg.GRPC, maxBody, e)
 	default:
 		return nil, fmt.Errorf("transport: unknown mode %q", cfg.Mode)
 	}

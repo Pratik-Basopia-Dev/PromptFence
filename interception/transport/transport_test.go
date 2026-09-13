@@ -13,13 +13,13 @@ func TestNewClientUnknownMode(t *testing.T) {
 }
 
 func TestServeUnknownMode(t *testing.T) {
-	if _, err := Serve(config.TransportConfig{Mode: "nope"}, nil); err == nil {
+	if _, err := Serve(config.TransportConfig{Mode: "nope"}, 0, nil); err == nil {
 		t.Fatal("expected error for unknown mode")
 	}
 }
 
 func TestServeNilEvaluator(t *testing.T) {
-	if _, err := Serve(config.TransportConfig{Mode: config.ModeSharedMemory}, nil); err == nil {
+	if _, err := Serve(config.TransportConfig{Mode: config.ModeSharedMemory}, 0, nil); err == nil {
 		t.Fatal("expected error for nil evaluator")
 	}
 }

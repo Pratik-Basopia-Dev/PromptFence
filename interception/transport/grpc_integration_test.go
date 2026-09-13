@@ -14,7 +14,7 @@ func TestGRPCEndToEndUnix(t *testing.T) {
 		Address:       "unix://" + filepath.Join(t.TempDir(), "s1.sock"),
 		DialTimeoutMS: 1000, CallTimeoutMS: 2000,
 	}
-	srv, err := serveGRPC(cfg, fakeEval{})
+	srv, err := serveGRPC(cfg, 0, fakeEval{})
 	if err != nil {
 		t.Fatalf("serveGRPC: %v", err)
 	}
@@ -41,7 +41,7 @@ func TestGRPCTLSRoundTrip(t *testing.T) {
 		DialTimeoutMS: 1000, CallTimeoutMS: 2000,
 		TLS: config.TLSConfig{Enabled: true, ServerName: "localhost", CAFile: cert, CertFile: cert, KeyFile: key},
 	}
-	srv, err := serveGRPC(cfg, fakeEval{})
+	srv, err := serveGRPC(cfg, 0, fakeEval{})
 	if err != nil {
 		t.Fatalf("serveGRPC tls: %v", err)
 	}
@@ -70,7 +70,7 @@ func TestGRPCmTLSRoundTrip(t *testing.T) {
 		// presents cert/key which chains to that same CA.
 		TLS: config.TLSConfig{Enabled: true, ServerName: "localhost", CAFile: cert, CertFile: cert, KeyFile: key},
 	}
-	srv, err := serveGRPC(cfg, fakeEval{})
+	srv, err := serveGRPC(cfg, 0, fakeEval{})
 	if err != nil {
 		t.Fatalf("serveGRPC mtls: %v", err)
 	}
@@ -98,7 +98,7 @@ func TestGRPCmTLSNoClientCertRejected(t *testing.T) {
 		DialTimeoutMS: 1000, CallTimeoutMS: 2000,
 		TLS: config.TLSConfig{Enabled: true, ServerName: "localhost", CAFile: cert, CertFile: cert, KeyFile: key},
 	}
-	srv, err := serveGRPC(srvCfg, fakeEval{})
+	srv, err := serveGRPC(srvCfg, 0, fakeEval{})
 	if err != nil {
 		t.Fatalf("serveGRPC mtls: %v", err)
 	}
@@ -127,7 +127,7 @@ func TestGRPCmTLSUntrustedClientCertRejected(t *testing.T) {
 		DialTimeoutMS: 1000, CallTimeoutMS: 2000,
 		TLS: config.TLSConfig{Enabled: true, ServerName: "localhost", CAFile: cert, CertFile: cert, KeyFile: key},
 	}
-	srv, err := serveGRPC(srvCfg, fakeEval{})
+	srv, err := serveGRPC(srvCfg, 0, fakeEval{})
 	if err != nil {
 		t.Fatalf("serveGRPC mtls: %v", err)
 	}
@@ -152,7 +152,7 @@ func TestGRPCAuthTokenRejected(t *testing.T) {
 		AuthTokenEnv:  "PF_TOK",
 		DialTimeoutMS: 1000, CallTimeoutMS: 2000,
 	}
-	srv, err := serveGRPC(cfg, fakeEval{})
+	srv, err := serveGRPC(cfg, 0, fakeEval{})
 	if err != nil {
 		t.Fatal(err)
 	}

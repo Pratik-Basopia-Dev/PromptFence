@@ -365,7 +365,7 @@ func TestRunServesIngestAndShutsDown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s1, err := transport.Serve(cfg.Transport, engine.NewStub())
+	s1, err := transport.Serve(cfg.Transport, cfg.Gateway.MaxBodyBytes, engine.NewStub())
 	if err != nil {
 		t.Fatalf("serve s1: %v", err)
 	}
@@ -438,7 +438,7 @@ func TestRunNoSurfacesEnabled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s1, err := transport.Serve(cfg.Transport, engine.NewStub())
+	s1, err := transport.Serve(cfg.Transport, cfg.Gateway.MaxBodyBytes, engine.NewStub())
 	if err != nil {
 		t.Fatalf("serve s1: %v", err)
 	}

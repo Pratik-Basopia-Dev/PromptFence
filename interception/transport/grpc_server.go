@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"time"
 
 	"github.com/promptfence/s0/config"
 	pb "github.com/promptfence/s0/proto"
@@ -16,6 +17,14 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+// grpcShutdownTimeout bounds GracefulStop; past it we force-close so a stuck
+// evaluator cannot wedge shutdown forever.
+const grpcShutdownTimeout = 5 * time.Second
+
+// grpcEnvelopeHeadroom is added to the body limit for the gRPC receive cap to
+// cover protobuf framing/metadata around the request body.
+const grpcEnvelopeHeadroom = 1 << 20 // 1 MiB
+
 type grpcServer struct {
 	pb.UnimplementedS1Server
 	eval  Evaluator
@@ -24,7 +33,7 @@ type grpcServer struct {
 	ln    net.Listener
 }
 
-func serveGRPC(cfg config.GRPCConfig, e Evaluator) (Server, error) {
+func serveGRPC(cfg config.GRPCConfig, maxBody int64, e Evaluator) (Server, error) {
 	network, address, err := config.ParseAddress(cfg.Address)
 	if err != nil {
 		return nil, err
@@ -39,6 +48,12 @@ func serveGRPC(cfg config.GRPCConfig, e Evaluator) (Server, error) {
 	srv := &grpcServer{eval: e, token: os.Getenv(cfg.AuthTokenEnv), ln: ln}
 	var opts []grpc.ServerOption
 	opts = append(opts, grpc.UnaryInterceptor(srv.authInterceptor))
+	// Align the receive limit with the body the surfaces accept (plus framing),
+	// so switching from shm to gRPC does not silently 502 large-but-valid
+	// requests at the gRPC default (4 MiB).
+	if maxBody > 0 {
+		opts = append(opts, grpc.MaxRecvMsgSize(int(maxBody+grpcEnvelopeHeadroom)))
+	}
 	if cfg.TLS.Enabled {
 		creds, err := serverTLS(cfg.TLS)
 		if err != nil {
@@ -77,7 +92,19 @@ func (s *grpcServer) Evaluate(ctx context.Context, p *pb.InterceptRequest) (*pb.
 }
 
 func (s *grpcServer) Close() error {
-	s.gs.GracefulStop()
+	done := make(chan struct{})
+	go func() {
+		s.gs.GracefulStop()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(grpcShutdownTimeout):
+		// A pending RPC (e.g. a stuck evaluator) is holding GracefulStop open.
+		// Force it: cancels in-flight RPCs and closes connections.
+		s.gs.Stop()
+		<-done
+	}
 	return nil
 }
 

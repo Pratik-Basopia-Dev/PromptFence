@@ -435,7 +435,7 @@ func TestGRPCServerMissingTLSCert(t *testing.T) {
 			KeyFile:  filepath.Join(cfg.ArenaPath, "missing.key"),
 		},
 	}
-	if _, err := serveGRPC(gcfg, fakeEval{}); err == nil {
+	if _, err := serveGRPC(gcfg, 0, fakeEval{}); err == nil {
 		t.Fatal("expected error for missing TLS cert/key")
 	}
 }
@@ -448,7 +448,7 @@ func TestGRPCAuthInterceptorEmptyToken(t *testing.T) {
 		DialTimeoutMS: 1000,
 		CallTimeoutMS: 2000,
 	}
-	srv, err := serveGRPC(gcfg, fakeEval{})
+	srv, err := serveGRPC(gcfg, 0, fakeEval{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -472,7 +472,7 @@ func TestGRPCAuthInterceptorWrongToken(t *testing.T) {
 		DialTimeoutMS: 1000,
 		CallTimeoutMS: 2000,
 	}
-	srv, err := serveGRPC(gcfg, fakeEval{})
+	srv, err := serveGRPC(gcfg, 0, fakeEval{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -499,7 +499,7 @@ func TestGRPCAuthInterceptorMissingToken(t *testing.T) {
 		DialTimeoutMS: 1000,
 		CallTimeoutMS: 2000,
 	}
-	srv, err := serveGRPC(gcfg, fakeEval{})
+	srv, err := serveGRPC(gcfg, 0, fakeEval{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -523,7 +523,7 @@ func TestGRPCClientClose(t *testing.T) {
 		Address:       "unix://" + filepath.Join(t.TempDir(), "s1.sock"),
 		DialTimeoutMS: 1000,
 	}
-	srv, err := serveGRPC(gcfg, fakeEval{})
+	srv, err := serveGRPC(gcfg, 0, fakeEval{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -546,7 +546,7 @@ func TestNewClientGRPCMode(t *testing.T) {
 			DialTimeoutMS: 1000,
 		},
 	}
-	srv, err := serveGRPC(tcfg.GRPC, fakeEval{})
+	srv, err := serveGRPC(tcfg.GRPC, 0, fakeEval{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -652,7 +652,7 @@ func TestGRPCServerEvalError(t *testing.T) {
 		DialTimeoutMS: 1000,
 		CallTimeoutMS: 2000,
 	}
-	srv, err := serveGRPC(gcfg, errEval{})
+	srv, err := serveGRPC(gcfg, 0, errEval{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -695,7 +695,7 @@ func TestServeGRPCMode(t *testing.T) {
 			DialTimeoutMS: 1000,
 		},
 	}
-	srv, err := Serve(tcfg, fakeEval{})
+	srv, err := Serve(tcfg, 0, fakeEval{})
 	if err != nil {
 		t.Fatalf("Serve(grpc): %v", err)
 	}
@@ -723,7 +723,7 @@ func TestNewClientUnknownModeBogus(t *testing.T) {
 
 func TestServeUnknownModeBogus(t *testing.T) {
 	tcfg := config.TransportConfig{Mode: "bogus"}
-	if _, err := Serve(tcfg, fakeEval{}); err == nil {
+	if _, err := Serve(tcfg, 0, fakeEval{}); err == nil {
 		t.Fatal("expected error for unknown mode")
 	}
 }
@@ -987,7 +987,7 @@ func TestGRPCServerMissingTLS(t *testing.T) {
 			KeyFile:  "/does/not/exist.key",
 		},
 	}
-	if _, err := serveGRPC(gcfg, fakeEval{}); err == nil {
+	if _, err := serveGRPC(gcfg, 0, fakeEval{}); err == nil {
 		t.Fatal("expected error when TLS cert files missing")
 	}
 }
@@ -1019,7 +1019,7 @@ func TestGRPCAuthInterceptorRightToken(t *testing.T) {
 		DialTimeoutMS: 1000,
 		CallTimeoutMS: 2000,
 	}
-	srv, err := serveGRPC(gcfg, fakeEval{})
+	srv, err := serveGRPC(gcfg, 0, fakeEval{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1449,7 +1449,7 @@ func TestServeSharedMemoryMode(t *testing.T) {
 		Mode:         config.ModeSharedMemory,
 		SharedMemory: cfg,
 	}
-	srv, err := Serve(tcfg, fakeEval{})
+	srv, err := Serve(tcfg, 0, fakeEval{})
 	if err != nil {
 		t.Fatalf("Serve(shared_memory): %v", err)
 	}
@@ -1477,7 +1477,7 @@ func TestServeGRPCListenerError(t *testing.T) {
 	gcfg := config.GRPCConfig{
 		Address: "unix:///nonexistent-dir-xyz-12345/s.sock", // parent dir doesn't exist
 	}
-	if _, err := serveGRPC(gcfg, fakeEval{}); err == nil {
+	if _, err := serveGRPC(gcfg, 0, fakeEval{}); err == nil {
 		t.Fatal("expected error when listener cannot bind")
 	}
 }

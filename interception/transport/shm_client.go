@@ -31,6 +31,14 @@ type shmClient struct {
 
 	mu  sync.Mutex // guards all
 	all []*shmConn
+
+	// arenaMu guards the arena mapping against teardown. Evaluate holds it for
+	// read while a roundTrip touches the mmap'd arena; Close takes it for write
+	// before munmap, so an in-flight evaluation can never touch a freed mapping
+	// (which would SIGSEGV). closed (guarded by arenaMu) rejects evaluations
+	// that arrive after teardown has begun.
+	arenaMu sync.RWMutex
+	closed  bool
 }
 
 func newSHMClient(cfg config.SharedMemoryConfig) (Client, error) {
@@ -115,7 +123,17 @@ func (c *shmClient) Evaluate(ctx context.Context, ir model.InterceptRequest) (mo
 		return model.Verdict{}, ctx.Err()
 	}
 
+	// Hold arenaMu for read across the roundTrip so a concurrent Close cannot
+	// munmap the arena while this call is touching it. If teardown has already
+	// begun, refuse rather than touch a mapping about to be freed; the conn is
+	// not returned to the pool (Close is closing all conns anyway).
+	c.arenaMu.RLock()
+	if c.closed {
+		c.arenaMu.RUnlock()
+		return model.Verdict{}, ErrEvaluate
+	}
 	v, dirty, err := c.roundTrip(sc, ir)
+	c.arenaMu.RUnlock()
 	if dirty {
 		// The control channel desynced (timeout or I/O error) while the server
 		// handler may still be mid-flight writing this slot. Control frames
@@ -187,12 +205,20 @@ func (c *shmClient) Close() error {
 		conns := c.all
 		c.all = nil
 		c.mu.Unlock()
+		// Close conns first: this unblocks any in-flight roundTrip parked in a
+		// blocking read, so it releases its arenaMu read-lock promptly.
 		for _, sc := range conns {
 			sc.conn.Close()
 		}
+		// Then take arenaMu for write. This blocks until every in-flight
+		// evaluation has released its read-lock, guaranteeing no goroutine is
+		// touching the mapping when we munmap it.
+		c.arenaMu.Lock()
+		c.closed = true
 		if c.arena != nil {
 			c.arena.Close()
 		}
+		c.arenaMu.Unlock()
 	})
 	return nil
 }
