@@ -137,7 +137,17 @@ async function checkPrompt(promptText, host) {
 function redactPromptFromBody(body, spans) {
   if (!Array.isArray(spans) || spans.length === 0) return null;
 
-  // Validate every span lies within the body before touching anything.
+  // The server's offsets are byte positions in the UTF-8 encoding of `body`,
+  // not indices into the JS (UTF-16) string. Splicing the string directly would
+  // corrupt every span that follows any multi-byte character (emoji, CJK,
+  // accented text). Work in the UTF-8 byte domain instead.
+  const enc = new TextEncoder();
+  const dec = new TextDecoder("utf-8", { fatal: true });
+  const bodyBytes = enc.encode(body);
+  const placeholderBytes = enc.encode(REDACTION_PLACEHOLDER);
+
+  // Validate every span lies within the body (by byte length) before touching
+  // anything.
   for (const s of spans) {
     if (
       !s ||
@@ -145,17 +155,41 @@ function redactPromptFromBody(body, spans) {
       typeof s.len !== "number" ||
       s.offset < 0 ||
       s.len <= 0 ||
-      s.offset + s.len > body.length
+      s.offset + s.len > bodyBytes.length
     ) {
       return null;
     }
   }
 
-  // Apply spans right-to-left so earlier offsets stay valid as we splice.
-  const ordered = [...spans].sort((a, b) => b.offset - a.offset);
-  let out = body;
+  // Build the redacted bytes in a single left-to-right pass. Spans must not
+  // overlap; an overlapping span is inconsistent, so fail closed.
+  const ordered = [...spans].sort((a, b) => a.offset - b.offset);
+  const pieces = [];
+  let cursor = 0;
   for (const s of ordered) {
-    out = out.slice(0, s.offset) + REDACTION_PLACEHOLDER + out.slice(s.offset + s.len);
+    if (s.offset < cursor) return null; // overlapping spans — unsafe
+    pieces.push(bodyBytes.subarray(cursor, s.offset));
+    pieces.push(placeholderBytes);
+    cursor = s.offset + s.len;
+  }
+  pieces.push(bodyBytes.subarray(cursor));
+
+  let total = 0;
+  for (const p of pieces) total += p.length;
+  const outBytes = new Uint8Array(total);
+  let at = 0;
+  for (const p of pieces) {
+    outBytes.set(p, at);
+    at += p.length;
+  }
+
+  // Decode back to a string. A span that split a multi-byte sequence would
+  // leave invalid UTF-8; the fatal decoder throws, and we fail closed.
+  let out;
+  try {
+    out = dec.decode(outBytes);
+  } catch (_e) {
+    return null;
   }
 
   // The result must still be the well-formed body we built, with the secret
@@ -210,10 +244,38 @@ async function safeParseVerdict(resp) {
 // The content script sends { type: "pf-check", text, host }. We reply with the
 // verdict object. Returning true keeps the sendResponse channel open for the
 // async fetch.
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+// onPfCheck is the listener body, split out so it can be unit-tested without a
+// chrome runtime. Returns true to keep the sendResponse channel open for the
+// async fetch (the MV3 contract), false for messages it does not handle.
+function onPfCheck(msg, _sender, sendResponse) {
   if (!msg || msg.type !== "pf-check") return false;
   checkPrompt(msg.text, msg.host)
     .then((verdict) => sendResponse(verdict))
     .catch(() => sendResponse(failClosed("PromptFence internal error")));
   return true; // async response
-});
+}
+
+// Register the listener only in an extension context. Under a plain module load
+// (tests) there is no chrome runtime, so this is skipped.
+if (
+  typeof chrome !== "undefined" &&
+  chrome.runtime &&
+  chrome.runtime.onMessage
+) {
+  chrome.runtime.onMessage.addListener(onPfCheck);
+}
+
+// Exports for tests (a no-op in the extension, where `module` is undefined).
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    INGEST_URL,
+    SOURCE,
+    REDACTION_PLACEHOLDER,
+    failClosed,
+    targetForHost,
+    checkPrompt,
+    redactPromptFromBody,
+    safeParseVerdict,
+    onPfCheck,
+  };
+}

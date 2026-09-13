@@ -14,17 +14,31 @@
  *
  * PRIVACY: prompt text only transits window.postMessage (scoped to this
  *   origin) and the message to the loopback-only service worker. Never logged.
+ *
+ * TESTABILITY: the relay and banner functions reference the browser globals
+ * (window, document, location, chrome) at call time and are exported for tests;
+ * the listener is installed only in a real page context (see install()).
  */
 
-(() => {
+(function () {
   "use strict";
 
-  if (window.__promptFenceRelayInstalled) return;
-  window.__promptFenceRelayInstalled = true;
+  function failClosed() {
+    return {
+      action: "block",
+      reason: "PromptFence check failed",
+      notice:
+        "PromptFence could not verify this prompt, so it was blocked. Is the local PromptFence service running?",
+      redactions: [],
+    };
+  }
 
   // ---- Bridge: page-world verdict requests -> service worker --------------
 
-  window.addEventListener("message", (e) => {
+  // handleMessage relays one page-world "req" message to the service worker and
+  // posts the verdict back to the page (and announces it). Ignores anything that
+  // is not our own-window request.
+  function handleMessage(e) {
     // Only trust messages from this same window (our MAIN-world hook), not from
     // iframes or other origins.
     if (e.source !== window) return;
@@ -35,10 +49,7 @@
     const reply = (verdict) => {
       if (replied) return;
       replied = true;
-      window.postMessage(
-        { __pfDir: "res", id: d.id, verdict },
-        location.origin
-      );
+      window.postMessage({ __pfDir: "res", id: d.id, verdict }, location.origin);
       announce(verdict);
     };
 
@@ -56,16 +67,6 @@
     } catch (_e) {
       reply(failClosed());
     }
-  });
-
-  function failClosed() {
-    return {
-      action: "block",
-      reason: "PromptFence check failed",
-      notice:
-        "PromptFence could not verify this prompt, so it was blocked. Is the local PromptFence service running?",
-      redactions: [],
-    };
   }
 
   // Surface the verdict to the user. allow is silent. warn and redact are
@@ -75,10 +76,7 @@
     if (!verdict) return;
     switch (verdict.action) {
       case "warn":
-        showBanner(
-          "warn",
-          verdict.notice || verdict.reason || "Proceed with caution."
-        );
+        showBanner("warn", verdict.notice || verdict.reason || "Proceed with caution.");
         break;
       case "redact":
         showBanner(
@@ -134,5 +132,38 @@
     if (kind === "warn") {
       setTimeout(() => bannerEl && bannerEl.remove(), 6000);
     }
+  }
+
+  // resetBanner clears the cached element (used by tests to isolate cases).
+  function resetBanner() {
+    bannerEl = null;
+  }
+
+  // install wires the page-world message listener exactly once.
+  function install() {
+    if (window.__promptFenceRelayInstalled) return;
+    window.__promptFenceRelayInstalled = true;
+    window.addEventListener("message", handleMessage);
+  }
+
+  // Only install in a real page context (window + chrome present). Under a plain
+  // module load (tests) these are absent, so requiring this file is inert.
+  if (
+    typeof window !== "undefined" &&
+    typeof window.addEventListener === "function" &&
+    typeof chrome !== "undefined"
+  ) {
+    install();
+  }
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = {
+      failClosed,
+      handleMessage,
+      announce,
+      showBanner,
+      resetBanner,
+      install,
+    };
   }
 })();

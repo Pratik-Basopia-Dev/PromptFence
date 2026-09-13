@@ -16,7 +16,9 @@
  *   client(stdout) <------------ child(stdout)         # responses, passed through
  *
  * Framing: the MCP stdio transport is newline-delimited JSON (one JSON-RPC
- * message per line, UTF-8). We buffer partial lines and parse per newline.
+ * message per line, UTF-8). We buffer partial lines and parse per newline. A
+ * hard cap on the un-terminated buffer bounds memory against a hostile or
+ * runaway newline-free stream (see MAX_LINE_BYTES).
  *
  * Fail-closed: if a message *should* be checked and the ingest check cannot be
  * completed (network error, timeout, non-200, parse failure), we do NOT forward
@@ -30,6 +32,10 @@
  *
  * No external dependencies. Node >= 16 (uses global fetch on >= 18; falls back
  * to http on older). Vanilla Node only.
+ *
+ * TESTABILITY: the pure helpers and the client-line handler are exported (see
+ * the module.exports block at the end); all process/stdio/spawn wiring runs
+ * only when this file is executed directly (require.main === module).
  */
 
 "use strict";
@@ -51,47 +57,32 @@ const TARGET = "openai";
 const TIMEOUT_MS = Number(process.env.PROMPTFENCE_TIMEOUT_MS || 3000);
 const DEBUG = process.env.PROMPTFENCE_DEBUG === "1";
 
+// Hard cap on a single un-terminated (newline-free) line. A JSON-RPC message is
+// one line; a stream that never sends a newline would otherwise grow the buffer
+// without bound (memory-exhaustion DoS). Past this many buffered characters we
+// drop the partial and fail closed rather than keep growing. Override for
+// unusually large legitimate payloads via PROMPTFENCE_MAX_LINE_BYTES.
+const MAX_LINE_BYTES = Number(
+  process.env.PROMPTFENCE_MAX_LINE_BYTES || 8 * 1024 * 1024
+);
+
 // JSON-RPC methods whose *request* payloads carry user/prompt-bearing content
 // we want to gate. tools/call arguments are the primary exfil surface; a
 // prompts/get can also embed user-supplied argument text.
 const GATED_METHODS = new Set(["tools/call", "prompts/get"]);
 
-function log(...args) {
-  if (DEBUG) process.stderr.write("[promptfence-mcp] " + args.join(" ") + "\n");
+function makeLogger(debug) {
+  return (...args) => {
+    if (debug) process.stderr.write("[promptfence-mcp] " + args.join(" ") + "\n");
+  };
 }
+
+const log = makeLogger(DEBUG);
 
 function die(msg, code) {
   process.stderr.write("[promptfence-mcp] fatal: " + msg + "\n");
   process.exit(code == null ? 1 : code);
 }
-
-// ---- Launch downstream server ---------------------------------------------
-//
-// Usage: index.js <server-command> [args...]
-// Everything after argv[2] is the real MCP server command line.
-
-const serverCmd = process.argv[2];
-const serverArgs = process.argv.slice(3);
-if (!serverCmd) {
-  die(
-    "no downstream server command given. Usage: index.js <command> [args...]",
-    2
-  );
-}
-
-const child = spawn(serverCmd, serverArgs, {
-  // stdin/stdout piped so we can inspect; stderr inherited so the real server's
-  // diagnostics reach the client's logs untouched.
-  stdio: ["pipe", "pipe", "inherit"],
-  env: process.env,
-});
-
-child.on("error", (err) => die("failed to spawn downstream server: " + err.message, 1));
-child.on("exit", (code, signal) => {
-  log("downstream exited", "code=" + code, "signal=" + signal);
-  // Mirror the child's exit so the client sees the server go away.
-  process.exit(code == null ? (signal ? 1 : 0) : code);
-});
 
 // ---- Verdict client (loopback POST) ---------------------------------------
 
@@ -108,9 +99,12 @@ function failClosedVerdict(reason) {
 /**
  * POST the given raw text to the ingest endpoint (wrapped OpenAI-style, per
  * contract) and resolve a normalized verdict. Never rejects; resolves a
- * fail-closed block on any error.
+ * fail-closed block on any error. `ingestUrl`/`timeoutMs` default to the
+ * process-wide values but are injectable for tests.
  */
-function checkText(text) {
+function checkText(text, ingestUrl, timeoutMs) {
+  const target = ingestUrl || INGEST_URL;
+  const timeout = timeoutMs || TIMEOUT_MS;
   return new Promise((resolve) => {
     if (typeof text !== "string" || text.length === 0) {
       resolve({ action: "allow", reason: "", notice: "", redactions: [] });
@@ -124,7 +118,7 @@ function checkText(text) {
 
     let url;
     try {
-      url = new URL(INGEST_URL);
+      url = new URL(target);
     } catch (_e) {
       resolve(failClosedVerdict("invalid ingest URL"));
       return;
@@ -166,7 +160,7 @@ function checkText(text) {
     );
 
     req.on("error", () => resolve(failClosedVerdict("ingest unreachable")));
-    req.setTimeout(TIMEOUT_MS, () => {
+    req.setTimeout(timeout, () => {
       req.destroy();
       resolve(failClosedVerdict("ingest timed out"));
     });
@@ -194,10 +188,12 @@ function normalizeVerdict(data) {
 
 /**
  * Splits a readable stream of newline-delimited JSON into per-line callbacks.
- * Non-JSON or partial lines are handled gracefully (partial buffered; a line
- * that fails to parse is reported via onRaw so the caller can pass it through).
+ * Partial lines are buffered until their newline arrives. The buffer is capped
+ * at maxLineBytes: a newline-free run longer than that is dropped (and
+ * onOverflow, if given, is called) so a runaway stream cannot exhaust memory.
  */
-function makeLineReader(onLine) {
+function makeLineReader(onLine, onOverflow, maxLineBytes) {
+  const cap = maxLineBytes || MAX_LINE_BYTES;
   let buf = "";
   return (chunk) => {
     buf += chunk.toString("utf8");
@@ -207,38 +203,21 @@ function makeLineReader(onLine) {
       buf = buf.slice(idx + 1);
       onLine(line);
     }
+    // No newline in sight and the partial has grown past the cap: drop it. We
+    // never forward an unbounded partial, so this fails closed for that line.
+    if (buf.length > cap) {
+      if (onOverflow) onOverflow(buf.length);
+      buf = "";
+    }
   };
-}
-
-// Tracks in-flight async verdict checks so we do not close the downstream
-// server's stdin while a checked message is still waiting to be forwarded.
-// (A gated request is forwarded only after its async check resolves; without
-// this guard a client that closes stdin promptly could drop that write.)
-let pendingChecks = 0;
-let clientStdinEnded = false;
-
-function maybeEndChildStdin() {
-  if (clientStdinEnded && pendingChecks === 0) {
-    try {
-      child.stdin.end();
-    } catch (_e) {}
-  }
-}
-
-function writeLineToChild(line) {
-  child.stdin.write(line + "\n");
-}
-
-function writeLineToClient(line) {
-  process.stdout.write(line + "\n");
 }
 
 /**
  * Send a JSON-RPC error response back to the client for a blocked request,
  * so the client surfaces a clean error instead of hanging (the request never
- * reaches the downstream server).
+ * reaches the downstream server). `writeToClient` writes one framed line.
  */
-function respondBlocked(id, verdict) {
+function respondBlocked(id, verdict, writeToClient) {
   const message =
     verdict.reason || verdict.notice || "Blocked by PromptFence policy";
   const resp = {
@@ -251,12 +230,21 @@ function respondBlocked(id, verdict) {
       data: { promptfence: { action: verdict.action } },
     },
   };
-  writeLineToClient(JSON.stringify(resp));
+  writeToClient(JSON.stringify(resp));
 }
 
 // ---- client -> server (inspect & gate) ------------------------------------
 
-const onClientLine = makeLineReader((line) => {
+/**
+ * Inspect one client->server line and route it. `ctx` supplies the collaborators
+ * so this stays free of process/stdio globals:
+ *   ctx.checkText(text) -> Promise<verdict>
+ *   ctx.writeToChild(line)     ctx.writeToClient(line)
+ *   ctx.onCheckStart()         ctx.onCheckSettle()      ctx.log(...)
+ * Returns the in-flight check Promise when a gated request triggers a check,
+ * otherwise undefined (pass-through / drop). Tests await the returned Promise.
+ */
+function handleClientLine(line, ctx) {
   const trimmed = line.trim();
   if (trimmed.length === 0) return; // ignore keepalive blank lines
 
@@ -266,7 +254,7 @@ const onClientLine = makeLineReader((line) => {
   } catch (_e) {
     // Not JSON we understand. Fail closed on the client->server path: we won't
     // forward opaque bytes to the downstream server. Drop it quietly.
-    log("dropping unparseable client line");
+    ctx.log("dropping unparseable client line");
     return;
   }
 
@@ -276,7 +264,7 @@ const onClientLine = makeLineReader((line) => {
   // Pass through anything that is not a gated *request* (notifications,
   // initialize, list operations, responses). Nothing to inspect.
   if (!method || !GATED_METHODS.has(method)) {
-    writeLineToChild(line);
+    ctx.writeToChild(line);
     return;
   }
 
@@ -284,25 +272,26 @@ const onClientLine = makeLineReader((line) => {
   const text = leaves.map((l) => l.value).join("\n");
   if (!text) {
     // Gated method but no extractable content => nothing to check.
-    writeLineToChild(line);
+    ctx.writeToChild(line);
     return;
   }
 
-  log("checking", method, "bytes=" + Buffer.byteLength(text));
+  ctx.log("checking", method, "bytes=" + Buffer.byteLength(text));
 
-  pendingChecks++;
-  checkText(text)
+  ctx.onCheckStart();
+  return ctx
+    .checkText(text)
     .then((verdict) => {
       switch (verdict.action) {
         case "allow":
-          writeLineToChild(line);
+          ctx.writeToChild(line);
           break;
         case "warn":
           // Forward, but emit the notice to stderr (client log). We cannot
           // inject UI into the MCP stream for a warn without risking protocol
           // confusion, so a log line is the safe surface.
-          if (verdict.notice) log("WARN:", verdict.notice);
-          writeLineToChild(line);
+          if (verdict.notice) ctx.log("WARN:", verdict.notice);
+          ctx.writeToChild(line);
           break;
         case "redact": {
           // Map the checker's byte spans back onto the live message and rewrite
@@ -315,53 +304,137 @@ const onClientLine = makeLineReader((line) => {
             verdict.redactions
           );
           if (rewritten !== null) {
-            if (verdict.notice) log("REDACT:", verdict.notice);
-            writeLineToChild(rewritten);
+            if (verdict.notice) ctx.log("REDACT:", verdict.notice);
+            ctx.writeToChild(rewritten);
           } else if (isRequest) {
-            respondBlocked(msg.id, verdict);
+            respondBlocked(msg.id, verdict, ctx.writeToClient);
           }
           break;
         }
         case "block":
         default:
-          if (isRequest) respondBlocked(msg.id, verdict);
+          if (isRequest) respondBlocked(msg.id, verdict, ctx.writeToClient);
           // If it were a notification (no id), silently drop — cannot respond.
           break;
       }
     })
     .catch((err) => {
       // Defensive: checkText never rejects, but never forward on surprise.
-      log("check error", err && err.message);
-      if (isRequest) respondBlocked(msg.id, failClosedVerdict("internal error"));
+      ctx.log("check error", err && err.message);
+      if (isRequest) {
+        respondBlocked(
+          msg.id,
+          failClosedVerdict("internal error"),
+          ctx.writeToClient
+        );
+      }
     })
     .then(() => {
       // Settled: this check no longer holds the child's stdin open.
+      ctx.onCheckSettle();
+    });
+}
+
+// ---- Process wiring (only when run directly) -------------------------------
+
+function main() {
+  // Usage: index.js <server-command> [args...]
+  // Everything after argv[2] is the real MCP server command line.
+  const serverCmd = process.argv[2];
+  const serverArgs = process.argv.slice(3);
+  if (!serverCmd) {
+    die(
+      "no downstream server command given. Usage: index.js <command> [args...]",
+      2
+    );
+  }
+
+  const child = spawn(serverCmd, serverArgs, {
+    // stdin/stdout piped so we can inspect; stderr inherited so the real
+    // server's diagnostics reach the client's logs untouched.
+    stdio: ["pipe", "pipe", "inherit"],
+    env: process.env,
+  });
+
+  child.on("error", (err) =>
+    die("failed to spawn downstream server: " + err.message, 1)
+  );
+  child.on("exit", (code, signal) => {
+    log("downstream exited", "code=" + code, "signal=" + signal);
+    // Mirror the child's exit so the client sees the server go away.
+    process.exit(code == null ? (signal ? 1 : 0) : code);
+  });
+
+  // Guard: do not close the downstream server's stdin while a checked message
+  // is still waiting to be forwarded (a gated request is forwarded only after
+  // its async check resolves; without this a client that closes stdin promptly
+  // could drop that write).
+  let pendingChecks = 0;
+  let clientStdinEnded = false;
+  const maybeEndChildStdin = () => {
+    if (clientStdinEnded && pendingChecks === 0) {
+      try {
+        child.stdin.end();
+      } catch (_e) {}
+    }
+  };
+
+  const ctx = {
+    checkText: (text) => checkText(text),
+    writeToChild: (line) => child.stdin.write(line + "\n"),
+    writeToClient: (line) => process.stdout.write(line + "\n"),
+    onCheckStart: () => {
+      pendingChecks++;
+    },
+    onCheckSettle: () => {
       pendingChecks--;
       maybeEndChildStdin();
-    });
-});
+    },
+    log,
+  };
 
-// ---- server -> client (pass through) --------------------------------------
+  const onClientLine = makeLineReader(
+    (line) => handleClientLine(line, ctx),
+    (size) => log("dropping oversized client line", "bytes=" + size)
+  );
+  const onServerLine = makeLineReader(
+    // Downstream responses/notifications are not gated; forward verbatim.
+    (line) => process.stdout.write(line + "\n"),
+    (size) => log("dropping oversized server line", "bytes=" + size)
+  );
 
-const onServerLine = makeLineReader((line) => {
-  // Downstream responses/notifications are not gated; forward verbatim.
-  writeLineToClient(line);
-});
+  process.stdin.on("data", onClientLine);
+  process.stdin.on("end", () => {
+    // Client closed. Defer ending the child's stdin until all in-flight verdict
+    // checks have drained, so no checked-then-allowed message is lost.
+    clientStdinEnded = true;
+    maybeEndChildStdin();
+  });
 
-// ---- Wire the streams ------------------------------------------------------
+  child.stdout.on("data", onServerLine);
 
-process.stdin.on("data", onClientLine);
-process.stdin.on("end", () => {
-  // Client closed. Defer ending the child's stdin until all in-flight verdict
-  // checks have drained, so no checked-then-allowed message is lost.
-  clientStdinEnded = true;
-  maybeEndChildStdin();
-});
+  // Keep the process alive on stdin errors rather than forwarding partial data.
+  process.stdin.on("error", (e) => log("stdin error", e && e.message));
+  child.stdin.on("error", (e) => log("child stdin error", e && e.message));
 
-child.stdout.on("data", onServerLine);
+  log("started; downstream:", serverCmd, serverArgs.join(" "));
+}
 
-// Keep the process alive on stdin errors rather than forwarding partial data.
-process.stdin.on("error", (e) => log("stdin error", e && e.message));
-child.stdin.on("error", (e) => log("child stdin error", e && e.message));
+if (require.main === module) {
+  main();
+}
 
-log("started; downstream:", serverCmd, serverArgs.join(" "));
+// ---- Exports (for tests) ---------------------------------------------------
+
+module.exports = {
+  INGEST_URL,
+  MAX_LINE_BYTES,
+  GATED_METHODS,
+  makeLogger,
+  failClosedVerdict,
+  checkText,
+  normalizeVerdict,
+  makeLineReader,
+  respondBlocked,
+  handleClientLine,
+};
