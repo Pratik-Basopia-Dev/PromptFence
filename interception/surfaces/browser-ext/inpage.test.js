@@ -160,18 +160,23 @@ test("fetch wrapper FAILS CLOSED when a send cannot be constructed (C2)", async 
   assert.strictEqual(of.calls.length, 0, "must not forward an uninspectable send");
 });
 
-test("fetch wrapper forwards a send with no extractable prompt", async () => {
+test("fetch wrapper FAILS CLOSED on an in-scope send with a non-empty body but no extractable prompt (B2)", async () => {
   const of = fakeFetch();
   const wrap = makeFetchWrapper({
     originalFetch: of,
     provider: chatgpt(),
     askVerdict: async () => blockVerdict("should not be called"),
   });
-  await wrap(CGPT_URL, { method: "POST", body: JSON.stringify({ messages: [] }) });
-  assert.strictEqual(of.calls.length, 1);
+  // A non-trivial body from which we extract nothing = schema drift. Blocking,
+  // not forwarding, is the fail-closed behavior.
+  await assert.rejects(
+    () => wrap(CGPT_URL, { method: "POST", body: JSON.stringify({ messages: [] }) }),
+    (e) => e.name === "AbortError"
+  );
+  assert.strictEqual(of.calls.length, 0, "must not forward an uninspectable send");
 });
 
-test("fetch wrapper forwards when the provider's extract throws", async () => {
+test("fetch wrapper FAILS CLOSED when the provider's extract throws on a non-empty body (B2)", async () => {
   const of = fakeFetch();
   const throwingProvider = {
     isSend: () => true,
@@ -185,8 +190,37 @@ test("fetch wrapper forwards when the provider's extract throws", async () => {
     provider: throwingProvider,
     askVerdict: async () => ({ action: "block" }),
   });
-  // extract throws => prompt "" => no verdict requested => forwarded untouched.
-  await wrap(CGPT_URL, { method: "POST", body: "{}" });
+  // extract throws => prompt "" => but the body is non-empty => fail closed.
+  await assert.rejects(
+    () => wrap(CGPT_URL, { method: "POST", body: "{}" }),
+    (e) => e.name === "AbortError"
+  );
+  assert.strictEqual(of.calls.length, 0);
+});
+
+test("fetch wrapper FAILS CLOSED when an in-scope send body is not JSON (B2)", async () => {
+  const of = fakeFetch();
+  const wrap = makeFetchWrapper({
+    originalFetch: of,
+    provider: chatgpt(),
+    askVerdict: async () => ({ action: "allow" }),
+  });
+  await assert.rejects(
+    () => wrap(CGPT_URL, { method: "POST", body: "not json at all" }),
+    (e) => e.name === "AbortError"
+  );
+  assert.strictEqual(of.calls.length, 0);
+});
+
+test("fetch wrapper forwards an in-scope send with a genuinely empty body", async () => {
+  const of = fakeFetch();
+  const wrap = makeFetchWrapper({
+    originalFetch: of,
+    provider: chatgpt(),
+    askVerdict: async () => ({ action: "block" }),
+  });
+  // Empty body carries nothing to inspect or leak; forwarding is correct.
+  await wrap(CGPT_URL, { method: "POST", body: "" });
   assert.strictEqual(of.calls.length, 1);
 });
 

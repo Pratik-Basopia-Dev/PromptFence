@@ -245,9 +245,21 @@
         }
       }
 
-      // No extractable prompt (empty turn, unrecognized shape) => nothing to
-      // check; forward untouched.
       if (!prompt.trim()) {
+        // We ALREADY classified this as an in-scope prompt-send. Getting no
+        // prompt out of a NON-EMPTY body means either the body was not JSON, or
+        // our reader is out of sync with the site (schema drift), or the payload
+        // was obfuscated. Forwarding it uninspected would be a fail-OPEN hole in
+        // the enforcement layer — the exact case where DLP silently stops
+        // working after a provider changes its wire shape. Fail closed instead.
+        const hasBody = bodyText.trim().length > 0;
+        if (hasBody) {
+          throw new DOMException(
+            "PromptFence could not inspect this request",
+            "AbortError"
+          );
+        }
+        // A genuinely empty body carries nothing to inspect or leak; forward it.
         return originalFetch(req);
       }
 
