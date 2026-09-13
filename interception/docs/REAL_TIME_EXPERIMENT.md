@@ -205,32 +205,86 @@ The blocked `tools/call` produced no file because PromptFence answered the clien
 directly and never forwarded it. The corresponding `pfcapture` log line shows
 `action":"block"`.
 
-### 2c. Wire it into a real GUI client (Claude Desktop, Cursor, …)
+### 2c. Real GUI client: VS Code (Copilot Agent mode) on Windows, service in WSL2
 
-Put the wrapper in the client's MCP config, passing the real server as its
-arguments (absolute paths). See [example/mcp/mcp.json](../example/mcp/mcp.json):
+This is the setup on this machine: **VS Code runs on the Windows host**, while
+the PromptFence service, `node`, and the wrapper all live in **WSL2
+(Ubuntu-20.04)**. The trick: VS Code launches an MCP server as a *Windows*
+process, so we must make it run the command *inside WSL* via `wsl.exe`. Then
+everything — the wrapper, the real server, and the `127.0.0.1:8788` service —
+shares the WSL network namespace and Linux paths.
+
+**Prerequisites (in WSL):** the two service processes from §0 are running.
+
+**Step 1 — create a sandbox the server may write to (in WSL):**
+
+```sh
+mkdir -p /tmp/pf-mcp-sandbox
+```
+
+**Step 2 — add the MCP server to VS Code.** Create `.vscode/mcp.json` in your
+workspace (or run **MCP: Open User Configuration** from the Command Palette for a
+global one). Use `wsl.exe` as the command so the whole chain runs in WSL:
 
 ```json
 {
-  "mcpServers": {
+  "servers": {
     "filesystem-guarded": {
-      "command": "node",
+      "type": "stdio",
+      "command": "wsl.exe",
       "args": [
-        "/abs/path/interception/surfaces/mcp-proxy/index.js",
-        "npx", "-y", "@modelcontextprotocol/server-filesystem", "/home/you/projects"
-      ],
-      "env": { "PROMPTFENCE_INGEST_URL": "http://127.0.0.1:8788/v1/promptfence/check" }
+        "-d", "Ubuntu-20.04", "-e",
+        "node",
+        "/home/ns-pbasopia/PromptFence/interception/surfaces/mcp-proxy/index.js",
+        "npx", "-y", "@modelcontextprotocol/server-filesystem",
+        "/tmp/pf-mcp-sandbox"
+      ]
     }
   }
 }
 ```
 
-Config file locations: **Claude Desktop** —
-`~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) or
-`%APPDATA%\Claude\claude_desktop_config.json` (Windows); **Cursor** —
-`~/.cursor/mcp.json`. Restart the client after editing. Then ask the model to
-write a file whose content contains `CONFIDENTIAL`: the tool call is blocked
-before the filesystem server runs; a benign write succeeds.
+Notes:
+
+- Paths are **Linux/WSL** paths (that's where the process runs), not Windows paths.
+- No `env` block is needed — the wrapper defaults to
+  `http://127.0.0.1:8788/v1/promptfence/check`, and inside WSL that reaches the
+  service directly.
+- `-d Ubuntu-20.04` pins the distro; drop it to use your default. `wsl.exe -e`
+  already sees `/usr/local/bin` on PATH, so bare `node`/`npx` resolve.
+
+**Step 3 — start it.** VS Code shows a **Start** action above the server entry
+in `mcp.json` (or run **MCP: List Servers → Start**). Confirm it's running with
+**MCP: List Servers**; if it fails, click **Show Output** for the server log.
+
+**Step 4 — use it in Copilot Chat.** Open Chat, switch the mode selector to
+**Agent**, and confirm the tools appear (the 🛠️ tools icon lists
+`filesystem-guarded`). Then try both cases:
+
+- **Blocked:** *"Create the file `/tmp/pf-mcp-sandbox/leak.txt` with the content
+  `this memo is CONFIDENTIAL`."* → the `write_file` tool call is refused by
+  PromptFence (`-32001`); the model reports the tool errored and **no file is
+  created**.
+- **Allowed:** *"Create `/tmp/pf-mcp-sandbox/ok.txt` with the content `hello
+  world`."* → forwarded to the real filesystem server; the file appears.
+
+**Step 5 — verify (in WSL):**
+
+```sh
+ls /tmp/pf-mcp-sandbox/     # ok.txt present, leak.txt absent
+```
+
+and the `pfcapture` log shows `action":"block"` for the blocked call.
+
+> **Verified invocation:** the exact command VS Code runs was tested end-to-end
+> from Windows into WSL —
+> `wsl.exe -d Ubuntu-20.04 -e node .../mcp-proxy/index.js npx -y @modelcontextprotocol/server-filesystem /tmp/pf-mcp-sandbox` —
+> blocking the CONFIDENTIAL write (no file) and allowing the benign write.
+>
+> **If VS Code is connected to WSL via Remote-WSL** (bottom-left shows
+> `WSL: Ubuntu-20.04`), MCP servers already run *inside* WSL — drop the
+> `wsl.exe`/`-d`/`-e` wrapper and use `"command": "node"` with the same Linux
+> args.
 
 ---
 
