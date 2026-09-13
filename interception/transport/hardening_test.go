@@ -1,12 +1,67 @@
 package transport
 
 import (
+	"context"
 	"net"
 	"testing"
 	"time"
 
 	"github.com/promptfence/s0/config"
+	"github.com/promptfence/s0/model"
 )
+
+// blockingEval stalls inside Evaluate until released (or its own ctx ends), so a
+// test can hold a client call mid-flight and observe how it reacts to caller
+// cancellation.
+type blockingEval struct{ release chan struct{} }
+
+func (b blockingEval) Evaluate(ctx context.Context, _ model.InterceptRequest) (model.Verdict, error) {
+	select {
+	case <-b.release:
+	case <-ctx.Done():
+	}
+	return model.Verdict{Action: model.ActionAllow}, nil
+}
+
+// TestSHMClientHonorsContextCancellation proves the P2 fix: once a slot is
+// checked out, a canceled caller context aborts the round trip promptly instead
+// of blocking until the (much longer) call timeout.
+func TestSHMClientHonorsContextCancellation(t *testing.T) {
+	cfg := shmTestConfig(t) // CallTimeoutMS == 2000
+	be := blockingEval{release: make(chan struct{})}
+	srv, err := serveSHM(cfg, be)
+	if err != nil {
+		t.Fatalf("serveSHM: %v", err)
+	}
+	defer srv.Close()
+
+	cli, err := newSHMClient(cfg)
+	if err != nil {
+		t.Fatalf("newSHMClient: %v", err)
+	}
+	defer cli.Close()
+	defer close(be.release) // let the parked server evaluation return
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		cancel()
+	}()
+
+	start := time.Now()
+	if _, err := cli.Evaluate(ctx, model.InterceptRequest{Body: []byte("hello")}); err == nil {
+		t.Fatal("expected an error when the context is canceled mid-call")
+	}
+	// Cancellation fires at ~150ms and aborts the round trip; discard() then
+	// synchronously redials (bounded by the 1s dial timeout, which fails here
+	// because every slot is held by a pooled conn), so a ctx-honoring call
+	// returns in ~1.15s. Had ctx been ignored, readSignal would instead block
+	// until the 2s call timeout before that same redial tail (~3s total). A 2s
+	// bound cleanly separates the two.
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Evaluate took %v: did not honor context cancellation (fell back to call timeout)", elapsed)
+	}
+}
 
 // TestSHMServerCloseIsIdempotent proves the B4 fix: Close() may be called more
 // than once (e.g. a deferred Close plus an explicit shutdown path) without

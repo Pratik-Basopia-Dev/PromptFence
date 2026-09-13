@@ -132,7 +132,7 @@ func (c *shmClient) Evaluate(ctx context.Context, ir model.InterceptRequest) (mo
 		c.arenaMu.RUnlock()
 		return model.Verdict{}, ErrEvaluate
 	}
-	v, dirty, err := c.roundTrip(sc, ir)
+	v, dirty, err := c.roundTrip(ctx, sc, ir)
 	c.arenaMu.RUnlock()
 	if dirty {
 		// The control channel desynced (timeout or I/O error) while the server
@@ -153,10 +153,37 @@ func (c *shmClient) Evaluate(ctx context.Context, ir model.InterceptRequest) (mo
 // failed or the reply was not a clean sigOK). Failures that occur before any
 // signal is sent, or after a clean sigOK is received, leave the channel in sync
 // and are reported dirty=false so the conn can be safely reused.
-func (c *shmClient) roundTrip(sc *shmConn, ir model.InterceptRequest) (model.Verdict, bool, error) {
+func (c *shmClient) roundTrip(ctx context.Context, sc *shmConn, ir model.InterceptRequest) (model.Verdict, bool, error) {
+	// Bound the exchange by the smaller of the configured call timeout and the
+	// caller's context deadline, and interrupt a blocked read/write promptly if
+	// the context is canceled — a blocking net.Conn op does not otherwise observe
+	// ctx, so without this a checked-out call ignores caller cancellation until
+	// callTimeout elapses.
+	deadline := time.Time{}
 	if c.callTimeout > 0 {
-		_ = sc.conn.SetDeadline(time.Now().Add(c.callTimeout))
+		deadline = time.Now().Add(c.callTimeout)
+	}
+	if d, ok := ctx.Deadline(); ok && (deadline.IsZero() || d.Before(deadline)) {
+		deadline = d
+	}
+	if !deadline.IsZero() {
+		_ = sc.conn.SetDeadline(deadline)
 		defer sc.conn.SetDeadline(time.Time{})
+	}
+	if done := ctx.Done(); done != nil {
+		stop := make(chan struct{})
+		// LIFO: this runs before the deadline-clearing defer above, so the watcher
+		// is stopped before we reset the deadline. SetDeadline is goroutine-safe.
+		defer close(stop)
+		go func() {
+			select {
+			case <-done:
+				// Force any parked read/write to fail now; the desynced conn is then
+				// reported dirty and discarded by the caller (fail closed).
+				_ = sc.conn.SetDeadline(time.Now())
+			case <-stop:
+			}
+		}()
 	}
 	reqBytes, err := proto.Marshal(reqToProto(ir))
 	if err != nil {
