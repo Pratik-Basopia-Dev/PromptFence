@@ -32,12 +32,29 @@
 // none should be added except behind an explicit, documented, opt-in debug flag.
 //
 // The rule is not relaxed at debug level. Debug records exist to explain S0's own
-// behaviour — which stage ran, how long it took, how many spans came back, which
-// slot served the round trip — and carry counts, sizes, durations, ids and
-// decisions only. The one thing debug records add beyond info is destination
-// hostnames for requests S0 chose NOT to inspect (proxy passthrough), because
-// "why was my app not captured?" is unanswerable without it; that is why the
-// level is opt-in and off by default.
+// behaviour — what the parser found, how long S1 took, which slot served the
+// round trip — and carry counts, sizes, durations, ids and decisions only. The one
+// thing debug records add beyond info is destination hostnames for requests S0
+// chose NOT to inspect (proxy passthrough), because "why was my app not
+// captured?" is unanswerable without it; that is why the level is opt-in and off
+// by default.
+//
+// # What earns a debug record
+//
+// A debug record must answer a question that no other record already answers. A
+// per-stage trace does not qualify: an incident is diagnosed from a handful of
+// distinguishing facts, and a record per stage buries them — at which point the
+// level stops being used, which costs more than the missing lines ever would. So:
+//
+//   - Log the fact, not the step. "The parser found 0 spans" is a diagnosis;
+//     "normalize finished" is not.
+//   - Do not time the same work at two layers. The transport records S1 round-trip
+//     latency, so no surface times its own Evaluate call.
+//   - Prefer conditional records for conditions. A slow admission is worth a line;
+//     the instant admission that happens every time is not.
+//   - Rare and load-bearing beats frequent and uniform. The shm recovery records
+//     fire almost never and explain an outage; a per-request "request received"
+//     fires always and explains nothing.
 package logger
 
 import (

@@ -44,26 +44,50 @@ func runAtLevel(t *testing.T, level, body string) string {
 
 // The regression this pins: -log-level debug used to be a no-op because the
 // codebase contained no Debug call sites at all, so debug and info produced
-// byte-identical output. Anything that removes the per-stage records brings that
-// back, and it is invisible until an incident.
-func TestDebugLevelEmitsPipelineStages(t *testing.T) {
+// byte-identical output. Anything that removes these records brings that back, and
+// it is invisible until an incident.
+func TestDebugLevelEmitsDiagnosticRecords(t *testing.T) {
 	out := runAtLevel(t, "debug", `{"model":"gpt-4","messages":[{"role":"user","content":"hello"}]}`)
 
 	if !strings.Contains(out, `"level":"debug"`) {
 		t.Fatalf("no debug records at debug level; -log-level debug is a no-op again.\n%s", out)
 	}
-	// Each stage boundary must be present: these are what let you tell "S1 was
-	// slow" from "we never parsed the body" from "we never got admitted".
+	// The two facts an ALLOW must leave behind: what the parser found (so "it
+	// ignored my prompt" is answerable) and what the provider did (so provider
+	// latency and relayed 4xx/5xx are separable from S0's own).
 	for _, msg := range []string{
-		"gateway: request received",
-		"gateway: admitted",
 		"gateway: normalized",
-		"gateway: evaluated",
-		"gateway: forwarding upstream",
 		"gateway: upstream responded",
 	} {
 		if !strings.Contains(out, msg) {
-			t.Errorf("missing debug stage %q\n%s", msg, out)
+			t.Errorf("missing debug record %q\n%s", msg, out)
+		}
+	}
+}
+
+// Volume is a correctness property here, not a preference: a debug level nobody
+// can read is a debug level nobody turns on. This pins the cap that the pruning
+// pass established, so re-adding a per-stage trace fails loudly rather than
+// quietly making an incident harder to diagnose. Raise the bound only alongside a
+// record that answers a question the existing ones do not.
+func TestDebugVolumePerRequestStaysSmall(t *testing.T) {
+	const maxDebugRecords = 4
+	out := runAtLevel(t, "debug", `{"model":"gpt-4","messages":[{"role":"user","content":"hello"}]}`)
+
+	// One request drove this log, so every debug record in it belongs to that
+	// request. The stub transport is in-process, so none of them come from shm.
+	if n := strings.Count(out, `"level":"debug"`); n > maxDebugRecords {
+		t.Errorf("one request produced %d debug records, want <= %d.\n%s", n, maxDebugRecords, out)
+	}
+	// Records deleted for saying nothing a neighbouring record did not already say.
+	for _, gone := range []string{
+		"gateway: request received",
+		"gateway: admitted",
+		"gateway: evaluated",
+		"gateway: forwarding upstream",
+	} {
+		if strings.Contains(out, gone) {
+			t.Errorf("pruned record %q is back; it duplicates an adjacent record\n%s", gone, out)
 		}
 	}
 }

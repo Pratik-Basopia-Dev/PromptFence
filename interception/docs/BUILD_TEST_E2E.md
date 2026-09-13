@@ -108,33 +108,41 @@ Troubleshooting).
 
 ## Diagnosing a request
 
-Add `-log-level debug` to `pfcapture` for one record per pipeline stage. It is off
-by default (it is per-request), and it carries counts, sizes and durations only —
-never prompt content. See §8 of
-[core-architecture.md](core-architecture.md) for the full record list.
+Start with the `pfcapture: effective config` line, which every run emits at
+startup without any extra flag: it is the configuration actually in force,
+defaults included, and it is the right thing to attach to a bug report.
+
+For anything it does not explain, add `-log-level debug`:
 
 ```sh
 go run ./cmd/pfcapture -config promptfence.yaml -log-level debug
 ```
 
-The first line is `pfcapture: effective config` — the configuration actually in
-force, defaults included, which is the right thing to attach to a bug report.
+That adds about three records per request — deliberately not a trace of every
+stage, only the facts that locate a fault. They carry counts, sizes and durations
+only, never prompt content. See §8 of [core-architecture.md](core-architecture.md)
+for the full record list.
 
 Reading a trace, in the order the questions usually get asked:
 
 - **"My app isn't being inspected."** Look for `proxy: CONNECT tunneled
-  uninspected` or `proxy: passthrough uninspected` and check the `host` field —
-  a host that fails `DetectTarget` is tunneled undecrypted by design.
+  uninspected` and check the `host` field — a host that fails `DetectTarget` is
+  tunneled undecrypted by design. `proxy: known host not inspected` is the rarer
+  case: a recognized host skipped because the request carried no body.
 - **"It found nothing in my prompt."** `… normalized` with `prompt_spans: 0` on a
   non-empty `body_bytes` means the parser did not recognize the request shape, so
   there was nothing to inspect. Non-zero spans means S1 looked and decided.
-- **"It's slow."** Compare `admit_wait` (queuing on `max_inflight`), `shm:
-  round trip` `took` (S1's own service time), and `gateway: upstream responded`
-  `took` (the provider). Exactly one of them will be large.
-- **"Everything is blocked / 502."** The `warn` line names the cause — a transport
-  error, a rejected verdict ceiling, or a refused upstream dial. Around an S1
-  restart, look for `shm: discarded dirty conn` followed by `shm: redialed` and
-  `shm: arena re-mapped`; that sequence is a successful automatic recovery.
+- **"It's slow."** Three numbers, and exactly one will be large: `shm: round trip`
+  `took` (S1's own service time), the same record's `pool_wait` (queuing on shm
+  `slots`), and `gateway: upstream responded` `took` (the provider). If none of
+  them is, look for a `… slow admission` record — it appears only when admission
+  queued for more than 25 ms, which means `max_inflight` is the constraint.
+- **"Everything is blocked / 502."** The `warn`/`error` line names the cause — a
+  transport error, a rejected verdict ceiling, or a refused upstream dial. In gRPC
+  mode `grpc: round trip failed` adds the status code, which separates "S1 is
+  down" from "S1 is slow" from "bad auth token". Around an S1 restart, look for
+  `shm: discarded dirty conn` followed by `shm: redialed` and `shm: arena
+  re-mapped`; that sequence is a successful automatic recovery.
 
 Add `-log-file /path/pf.log` to capture a trace to disk (Lumberjack rotates it at
 100 MB, keeping 5 gzipped backups for 30 days). Without it, logs go to stderr and

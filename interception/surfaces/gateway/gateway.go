@@ -159,20 +159,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // forward. Every early return is a fail-closed refusal; the upstream is contacted
 // only on the ALLOW/WARN/REDACT forward paths.
 func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, id string) {
-	// dbg is checked once: the per-stage debug records below are what make a
-	// production incident diagnosable without a reproduction, but their fields
-	// (time.Since, len scans) must not be computed when debug is off.
+	// dbg is checked once: the debug records below are what make a production
+	// incident diagnosable without a reproduction, but their fields (time.Since,
+	// len scans) must not be computed when debug is off.
 	dbg := g.logger.DebugEnabled()
-	var t0 time.Time
-	if dbg {
-		t0 = time.Now()
-		g.logger.Debug("gateway: request received",
-			zap.String("request_id", id),
-			zap.String("method", r.Method),
-			zap.String("path", r.URL.Path),
-			zap.Int64("content_length", r.ContentLength),
-		)
-	}
+	start := time.Now()
 
 	// 0. Admission control. Every step below holds a full body buffer in memory,
 	// so the number of requests allowed past this point is what bounds RSS —
@@ -184,12 +175,14 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, id string) {
 		refuse(w, http.StatusServiceUnavailable, "too many requests in flight")
 		return
 	}
-	if dbg {
-		// A non-trivial wait here is the signal that max_inflight is the
-		// bottleneck rather than S1 — the two look identical from the outside.
-		g.logger.Debug("gateway: admitted",
+	// Only a *slow* admission is worth a record. A successful instant admission is
+	// the norm and says nothing, but queueing here is indistinguishable from a slow
+	// S1 from the outside, and it is the one thing that points at max_inflight.
+	if wait := time.Since(start); wait > inflight.SlowWait {
+		g.logger.Debug("gateway: slow admission",
 			zap.String("request_id", id),
-			zap.Duration("admit_wait", time.Since(t0)),
+			zap.Duration("admit_wait", wait),
+			zap.Int("max_inflight", g.limiter.Cap()),
 		)
 	}
 	// Released here for every path that does not reach forward(); forward()
@@ -212,10 +205,6 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, id string) {
 	}
 
 	// 2. Normalize. Known-target parse failure => fail closed.
-	stage := t0
-	if dbg {
-		stage = time.Now()
-	}
 	ir, err := normalize.Normalize(id, model.SourceLocalGateway, g.target, r.Host, r.URL.Path, body)
 	if err != nil {
 		g.logger.Warn("gateway: normalize failed", zap.String("request_id", id), zap.String("target", string(g.target)))
@@ -225,32 +214,25 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, id string) {
 	if dbg {
 		// Span/attachment counts are how you tell "the parser found nothing" from
 		// "the engine decided nothing" — a silent ALLOW looks the same either way.
+		// This is the one per-request record this surface always emits, because it
+		// is the only place the parse result is observable at all.
 		g.logger.Debug("gateway: normalized",
 			zap.String("request_id", id),
 			zap.String("target", string(ir.Target)),
 			zap.Int("body_bytes", len(body)),
 			zap.Int("prompt_spans", len(ir.PromptSpans)),
 			zap.Int("attachments", len(ir.Attachments)),
-			zap.Duration("took", time.Since(stage)),
 		)
-		stage = time.Now()
 	}
 
-	// 3. Verdict from S1. Transport/engine error => fail closed.
+	// 3. Verdict from S1. Transport/engine error => fail closed. S1 round-trip
+	// latency is logged by the transport itself (one record per Evaluate), so
+	// there is deliberately none here: it would time the same call twice.
 	verdict, err := g.v.Evaluate(r.Context(), ir)
 	if err != nil {
 		g.logger.Warn("gateway: verdict unavailable", zap.String("request_id", id), zap.Error(err))
 		refuse(w, http.StatusBadGateway, "policy engine unavailable")
 		return
-	}
-	if dbg {
-		// Isolates S1 round-trip latency from S0's own work, which is the first
-		// question asked when the gateway "feels slow".
-		g.logger.Debug("gateway: evaluated",
-			zap.String("request_id", id),
-			zap.Duration("took", time.Since(stage)),
-			zap.Int("redactions", len(verdict.Redactions)),
-		)
 	}
 
 	// 4. Enforce the verdict. S0 never decides; it only applies verdict.Action.
@@ -339,13 +321,6 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, id string, bod
 	var t0 time.Time
 	if dbg {
 		t0 = time.Now()
-		g.logger.Debug("gateway: forwarding upstream",
-			zap.String("request_id", id),
-			zap.String("upstream_host", target.Host),
-			zap.String("upstream_path", target.Path),
-			zap.Int("body_bytes", len(body)),
-			zap.Bool("notice", notice != ""),
-		)
 	}
 
 	resp, err := g.client.Do(out)
@@ -361,10 +336,16 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, id string, bod
 	defer resp.Body.Close()
 	if dbg {
 		// Separates "upstream was slow" from "PromptFence was slow", and surfaces
-		// upstream 4xx/5xx that are otherwise relayed silently.
+		// upstream 4xx/5xx that are otherwise relayed silently. The resolved path is
+		// here rather than in a record of its own before the call: base-URL joining
+		// is what turns a working provider into a 404, and it is only worth seeing
+		// next to the status it produced.
 		g.logger.Debug("gateway: upstream responded",
 			zap.String("request_id", id),
 			zap.Int("status", resp.StatusCode),
+			zap.String("upstream_host", target.Host),
+			zap.String("upstream_path", target.Path),
+			zap.Bool("notice", notice != ""),
 			zap.Duration("took", time.Since(t0)),
 		)
 	}

@@ -7,13 +7,16 @@ import (
 	"time"
 
 	"github.com/promptfence/s0/config"
+	"github.com/promptfence/s0/internal/logger"
 	"github.com/promptfence/s0/model"
 	pb "github.com/promptfence/s0/proto"
+	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 type grpcClient struct {
@@ -106,11 +109,36 @@ func (c *grpcClient) Evaluate(ctx context.Context, ir model.InterceptRequest) (m
 	if c.token != "" {
 		ctx = metadata.AppendToOutgoingContext(ctx, "authorization", c.token)
 	}
+	dbg := logger.DebugEnabled()
+	var t0 time.Time
+	if dbg {
+		t0 = time.Now()
+	}
 	pv, err := c.stub.Evaluate(ctx, reqToProto(ir))
 	if err != nil {
+		// The gRPC status is kept here even though the caller gets the opaque
+		// ErrEvaluate sentinel: "unavailable" (S1 is down), "deadline exceeded" (S1
+		// is slow) and "unauthenticated" (a bad auth token) all reach the surface as
+		// the same 502, and this is the only place they are still distinguishable.
+		if dbg {
+			logger.Debug("grpc: round trip failed",
+				zap.String("code", status.Code(err).String()),
+				zap.Duration("took", time.Since(t0)),
+			)
+		}
 		return model.Verdict{}, ErrEvaluate
 	}
-	return verdictFromProto(pv), nil
+	v := verdictFromProto(pv)
+	if dbg {
+		// Parity with the shm client's round-trip record: S1 service time has to be
+		// visible in both transport modes, because the surfaces deliberately do not
+		// time Evaluate themselves.
+		logger.Debug("grpc: round trip",
+			zap.Duration("took", time.Since(t0)),
+			zap.String("action", string(v.Action)),
+		)
+	}
+	return v, nil
 }
 
 func (c *grpcClient) Close() error { return c.conn.Close() }

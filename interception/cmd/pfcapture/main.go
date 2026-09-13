@@ -116,9 +116,13 @@ func run(args runArgs) error {
 	// The effective configuration, once, at startup. Every incident triage starts
 	// with "what was this endpoint actually running?" — a question the config file
 	// on the machine cannot answer, because defaults fill in whatever it omits.
-	// Values only: no secrets (the gRPC auth token is read from an env var whose
-	// *name* is all that appears here).
-	log.Debug("pfcapture: effective config",
+	//
+	// At info, not debug: it costs one record per process lifetime, and putting it
+	// behind a flag would mean the first triage step is always "restart it with
+	// -log-level debug and reproduce", which is exactly what you cannot do with an
+	// incident that already happened. Values only: no secrets (the gRPC auth token
+	// is read from an env var whose *name* is all that appears here).
+	log.Info("pfcapture: effective config",
 		zap.String("config_path", args.cfgPath),
 		zap.String("transport_mode", cfg.Transport.Mode),
 		zap.Int("shm_slots", cfg.Transport.SharedMemory.Slots),

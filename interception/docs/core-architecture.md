@@ -395,6 +395,13 @@ is the "never silent" commitment in the log: `reason` is included so a BLOCK say
 header because S1 controls the string. Runs at fleet volume; nothing here is
 per-stage.
 
+Also at `info`, once per process: **`pfcapture: effective config`** — the
+configuration actually in force, defaults included. It is not behind the debug
+flag on purpose. Every triage begins with "what was this endpoint running?", and a
+question you can only answer by restarting with a flag is one you cannot answer
+about an incident that already happened. Values only; no secrets (the gRPC auth
+token is read from an env var whose *name* is all that appears).
+
 **`warn`/`error` — a refusal happened.** Every fail-closed path logs one, and each
 carries the *cause*: the transport error behind "policy engine unavailable", the
 dial error behind "upstream request failed", the ceiling behind "redaction
@@ -403,22 +410,26 @@ counts and span offsets — never body-derived text (verified for `transport` an
 `enforce`; `httpx` read failures are reported as an `error_type` only, because a
 parse-layer error can quote its input).
 
-**`debug` — S0 explaining itself.** Off by default; `-log-level debug`. One record
-per pipeline stage boundary, so a slow or wrong verdict can be attributed without
-a reproduction:
+**`debug` — S0 explaining itself.** Off by default; `-log-level debug`. Not a
+per-stage trace: a debug record exists only where it answers a question no other
+record answers, because a trace per stage buries the two or three lines that
+actually locate a fault. A normal request adds **two** records at the surface plus
+**one** from the transport.
 
 | Record | Answers |
 | --- | --- |
-| `pfcapture: effective config` | what this endpoint was actually running — defaults fill whatever the file omits |
-| `gateway/proxy: admitted` (`admit_wait`) | is `max_inflight` the bottleneck, or S1? |
-| `… normalized` (`prompt_spans`, `attachments`, `took`) | did the parser recognize the body at all? Zero spans on a non-empty body is the usual cause of "PromptFence ignored my data" |
-| `shm: conn acquired` (`pool_wait`) | requests queueing on the conn pool — `slots` (8) is low against `max_inflight` (16) |
-| `shm: round trip` (`took`, `dirty`) | true S1 service time, pool contention excluded |
-| `shm: discarded dirty conn` / `redialed` / `arena re-mapped` | the S1-restart recovery path, which is otherwise invisible: the redial-failure warning is throttled to one line per 30 s |
+| `… normalized` (`prompt_spans`, `attachments`) | did the parser recognize the body at all? Zero spans on a non-empty body is the usual cause of "PromptFence ignored my data" |
+| `shm: round trip` (`took`, `pool_wait`, `dirty`) — or `grpc: round trip` | S1's true service time (`took` excludes pool contention), and whether requests are queueing on the conn pool: non-zero `pool_wait` means `slots` (8) is low against `max_inflight` (16) |
+| `gateway: upstream responded` (`status`, `upstream_path`, `took`) | was the *provider* slow, and did it relay a 4xx/5xx? `upstream_path` is here because base-URL joining is what turns a working provider into a 404 |
 | `proxy: CONNECT tunneled uninspected` (`host`) | **why an app was not captured** — almost always a host that failed `DetectTarget` |
+| `proxy: known host not inspected` | rarer variant of the above: a host we *did* decrypt, then skipped for a bodyless method or nil body |
+| `… slow admission` (`admit_wait`, `max_inflight`) | is `max_inflight` the bottleneck, or S1? Logged only past `inflight.SlowWait` (25 ms) — an instant admission is the norm and says nothing |
 | `… redacted` (`body_bytes_before/after`) | did the rewrite actually change anything? |
+| `shm: acquire failed` (`tracked`, `slots`) | pool exhaustion, as distinct from a slow S1 — the two produce the same 502 |
+| `shm: discarded dirty conn` / `redialed` / `arena re-mapped` | the S1-restart recovery path, which is otherwise invisible: the redial-failure warning is throttled to one line per 30 s |
+| `grpc: round trip failed` (`code`) | which gRPC status is behind the 502 — `unavailable` (S1 down), `deadline exceeded` (S1 slow) and `unauthenticated` (bad token) are otherwise identical at the surface |
 
-Two rules hold this together, both enforced by tests:
+Three rules hold this together, all enforced by tests:
 
 - **Debug does not relax the DLP invariant.** Debug records carry counts, sizes,
   durations, ids and decisions. The one thing they add beyond `info` is
@@ -430,11 +441,16 @@ Two rules hold this together, both enforced by tests:
   `logger.DebugEnabled()` — a cached bool, since the level is fixed at `Init`.
   Zap would drop the record, but only after the caller had already built the
   fields.
+- **Debug must stay readable.** `TestDebugVolumePerRequestStaysSmall` caps the
+  records one request may produce and names the ones deleted for redundancy
+  (`request received`, `admitted`, `evaluated`, `forwarding upstream`), so a
+  per-stage trace cannot creep back. Corollaries applied throughout: never time
+  the same work at two layers (the transport owns S1 latency, so no surface times
+  its own `Evaluate`), and log conditions conditionally.
 
-`TestDebugLevelEmitsPipelineStages` exists because `-log-level debug` was once a
+`TestDebugLevelEmitsDiagnosticRecords` exists because `-log-level debug` was once a
 no-op: the flag was wired correctly but the codebase contained **zero** `Debug`
-call sites, so `debug` and `info` produced byte-identical output. The test fails
-if any stage record is removed.
+call sites, so `debug` and `info` produced byte-identical output.
 
 **Rotation** is Lumberjack's, and only when `-log-file` is set — the default is
 stderr, where retention belongs to whatever supervises the process. Defaults:

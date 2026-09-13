@@ -36,6 +36,23 @@ func New(n int) *Limiter {
 	return &Limiter{slots: make(chan struct{}, n)}
 }
 
+// SlowWait is the threshold above which a successful admission is worth a log
+// record. Admission normally takes the fast path in Acquire and costs nothing, so
+// logging every admission is pure noise; a wait past this point is long enough to
+// be part of a latency complaint, and is the only signal that distinguishes
+// "queued on max_inflight" from "S1 was slow" — they look identical from outside.
+const SlowWait = 25 * time.Millisecond
+
+// Cap reports the configured admission limit. A wait duration only means
+// something next to the number of slots being contended, so the diagnostic record
+// for a slow admission reports both. A nil (unlimited) Limiter reports 0.
+func (l *Limiter) Cap() int {
+	if l == nil {
+		return 0
+	}
+	return cap(l.slots)
+}
+
 // Acquire takes one slot, waiting up to wait for one to free. It returns a
 // release function on success and nil if the request must be refused (wait
 // elapsed, or ctx was canceled/timed out). The release function is safe to call

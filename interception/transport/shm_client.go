@@ -325,13 +325,13 @@ func (c *shmClient) Evaluate(ctx context.Context, ir model.InterceptRequest) (mo
 		}
 		return model.Verdict{}, err
 	}
+	// pool_wait is carried by the round-trip record below rather than one of its
+	// own: two records per Evaluate for one call is what made debug output
+	// unreadable, and the wait only means anything next to the service time it
+	// preceded.
+	var poolWait time.Duration
 	if dbg {
-		// A non-zero wait means requests are queueing on the conn pool: slots is
-		// too low relative to max_inflight (default 8 vs 16).
-		logger.Debug("shm: conn acquired",
-			zap.Int("slot", sc.slot),
-			zap.Duration("pool_wait", time.Since(t0)),
-		)
+		poolWait = time.Since(t0)
 		t0 = time.Now()
 	}
 
@@ -347,10 +347,15 @@ func (c *shmClient) Evaluate(ctx context.Context, ir model.InterceptRequest) (mo
 	v, dirty, err := c.roundTrip(ctx, sc, ir)
 	c.arenaMu.RUnlock()
 	if dbg {
-		// This is the true S1 service time, with pool contention already excluded.
+		// The one per-call record from this layer, and the only place S1's own
+		// service time is observable: took excludes pool contention, pool_wait is
+		// that contention (non-zero means slots is too low relative to
+		// max_inflight — 8 vs 16 by default). Every surface relies on this instead
+		// of timing Evaluate itself.
 		logger.Debug("shm: round trip",
 			zap.Int("slot", sc.slot),
 			zap.Duration("took", time.Since(t0)),
+			zap.Duration("pool_wait", poolWait),
 			zap.Bool("dirty", dirty),
 			zap.String("action", string(v.Action)),
 			zap.Error(err),

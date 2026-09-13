@@ -141,12 +141,13 @@ func New(c *ca.CA, v transport.Client, opts Options) (*goproxy.ProxyHttpServer, 
 	p.OnRequest().HandleConnectFunc(func(host string, ctx *goproxy.ProxyCtx) (*goproxy.ConnectAction, string) {
 		h := hostWithoutPort(host)
 		if normalize.DetectTarget(h) != model.TargetUnknown {
-			log.Debug("proxy: CONNECT mitm", zap.String("host", h))
+			// Deliberately unlogged: an MITM'd request goes on to emit a verdict
+			// record of its own, which proves interception happened and says more.
 			return &goproxy.ConnectAction{Action: goproxy.ConnectMitm, TLSConfig: tlsFor}, host
 		}
 		// Debug-only, and the single most useful record this surface emits: "my app
 		// is not being inspected" is almost always a host that failed
-		// DetectTarget, and nothing else reveals which host that was. It is a
+		// DetectTarget, and a tunneled host produces no other output at all. It is a
 		// destination hostname, not request content — see the DLP note in
 		// internal/logger.
 		log.Debug("proxy: CONNECT tunneled uninspected", zap.String("host", h))
@@ -180,13 +181,14 @@ func New(c *ca.CA, v transport.Client, opts Options) (*goproxy.ProxyHttpServer, 
 		// Passthrough anything we cannot/should not inspect: unknown provider,
 		// or a request that carries no body. Read nothing.
 		if target == model.TargetUnknown || req.Body == nil || !methodHasBody(req.Method) {
-			if dbg {
-				// Names the exact reason: an unknown host, a bodyless method, or a
-				// nil body all look identical in the info log (they emit nothing).
-				log.Debug("proxy: passthrough uninspected",
+			// Only the surprising case is logged: a host we decrypted *because* we
+			// recognized it, then skipped anyway. An unknown target here is routine
+			// and already covered once per connection by the CONNECT record above, so
+			// logging it again would add a line per request and no information.
+			if dbg && target != model.TargetUnknown {
+				log.Debug("proxy: known host not inspected",
 					zap.String("host", host),
 					zap.String("method", req.Method),
-					zap.Bool("known_target", target != model.TargetUnknown),
 					zap.Bool("has_body", req.Body != nil),
 				)
 			}
@@ -206,15 +208,15 @@ func New(c *ca.CA, v transport.Client, opts Options) (*goproxy.ProxyHttpServer, 
 			return req, refuse(req, http.StatusServiceUnavailable, "too many requests in flight")
 		}
 		defer release()
-		stage := start
-		if dbg {
-			log.Debug("proxy: admitted",
+		// Only a slow admission is worth a record (see the same check in the gateway
+		// and checksvc surfaces; all three share one process-wide limiter).
+		if wait := time.Since(start); wait > inflight.SlowWait {
+			log.Debug("proxy: slow admission",
 				zap.String("request_id", id),
 				zap.String("host", host),
-				zap.String("target", string(target)),
-				zap.Duration("admit_wait", time.Since(start)),
+				zap.Duration("admit_wait", wait),
+				zap.Int("max_inflight", limiter.Cap()),
 			)
-			stage = time.Now()
 		}
 
 		// Read the body bounded. Reading one byte past the cap is how over-limit is
@@ -238,28 +240,23 @@ func New(c *ca.CA, v transport.Client, opts Options) (*goproxy.ProxyHttpServer, 
 			return req, refuse(req, http.StatusBadRequest, "request could not be inspected")
 		}
 		if dbg {
+			// prompt_spans: 0 on a non-empty body is the parser failing to recognize
+			// the shape, which is otherwise indistinguishable from a clean ALLOW.
 			log.Debug("proxy: normalized",
 				zap.String("request_id", id),
 				zap.String("path", req.URL.Path),
 				zap.Int("body_bytes", len(body)),
 				zap.Int("prompt_spans", len(ir.PromptSpans)),
 				zap.Int("attachments", len(ir.Attachments)),
-				zap.Duration("took", time.Since(stage)),
 			)
-			stage = time.Now()
 		}
 
+		// S1 latency comes from the transport's own record; the verdict line below
+		// carries this surface's total duration.
 		verdict, err := v.Evaluate(req.Context(), ir)
 		if err != nil {
 			log.Warn("proxy: verdict unavailable", zap.String("request_id", id), zap.String("host", host), zap.Error(err))
 			return req, refuse(req, http.StatusBadGateway, "policy engine unavailable")
-		}
-		if dbg {
-			log.Debug("proxy: evaluated",
-				zap.String("request_id", id),
-				zap.Duration("took", time.Since(stage)),
-				zap.Int("redactions", len(verdict.Redactions)),
-			)
 		}
 
 		log.Info("proxy: verdict",

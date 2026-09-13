@@ -132,16 +132,15 @@ func (h *handler) handleCheck(w http.ResponseWriter, r *http.Request) {
 	// cannot attribute to a surface.
 	src, ok := h.resolveSource(r.Header.Get("X-PromptFence-Source"))
 	if !ok {
-		// The raw header is echoed at debug only: it is a surface tag the client
-		// chose (browser|mcp|local_gateway|proxy), not request content, and a
-		// misconfigured client is otherwise impossible to identify.
-		h.log.Warn("rejected request with unrecognized source", zap.String("id", id))
-		if dbg {
-			h.log.Debug("unrecognized source header",
-				zap.String("id", id),
-				zap.String("header", sanitizeLogValue(r.Header.Get("X-PromptFence-Source"))),
-			)
-		}
+		// The offending tag goes on the warn itself rather than a debug record
+		// beside it: it is the whole content of the diagnosis ("which client is
+		// misconfigured?"), and needing to restart at debug level to see it would
+		// make a one-line fix into a support round trip. It is a surface tag the
+		// client chose (browser|mcp|local_gateway|proxy), not request content.
+		h.log.Warn("rejected request with unrecognized source",
+			zap.String("id", id),
+			zap.String("header", sanitizeLogValue(r.Header.Get("X-PromptFence-Source"))),
+		)
 		h.respondBlock(w, http.StatusBadRequest, "unknown capture source")
 		return
 	}
@@ -183,16 +182,17 @@ func (h *handler) handleCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	if dbg {
-		// A visible admit_wait means max_inflight is the bottleneck, not S1.
-		h.log.Debug("admitted",
+	// Only a slow admission is worth a record; the fast path is the norm and says
+	// nothing. See the same check in the gateway and proxy surfaces — they contend
+	// for this one process-wide limiter, so the record has to exist in all three.
+	if wait := time.Since(start); wait > inflight.SlowWait {
+		h.log.Debug("slow admission",
 			zap.String("id", id),
 			zap.String("source", string(src)),
-			zap.String("target", string(target)),
-			zap.Duration("admit_wait", time.Since(start)),
+			zap.Duration("admit_wait", wait),
+			zap.Int("max_inflight", h.limiter.Cap()),
 		)
 	}
-	stage := start
 
 	// Read body with size limit
 	body, err := httpx.ReadBody(w, r, h.maxBodyBytes)
@@ -209,9 +209,6 @@ func (h *handler) handleCheck(w http.ResponseWriter, r *http.Request) {
 	}
 
 	bodySize := len(body)
-	if dbg {
-		stage = time.Now()
-	}
 
 	// Normalize
 	ir, err := normalize.Normalize(id, src, target, host, "/v1/promptfence/check", body)
@@ -234,12 +231,12 @@ func (h *handler) handleCheck(w http.ResponseWriter, r *http.Request) {
 			zap.Int("size", bodySize),
 			zap.Int("prompt_spans", len(ir.PromptSpans)),
 			zap.Int("attachments", len(ir.Attachments)),
-			zap.Duration("took", time.Since(stage)),
 		)
-		stage = time.Now()
 	}
 
-	// Evaluate
+	// Evaluate. S1 latency is reported by the transport, not here: the "check
+	// completed" record below already carries this handler's total duration, and
+	// timing the same call at both layers just doubles the log for one number.
 	verdict, err := h.client.Evaluate(r.Context(), ir)
 	if err != nil {
 		h.log.Error("evaluate failed",
@@ -250,14 +247,6 @@ func (h *handler) handleCheck(w http.ResponseWriter, r *http.Request) {
 		)
 		h.respondBlock(w, http.StatusBadGateway, "evaluation service unavailable")
 		return
-	}
-	if dbg {
-		// Isolates S1 latency from this handler's own work.
-		h.log.Debug("evaluated",
-			zap.String("id", id),
-			zap.Duration("took", time.Since(stage)),
-			zap.Int("redactions", len(verdict.Redactions)),
-		)
 	}
 
 	duration := time.Since(start)
