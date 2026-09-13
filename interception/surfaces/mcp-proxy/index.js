@@ -42,6 +42,7 @@
 
 const { spawn } = require("child_process");
 const http = require("http");
+const https = require("https");
 const { extractLeaves, rewriteWithRedactions } = require("./redact");
 
 // ---- Ingest contract ------------------------------------------------------
@@ -124,10 +125,26 @@ function checkText(text, ingestUrl, timeoutMs) {
       return;
     }
 
-    const req = http.request(
+    // Pick the transport and default port from the scheme so an https:// ingest
+    // URL is honored (an http.request against a TLS listener, or the wrong :80
+    // default, would otherwise silently fail closed on every request).
+    let transport;
+    let defaultPort;
+    if (url.protocol === "https:") {
+      transport = https;
+      defaultPort = 443;
+    } else if (url.protocol === "http:") {
+      transport = http;
+      defaultPort = 80;
+    } else {
+      resolve(failClosedVerdict("unsupported ingest URL scheme"));
+      return;
+    }
+
+    const req = transport.request(
       {
         hostname: url.hostname,
-        port: url.port || 80,
+        port: url.port || defaultPort,
         path: url.pathname + url.search,
         method: "POST",
         headers: {

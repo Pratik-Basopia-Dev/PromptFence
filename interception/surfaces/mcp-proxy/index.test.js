@@ -270,6 +270,26 @@ test("checkText fails closed on timeout", async (t) => {
   assert.match(v.reason, /timed out/);
 });
 
+test("checkText fails closed on an unsupported ingest URL scheme", async () => {
+  const v = await checkText("x", "ftp://127.0.0.1/v1/promptfence/check");
+  assert.strictEqual(v.action, "block");
+  assert.match(v.reason, /unsupported ingest URL scheme/);
+});
+
+test("checkText uses the TLS transport for an https ingest URL", async (t) => {
+  // Point an https:// URL at a plaintext HTTP server. A correct client speaks
+  // TLS and the handshake fails (fail closed); a client that wrongly used the
+  // http module would instead parse a verdict. Asserting block proves the
+  // scheme selected the https transport.
+  const { url } = await startIngest(t, {
+    status: 200,
+    body: JSON.stringify({ action: "allow" }),
+  });
+  const httpsURL = url.replace(/^http:/, "https:");
+  const v = await checkText("x", httpsURL);
+  assert.strictEqual(v.action, "block");
+});
+
 // --- handleClientLine --------------------------------------------------------
 
 // makeCtx builds a handler context whose checkText resolves `verdict`, recording
