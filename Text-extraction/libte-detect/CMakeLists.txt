@@ -30,7 +30,11 @@ target_include_directories(libte_detect
           $<INSTALL_INTERFACE:include>
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_features(libte_detect PUBLIC cxx_std_20)
-set_target_properties(libte_detect PROPERTIES OUTPUT_NAME te-detect)
+# OUTPUT_NAME: the archive is libte-detect.a. EXPORT_NAME: consumers write
+# te::detect, matching the in-tree ALIAS above, so a consumer's CMake reads the
+# same whether it uses the installed package or add_subdirectory().
+set_target_properties(libte_detect PROPERTIES OUTPUT_NAME te-detect
+                                              EXPORT_NAME detect)
 te_set_warnings(libte_detect)
 te_apply_sanitizers(libte_detect)
 te_apply_coverage(libte_detect)
@@ -59,3 +63,30 @@ option(TE_DETECT_FUZZ "Build the libFuzzer target (requires Clang)" OFF)
 if(TE_DETECT_FUZZ OR TE_FUZZ)
   add_subdirectory(fuzz)
 endif()
+
+# --- Install ---------------------------------------------------------------
+# include/te/detect.h is the entire public surface. src/detect_internal.h must
+# never be installed: ZipEntry::name is a string_view aliasing the *caller's*
+# buffer, so a consumer given that header could build a type whose views dangle
+# the moment the input buffer dies. Install include/te wholesale (it holds exactly
+# one file) and nothing from src/.
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+
+install(TARGETS libte_detect EXPORT teDetectTargets
+        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+install(FILES include/te/detect.h
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/te")
+install(EXPORT teDetectTargets NAMESPACE te::
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/teDetect"
+        FILE teDetectTargets.cmake)
+
+configure_package_config_file(cmake/teDetectConfig.cmake.in
+  "${CMAKE_CURRENT_BINARY_DIR}/teDetectConfig.cmake"
+  INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/teDetect")
+write_basic_package_version_file(
+  "${CMAKE_CURRENT_BINARY_DIR}/teDetectConfigVersion.cmake"
+  VERSION 0.1.0 COMPATIBILITY SameMajorVersion)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/teDetectConfig.cmake"
+              "${CMAKE_CURRENT_BINARY_DIR}/teDetectConfigVersion.cmake"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/teDetect")

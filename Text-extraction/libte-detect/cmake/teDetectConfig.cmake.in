@@ -1,0 +1,6 @@
+@PACKAGE_INIT@
+
+# libte-detect has no dependencies to find: no third-party library, and it does
+# not use threads. So the config file only needs to pull in the exported target.
+include("${CMAKE_CURRENT_LIST_DIR}/teDetectTargets.cmake")
+check_required_components(teDetect)
