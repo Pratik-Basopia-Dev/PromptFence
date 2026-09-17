@@ -14,6 +14,7 @@ if(NOT DEFINED PROJECT_NAME OR NOT PROJECT_NAME STREQUAL "promptfence_te")
 endif()
 
 add_library(libte_detect STATIC
+  src/format_table.cpp
   src/identify.cpp)
 add_library(te::detect ALIAS libte_detect)
 
@@ -29,6 +30,7 @@ te_apply_coverage(libte_detect)
 
 if(TE_BUILD_TESTS)
   add_executable(te_detect_tests
+    test/test_format_table.cpp
     test/test_identify.cpp)
   target_link_libraries(te_detect_tests PRIVATE libte_detect GTest::gtest_main)
   target_include_directories(te_detect_tests PRIVATE

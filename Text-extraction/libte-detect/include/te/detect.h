@@ -22,8 +22,59 @@ namespace te::detect {
 /// Deliberately coarser than the extension list. `Verdict::extension` and
 /// `Verdict::mime` carry the specific type; `Format` carries the structure, so
 /// libte-redact dispatches on a value rather than string-matching a MIME type.
+///
+/// Values are not stable ABI and must not be serialised. Add new enumerators
+/// immediately before kCount.
 enum class Format : std::uint16_t {
   Unknown = 0,  ///< Not recognised. Never a guess — see identify().
+  Binary,       ///< Recognised as *not* text, and nothing more specific.
+
+  // --- Redactable by byte replacement (redaction doc §3.2, §5.1) -----------
+  PlainText,    ///< txt, md, csv, tsv, yaml, toml, ini, log, rst, adoc, tex, and all source code.
+  Markup,       ///< Standalone xml, html, xhtml. Entity-aware: see the header note above.
+
+  // --- Redactable via a JSON DOM (redaction doc §5.1 steps 4-7) -----------
+  Json,
+  JsonLines,    ///< jsonl / ndjson: one independent JSON document per line.
+  Notebook,     ///< ipynb. JSON with a schema whose keys must not be redacted.
+
+  // --- Redactable via the zip+XML writer (redaction doc §5.2) -------------
+  OoxmlWord,        ///< docx, docm, dotx, dotm
+  OoxmlExcel,       ///< xlsx, xlsm, xltx, xltm
+  OoxmlPowerPoint,  ///< pptx, pptm, potx, ppsx
+  OdfText,          ///< odt, ott
+  OdfSpreadsheet,   ///< ods, ots
+  OdfPresentation,  ///< odp, otp
+  OdfGraphics,      ///< odg
+  Epub,             ///< epub: a zip of XHTML, same writer.
+
+  // --- Redactable by painting pixels (redaction doc §5.3) -----------------
+  RasterPng,
+  RasterBmp,
+  RasterTiff,
+
+  // --- Identified but on the block list (redaction doc §3.5) --------------
+  OoxmlBinary,  ///< xlsb. Binary worksheet parts: no text nodes to edit.
+  Pdf,          ///< Blocked: bytes are not characters, and glyph geometry leaks.
+  Jpeg,         ///< Blocked: lossy, so masking changes every pixel outside the mask.
+  Gif,
+  WebP,         ///< Blocked pending a VP8L-vs-VP8 chunk-type check.
+  Svg,          ///< Blocked: text can be a font-path outline, unfixable by string match.
+  Rtf,          ///< Blocked: control-word structured, \u escapes, \bin runs.
+  OleCompound,  ///< doc, xls, ppt, msg, and encrypted OOXML. CFB; no permissive writer.
+  Sqlite,
+  Parquet,
+
+  // --- Generic archives: is_container is true only for these --------------
+  ArchiveZip,
+  ArchiveTar,
+  ArchiveGzip,
+  ArchiveBzip2,
+  ArchiveXz,
+  Archive7z,
+  ArchiveRar,
+
+  kCount  ///< Past-the-end sentinel. Not a format.
 };
 
 /// The resolved type. Trivially copyable, 40 bytes, no owned storage.
