@@ -284,6 +284,13 @@ ZipInfo walk_central_directory(std::span<const std::byte> buf, ZipEntryFn visit,
   end.cd_offset = r.u32(eocd + 16, ok);
   // Invariant: ok is true here; find_eocd proved the fixed record fits.
 
+  // A saturated field means "look in the Zip64 record", and no Zip64 record when
+  // one is required is malformed. Note 0xFFFF is also a *legal* entry count for a
+  // non-Zip64 archive holding exactly 65535 entries: such an archive is reported
+  // Malformed here. That is a deliberate trade -- it is far above
+  // kMaxEntriesVisited, so the walk would stop early on it in any case, and the
+  // alternative is to distinguish the two by trusting the count we are trying to
+  // validate.
   const bool saturated = end.entries == 0xFFFFU || end.cd_size == 0xFFFFFFFFU ||
                          end.cd_offset == 0xFFFFFFFFU;
   if (saturated && !read_zip64(r, eocd, end)) {

@@ -302,7 +302,14 @@ ZipInfo walk_central_directory(std::span<const std::byte> buf, ZipEntryFn visit,
 
 /// Bytes scanned when looking for a CFB stream name. A directory sector can be
 /// anywhere in the file, and an unbounded scan over 32 MiB is a latency hazard;
-/// 1 MiB covers the directory of every real encrypted Office document.
+/// 1 MiB covers the directory of every real encrypted Office document. A miss is a
+/// missed flag, never a false one.
+///
+/// Cost note: within that window the scan tests one candidate per 128-byte
+/// directory-entry slot, not one per byte, so a compound file costs ~1/128th of the
+/// comparisons it did when the name was searched for anywhere. It is still the most
+/// expensive path in the library by a wide margin, and in an -O0 coverage or Debug
+/// build it is slower again by more than an order of magnitude -- benchmark Release.
 inline constexpr std::size_t kCfbScanLimit = 1U << 20;
 
 struct ContainerInfo {
@@ -320,6 +327,10 @@ struct ContainerInfo {
   /// (walk_failed, including the legitimate-prefix NoEndRecord case) and a walk
   /// capped at kMaxEntriesVisited, which reports ZipStatus::Ok. The second is the
   /// dangerous one -- nothing else in the result hints that the answer is partial.
+  ///
+  /// `format` is a lower bound in the same sense: a document whose recognisable
+  /// main part sits past the cap stays ArchiveZip (and so is_container true), which
+  /// is why a caller weighing recursion must read this flag as well.
   bool   structure_incomplete{};
 };
 

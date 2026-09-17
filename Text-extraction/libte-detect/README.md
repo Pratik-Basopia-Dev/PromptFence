@@ -13,9 +13,24 @@ te::detect::Verdict v = te::detect::identify(head, filename_hint);
 //   v.mime          resolved MIME type
 //   v.extension     canonical extension, lowercase, no dot
 //   v.is_container  generic archive: the caller *may* recurse
-//   v.is_encrypted  CFB magic, encrypted ZIP entry, or OOXML EncryptedPackage
-//   v.is_signed     OPC signature part present
+//   v.is_encrypted  an encrypted ZIP entry, or a compound file carrying an
+//                   OOXML EncryptedPackage stream. NOT set by the CFB magic
+//                   alone: a plain legacy .doc is a compound file and is not
+//                   encrypted.
+//   v.is_signed     OPC or ODF signature part present
+//   v.structure_incomplete
+//                   the container could not be fully enumerated, so the two
+//                   flags above are lower bounds: true is reliable, false
+//                   means "not observed", not "absent"
 ```
+
+`structure_incomplete` is the one field a security decision must not ignore. It is
+set when the central directory could not be read — truncated, malformed, or only a
+prefix of the file was supplied — or when the 4096-entry visit cap was reached
+before the directory ended. An archive can hide an encrypted entry behind 4200
+padding entries, and one flipped byte in the end record makes the directory
+unreadable; in both cases `is_encrypted` is false because nothing was observed, not
+because nothing is there.
 
 `identify()` is the only public symbol. There is no state to construct, no handle
 to own, and no initialisation call.
@@ -29,9 +44,14 @@ to own, and no initialisation call.
 - **Content wins over the name.** A PDF renamed `notes.txt` resolves to
   `Format::Pdf`. The hint is consulted only where the bytes genuinely cannot
   decide — chiefly *which* member of the ZIP family a bare ZIP is — and never to
-  override the bytes.
-- **Is it an archive worth recursing into, is it encrypted, is it signed?** Three
-  booleans, so the caller does not re-parse the container to find out.
+  override the bytes. When a ZIP's structure could not be read, the hint still
+  names the family (that is the useful common-case answer for a prefix), but the
+  verdict says so through `structure_incomplete` instead of presenting the hint's
+  answer as though the bytes had confirmed it.
+- **Is it an archive worth recursing into, is it encrypted, is it signed — and was
+  the answer actually observed?** Four booleans, so the caller does not re-parse the
+  container to find out, and is not left reading an absence of evidence as evidence
+  of absence.
 
 ## What it deliberately does not do
 
@@ -39,9 +59,26 @@ to own, and no initialisation call.
   it. Acquiring bytes is the caller's job and the caller's capability.
 - **It does not guess.** Unrecognised input is `Format::Unknown` with MIME
   `application/octet-stream` — never a plausible-looking answer for something it
-  did not recognise.
+  did not recognise. Signatures of three bytes or fewer are not trusted on their
+  own, because `BM` and `BZh` are printable ASCII that occur in ordinary text: each
+  carries a second structural check (a BMP's DIB header size and declared file
+  size, bzip2's level digit and block magic, gzip's method byte, the JPEG segment
+  marker after the SOI), and a pattern whose corroboration fails is not a match. A
+  CSV whose first column is `BMI` is text.
 - **It does not extract text, parse documents, or decompress.** The ZIP walker
-  reads the central directory only; it never inflates an entry.
+  reads the central directory, and nothing is ever inflated. There is exactly one
+  read of entry *content*: the OCF `mimetype` entry, which the format requires to
+  be the first entry and STORED, and which is read only after the central
+  directory's local-header offset (+42) and the local header's own method field
+  (+8) have both been checked to agree. Nothing else in an archive is read.
+- **It does not chase text structure.** The text path recognises `<?xml`, `<svg`,
+  `<!DOCTYPE html` and `<html` after an optional BOM and up to 512 bytes of leading
+  whitespace, so an SVG renamed `.txt` is still `Format::Svg` — which matters
+  because Svg is block-listed and PlainText is not. `Json`, `JsonLines` and
+  `Notebook` are **hint-only**: telling them apart, or telling them from prose that
+  opens with a brace, needs a parser. Without a matching hint they resolve to
+  `PlainText`, which is in the same redactable-by-byte-replacement group, so the
+  loss is precision rather than safety. A `.ipynb` renamed `.json` reports `Json`.
 - **It does not validate.** "This is a PNG" means the bytes begin like a PNG, not
   that the PNG is well-formed. A verdict is a routing decision, not a
   certification.
@@ -94,8 +131,11 @@ them, or send them across a version boundary; new enumerators are inserted befor
 
 ## Building and linking
 
-Requires C++20: GCC 11+, Clang 14+, MSVC 19.29+, AppleClang 13+. No third-party
-dependency, no `find_package` in the library, nothing to vendor.
+Requires C++20: GCC 11+, Clang 14+, MSVC 19.29+. Apple Clang is matched by the
+same `Clang` branch of the superbuild's version check, so its floor is AppleClang
+14 — and it is untested here, as are MSVC and every non-`linux-x86_64` target (see
+Platforms). No third-party dependency, no `find_package` in the library, nothing to
+vendor.
 
 As an installed package:
 
@@ -127,24 +167,35 @@ exported target cannot leak it.
 
 ## Tests and gates
 
+**These five commands are the release gate. A CI job for this component must run
+exactly them, from a clean checkout, and fail the build on any non-zero exit.** No
+CI configuration is checked in here on purpose — the commands are the contract, and
+they are runnable by hand in the same form.
+
 ```bash
 cd Text-extraction
 
-# Suite (132 tests)
+# 1. Suite (165 tests)
 cmake -S . -B build -DCMAKE_CXX_COMPILER=g++-11
 cmake --build build -j"$(nproc)" && ctest --test-dir build --output-on-failure
 
-# ASan + UBSan
+# 2. ASan + UBSan
 cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DTE_SANITIZE="address;undefined" \
   -DCMAKE_CXX_COMPILER=g++-11
 cmake --build build-asan -j"$(nproc)" && ctest --test-dir build-asan --output-on-failure
 
-# TSan (its own build directory: ASan and TSan cannot be combined)
-cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug -DTE_SANITIZE=thread \
+# 3. TSan (its own build directory: ASan and TSan cannot be combined).
+#    `setarch -R` is required, not optional, on kernels whose ASLR entropy TSan
+#    rejects -- including stock WSL2. Without it TSan aborts with "unexpected
+#    memory mapping" while gtest_discover_tests runs the binary at build time, and
+#    make then DELETES the executable, after which `ctest --test-dir build-tsan`
+#    reports te_detect_tests_NOT_BUILT and runs nothing while looking green-ish.
+setarch -R cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug -DTE_SANITIZE=thread \
   -DCMAKE_CXX_COMPILER=g++-11
-cmake --build build-tsan -j"$(nproc)" && ctest --test-dir build-tsan --output-on-failure
+setarch -R cmake --build build-tsan -j"$(nproc)"
+setarch -R ctest --test-dir build-tsan --output-on-failure
 
-# Gates
+# 4, 5. Gates
 ./scripts/check-no-syscalls.sh build/libte-detect/libte-detect.a
 ./scripts/check-coverage.sh            # deletes and rebuilds build-cov, floor 100%
 ```
@@ -169,6 +220,13 @@ cmake --build build-fuzz -j"$(nproc)"
   -runs=200000 -max_len=8192 -print_final_stats=1
 ```
 
+`fuzz/corpus/` holds 18 committed seeds, generated from the test fixtures by
+`te_detect_make_corpus` (see `fuzz/corpus/README.md` for the command). They are not
+a nicety: from an empty corpus a random tail after `PK\x05\x06` essentially never
+satisfies the end-record plausibility check, so the central-directory walk, the
+Zip64 record, the `mimetype` content read and the CFB directory scan are all
+unreachable for the fuzzer.
+
 `te_detect_fuzz` is libFuzzer and needs Clang. `te_detect_fuzz_standalone`, built
 by any compiler, drives the *same* `LLVMFuzzerTestOneInput` with deterministic
 pseudo-random inputs, so the harness's invariants are still exercised on a
@@ -179,11 +237,15 @@ buffer has been freed.
 
 ## Platforms
 
-Built and tested on `linux-x86_64`. Source-portable by construction to
+**Verified on `linux-x86_64` only** (GCC 11, this kernel): that is where the suite,
+both sanitizer builds and both gates were actually run. Everything below is
+inspection, not measurement. Source-portable by construction to
 `linux-aarch64`, `macos-x86_64`, `macos-arm64`, and `windows-x86_64`: there is no
 `#ifdef` on target, no endianness assumption (all multi-byte fields are read
 byte-wise as little-endian), no dependence on `char`'s signedness, and no
-platform API. Warnings are errors on all four toolchains.
+platform API. Warnings are configured as errors for all four toolchains, but only
+GCC's have been exercised; MSVC `/W4 /WX /permissive-` on this code is the residual
+build risk.
 
 ## Layout
 
@@ -194,7 +256,7 @@ libte-detect/
 ├── src/tables.cpp          static format/extension/signature tables and lookups
 ├── src/identify.cpp        hint parsing, text heuristic, ZIP walk, precedence
 ├── test/                   fixtures + the GoogleTest suites
-└── fuzz/                   libFuzzer harness, standalone driver, corpus
+└── fuzz/                   libFuzzer harness, standalone driver, corpus + generator
 ```
 
 Test code may allocate freely and does. The library may not, and does not.

@@ -26,6 +26,16 @@ if(NOT "address" IN_LIST TE_SANITIZE)
     "-DTE_SANITIZE=address;undefined for a meaningful run.")
 endif()
 
+# The seed-corpus generator. It writes files, so it is deliberately a separate
+# executable that links the *test* fixtures; nothing here is part of the library.
+# Without seeds a coverage-guided run essentially never reaches the central
+# directory walk, because a random tail after PK\x05\x06 does not satisfy
+# eocd_is_plausible.
+add_executable(te_detect_make_corpus make_corpus.cpp ../test/fixtures.cpp)
+target_include_directories(te_detect_make_corpus PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../test)
+target_link_libraries(te_detect_make_corpus PRIVATE libte_detect)
+te_set_warnings(te_detect_make_corpus)
+
 add_executable(te_detect_fuzz_standalone fuzz_identify.cpp fuzz_driver_standalone.cpp)
 target_link_libraries(te_detect_fuzz_standalone PRIVATE libte_detect)
 te_set_warnings(te_detect_fuzz_standalone)

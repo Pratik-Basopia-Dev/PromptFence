@@ -49,7 +49,8 @@ function(te_define_coverage_target)
             --output-file coverage.raw -q
     # Keep only product code sources (src/ and include/ trees): test files are
     # ~100% covered by construction, so counting them inflates the ratio and defeats
-    # the 95% gate. Standard library headers and GoogleTest are also excluded.
+    # the gate, whose floor is 100% (see scripts/check-coverage.sh). Standard library
+    # headers and GoogleTest are also excluded.
     COMMAND ${TE_LCOV} ${_lcov_common} --extract coverage.raw
             "${CMAKE_SOURCE_DIR}/libte-*/src/*" "${CMAKE_SOURCE_DIR}/libte-*/include/*"
             --output-file coverage.info -q
