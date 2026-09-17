@@ -1,9 +1,0 @@
-# Build trees and editor droppings for the Text Extraction components.
-# Only build artefacts belong here; source exclusions belong in the repo root.
-build/
-build-*/
-*.gcda
-*.gcno
-*.gcov
-coverage/
-coverage.info
