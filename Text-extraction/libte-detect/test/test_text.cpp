@@ -65,6 +65,7 @@ TEST(ClassifyText, StructurallyInvalidUtf8IsBinary) {
       {bytes_of({0xBF}), "likewise"},
       {bytes_of({0xF8, 0x88, 0x80, 0x80, 0x80}), "5-byte form: never valid UTF-8"},
       {bytes_of({0xFE}), "0xFE is not a legal UTF-8 lead byte"},
+      {bytes_of({0xFE, 0x41}), "0xFE followed by something other than 0xFF: not a BOM"},
       {bytes_of({0xFF, 'x'}), "0xFF is not a legal lead byte, and this is not a BOM"},
       {bytes_of({0xC0, 0xAF}), "overlong encoding of '/' -- a classic bypass"},
       {bytes_of({0xC1, 0x81}), "overlong encoding of 'A'"},

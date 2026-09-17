@@ -13,11 +13,13 @@ constexpr bool is_permitted_control(std::uint8_t b) noexcept {
   return b == 0x09 || b == 0x0A || b == 0x0B || b == 0x0C || b == 0x0D;
 }
 
-/// Expected total length of a UTF-8 sequence from its lead byte, or 0 when the
-/// byte cannot begin one. 0xC0/0xC1 are rejected here: every sequence they
-/// could introduce is an overlong encoding of an ASCII character.
+/// Expected total length of a multi-byte UTF-8 sequence from its lead byte, or 0
+/// when the byte cannot begin one. 0xC0/0xC1 are rejected here: every sequence
+/// they could introduce is an overlong encoding of an ASCII character.
+///
+/// Precondition: lead >= 0x80. The scan handles ASCII inline before reaching
+/// here, so a `lead < 0x80` arm would be unreachable by any input.
 constexpr std::size_t sequence_length(std::uint8_t lead) noexcept {
-  if (lead < 0x80) return 1;
   if (lead < 0xC2) return 0;  // 0x80-0xBF bare continuation; 0xC0-0xC1 overlong
   if (lead < 0xE0) return 2;
   if (lead < 0xF0) return 3;
