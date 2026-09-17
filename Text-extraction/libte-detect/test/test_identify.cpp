@@ -651,6 +651,11 @@ TEST(Zip, EndRecordCandidateAtBufferEndWithInsufficientBytesIsRejected) {
   EXPECT_EQ(walk_central_directory(span_of(buf), nullptr, nullptr).status,
             ZipStatus::NoEndRecord)
       << "candidate at size - 4 cannot be validated; comment_len read is out of bounds";
+  // NoEndRecord is ZipInfo's default, so the assertion above also passes for a
+  // walker that does nothing at all. The positive control makes the pair a real
+  // oracle: the same signature with the record's remaining 18 bytes present is Ok.
+  const auto complete = concat({bytes_of({'P', 'K', 0x05, 0x06}), repeat(std::byte{0}, 18)});
+  EXPECT_EQ(walk_central_directory(span_of(complete), nullptr, nullptr).status, ZipStatus::Ok);
 }
 
 // the second-iteration guard fires when search_end shrinks below 22.
@@ -670,6 +675,13 @@ TEST(Zip, SecondIterationWithSearchEndBelowFixedLengthYieldsNoEndRecord) {
   EXPECT_EQ(walk_central_directory(span_of(buf), nullptr, nullptr).status,
             ZipStatus::NoEndRecord)
       << "search_end shrinks below 22 on second iteration after rejecting the candidate";
+  // Positive control, for the same reason as the test above: with comment_len 0 the
+  // very same bytes are a plausible end record and the walk succeeds, so this pair
+  // distinguishes "rejected the candidate" from "never looked".
+  corrupt_u16(buf, 24, 0);
+  const ZipInfo accepted = walk_central_directory(span_of(buf), nullptr, nullptr);
+  EXPECT_EQ(accepted.status, ZipStatus::Ok);
+  EXPECT_EQ(accepted.visited_entries, 0u) << "an empty archive: the record is at offset 4";
 }
 
 // read_zip64 rejects when the EOCD sits at an offset below kZip64LocatorLen (20).
@@ -765,7 +777,10 @@ TEST(Zip, SaturatedCdOffsetAloneTriggersZip64Resolution) {
 
 // cd_offset and cd_size are both <= buf.size() individually, but their sum
 // exceeds it. Tests the has(cd_offset, cd_size) check in walk_central_directory.
-TEST(Zip, CentralDirectoryOffsetPlusSizeOverflowIsTruncated) {
+// Named for what it checks: the sum exceeds the buffer, and no integer wrap
+// occurs. The genuine wrap cases are Reader.RangeCheckIsImmuneToIntegerOverflow
+// and Zip.AbsurdFileNameLengthIsTruncatedNotAWrappedRead.
+TEST(Zip, CentralDirectoryReachingPastTheBufferIsTruncated) {
   auto buf = build_zip(docx_members());
   const std::size_t eocd = buf.size() - 22;
   // Set cd_offset to near the end, cd_size to a value that makes their sum
@@ -1409,11 +1424,22 @@ TEST(Precedence, TheTwoFamiliesAreDisjointAndExcludeGenericArchives) {
   EXPECT_FALSE(is_text_family(Format::Binary));
 }
 
+// Every member, not a sample: deleting one `case` from either predicate has to
+// fail a test, or the hint quietly stops refining that format.
 TEST(Precedence, EveryFamilyMemberIsListed) {
-  EXPECT_TRUE(is_zip_family(Format::OoxmlWord));
-  EXPECT_TRUE(is_zip_family(Format::Epub));
-  EXPECT_TRUE(is_text_family(Format::PlainText));
-  EXPECT_TRUE(is_text_family(Format::Notebook));
+  for (const Format f : {Format::OoxmlWord, Format::OoxmlExcel, Format::OoxmlPowerPoint,
+                         Format::OoxmlBinary, Format::OdfText, Format::OdfSpreadsheet,
+                         Format::OdfPresentation, Format::OdfGraphics, Format::Epub}) {
+    SCOPED_TRACE(static_cast<int>(f));
+    EXPECT_TRUE(is_zip_family(f));
+    EXPECT_FALSE(is_text_family(f));
+  }
+  for (const Format f : {Format::PlainText, Format::Markup, Format::Json, Format::JsonLines,
+                         Format::Notebook, Format::Svg}) {
+    SCOPED_TRACE(static_cast<int>(f));
+    EXPECT_TRUE(is_text_family(f));
+    EXPECT_FALSE(is_zip_family(f));
+  }
 }
 
 // =========================================================================

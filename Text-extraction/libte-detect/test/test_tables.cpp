@@ -53,9 +53,13 @@ TEST(FormatTable, EveryFormatHasCompleteInfo) {
   }
 }
 
-// The returned views must be usable after the call and must be NUL-terminated
-// static storage, because a caller may hold a Verdict indefinitely.
-TEST(FormatTable, ViewsPointIntoStaticStorageAndAreNulTerminated) {
+// Every view in the table must be NUL-terminated, so a caller may hand mime or
+// extension to a C API without copying it. That the views are *static* is a
+// separate property, pinned by InfoOfIsStableAcrossCalls below and end to end by
+// Identify.ReturnedViewsSurviveTheInputBuffer -- reading data()[size()] on a
+// non-static view would be UB rather than a clean failure, so this test could not
+// have reported it.
+TEST(FormatTable, EveryViewIsNulTerminated) {
   for (std::uint16_t i = 0; i < static_cast<std::uint16_t>(Format::kCount); ++i) {
     const auto& in = info_of(static_cast<Format>(i));
     SCOPED_TRACE(::testing::Message() << "Format value " << i);
@@ -380,10 +384,12 @@ TEST(Signature, WebPRequiresBothFragments) {
   EXPECT_EQ(match(concat({bytes_of("RIFF"), bytes_of({1, 2, 3, 4}), bytes_of("WEBP")})),
             Format::WebP);
   // RIFF with a different form type is a WAV or AVI, not a WebP.
-  EXPECT_NE(match(concat({bytes_of("RIFF"), bytes_of({1, 2, 3, 4}), bytes_of("WAVE")})),
-            Format::WebP);
+  EXPECT_EQ(match(concat({bytes_of("RIFF"), bytes_of({1, 2, 3, 4}), bytes_of("WAVE")})),
+            Format::Unknown)
+      << "EXPECT_EQ against Unknown, not EXPECT_NE against WebP: any wrong answer at all "
+         "satisfies the NE form";
   // Truncated before the second fragment must not match on the first alone.
-  EXPECT_NE(match(concat({bytes_of("RIFF"), bytes_of({1, 2, 3, 4})})), Format::WebP);
+  EXPECT_EQ(match(concat({bytes_of("RIFF"), bytes_of({1, 2, 3, 4})})), Format::Unknown);
 }
 
 TEST(Signature, IdentifiesDocumentFamilies) {
