@@ -302,6 +302,130 @@ TEST(Zip, IsNoexcept) {
   static_assert(noexcept(walk_central_directory({}, nullptr, nullptr)));
 }
 
+// Line 43: eocd_is_plausible rejects a candidate when the u16 read fails.
+// A buffer ending with PK\x05\x06 puts the candidate at size - 4, so reading
+// at + 20 (the comment_len field) is out of bounds.
+TEST(Zip, EndRecordCandidateAtBufferEndWithInsufficientBytesIsRejected) {
+  using namespace te::detect::test;
+  const auto buf = concat({
+      repeat(std::byte{0}, 18),           // 18 bytes of padding
+      bytes_of({'P', 'K', 0x05, 0x06})    // 4-byte signature at the end
+  });
+  EXPECT_EQ(walk_central_directory(span_of(buf), nullptr, nullptr).status,
+            ZipStatus::NoEndRecord)
+      << "candidate at size - 4 cannot be validated; comment_len read is out of bounds";
+}
+
+// Line 52: the second-iteration guard fires when search_end shrinks below 22.
+// A buffer with an implausible candidate near the start causes the first attempt
+// to fail and search_end to be reduced, triggering the guard on the second loop.
+TEST(Zip, SecondIterationWithSearchEndBelowFixedLengthYieldsNoEndRecord) {
+  using namespace te::detect::test;
+  // Place a fake EOCD at offset 4. The comment_len field (at offset 24) must
+  // make eocd_is_plausible fail: 4 + 22 + comment_len != buf.size().
+  // With buf.size() = 26, set comment_len to 1 so the check becomes 27 != 26.
+  auto buf = concat({
+      repeat(std::byte{0}, 4),
+      bytes_of({'P', 'K', 0x05, 0x06}),
+      repeat(std::byte{0}, 16),
+      bytes_of({0x01, 0x00})  // comment_len = 1 at offset 24 (little-endian u16)
+  });
+  EXPECT_EQ(walk_central_directory(span_of(buf), nullptr, nullptr).status,
+            ZipStatus::NoEndRecord)
+      << "search_end shrinks below 22 on second iteration after rejecting the candidate";
+}
+
+// Line 70: read_zip64 rejects when the EOCD sits at an offset below kZip64LocatorLen (20).
+// A 22-byte buffer with a saturated EOCD at offset 0 triggers this.
+TEST(Zip, SaturatedEocdAtOffsetBelowLocatorLengthIsMalformed) {
+  using namespace te::detect::test;
+  // Build a minimal EOCD at offset 0 with cd_offset saturated.
+  auto buf = bytes_of({'P', 'K', 0x05, 0x06});
+  buf.insert(buf.end(), 18, std::byte{0});  // 18 more bytes to reach 22
+  // Set cd_offset (at offset 16 in the EOCD) to 0xFFFFFFFF.
+  corrupt_u32(buf, 16, 0xFFFFFFFFU);
+  EXPECT_EQ(walk_central_directory(span_of(buf), nullptr, nullptr).status,
+            ZipStatus::Malformed)
+      << "EOCD at offset 0 means no Zip64 locator can precede it";
+}
+
+// Line 79: read_zip64 rejects when the Zip64 locator declares an EOCD offset
+// beyond the buffer size.
+TEST(Zip, Zip64LocatorWithHugeEocdOffsetIsMalformed) {
+  using namespace te::detect::test;
+  auto buf = build_zip64(docx_members());
+  const std::size_t eocd = buf.size() - 22;
+  const std::size_t loc = eocd - 20;
+  // Overwrite the 8-byte Zip64 EOCD offset (at loc + 8) with a huge value.
+  // Use static_cast to convert int literals to the expected std::byte.
+  for (std::size_t i = 0; i < 8; ++i) {
+    buf[loc + 8 + i] = std::byte{0xFF};
+  }
+  EXPECT_EQ(walk_central_directory(span_of(buf), nullptr, nullptr).status,
+            ZipStatus::Malformed)
+      << "locator points to a Zip64 EOCD offset beyond the buffer";
+}
+
+// Line 81: read_zip64 rejects when the locator points to a location with fewer
+// than 56 bytes available.
+TEST(Zip, Zip64LocatorPointingToInsufficientBytesIsMalformed) {
+  using namespace te::detect::test;
+  auto buf = build_zip64(docx_members());
+  const std::size_t eocd = buf.size() - 22;
+  const std::size_t loc = eocd - 20;
+  // Set the Zip64 EOCD offset to buf.size() - 40, leaving only 40 bytes (< 56).
+  const auto target = static_cast<std::uint64_t>(buf.size() - 40);
+  for (std::size_t i = 0; i < 8; ++i) {
+    buf[loc + 8 + i] = static_cast<std::byte>((target >> (i * 8)) & 0xFFU);
+  }
+  EXPECT_EQ(walk_central_directory(span_of(buf), nullptr, nullptr).status,
+            ZipStatus::Malformed)
+      << "pointed location has fewer than 56 bytes for Zip64 EOCD";
+}
+
+// Line 82: read_zip64 rejects when the locator points to bytes that are not
+// the Zip64 EOCD signature.
+TEST(Zip, Zip64LocatorPointingToWrongSignatureIsMalformed) {
+  using namespace te::detect::test;
+  auto buf = build_zip64(docx_members());
+  const std::size_t eocd = buf.size() - 22;
+  const std::size_t loc = eocd - 20;
+  // Read the Zip64 EOCD offset from the locator.
+  std::uint64_t z64_offset = 0;
+  for (std::size_t i = 0; i < 8; ++i) {
+    z64_offset |= static_cast<std::uint64_t>(static_cast<unsigned char>(buf[loc + 8 + i])) << (i * 8);
+  }
+  // Corrupt the first byte of the Zip64 EOCD signature at z64_offset.
+  buf[static_cast<std::size_t>(z64_offset)] = std::byte{0xFF};
+  EXPECT_EQ(walk_central_directory(span_of(buf), nullptr, nullptr).status,
+            ZipStatus::Malformed)
+      << "locator points to bytes that do not match the Zip64 EOCD signature";
+}
+
+// Line 110: the second operand of the saturation test — cd_size == 0xFFFFFFFF.
+// An EOCD with ordinary entry count and CD offset but saturated CD size.
+TEST(Zip, SaturatedCdSizeAloneTriggersZip64Resolution) {
+  auto buf = build_zip(docx_members());
+  const std::size_t eocd = buf.size() - 22;
+  // Set only cd_size to 0xFFFFFFFF; leave entries and cd_offset unsaturated.
+  corrupt_u32(buf, eocd + 12, 0xFFFFFFFFU);
+  EXPECT_EQ(walk_central_directory(span_of(buf), nullptr, nullptr).status,
+            ZipStatus::Malformed)
+      << "saturated cd_size alone triggers Zip64 resolution; no locator means Malformed";
+}
+
+// Line 110: the third operand of the saturation test — cd_offset == 0xFFFFFFFF.
+// An EOCD with ordinary entry count and CD size but saturated CD offset.
+TEST(Zip, SaturatedCdOffsetAloneTriggersZip64Resolution) {
+  auto buf = build_zip(docx_members());
+  const std::size_t eocd = buf.size() - 22;
+  // Set only cd_offset to 0xFFFFFFFF; leave entries and cd_size unsaturated.
+  corrupt_u32(buf, eocd + 16, 0xFFFFFFFFU);
+  EXPECT_EQ(walk_central_directory(span_of(buf), nullptr, nullptr).status,
+            ZipStatus::Malformed)
+      << "saturated cd_offset alone triggers Zip64 resolution; no locator means Malformed";
+}
+
 // cd_offset and cd_size are both <= buf.size() individually, but their sum
 // exceeds it. Tests the has(cd_offset, cd_size) check at line 132.
 TEST(Zip, CentralDirectoryOffsetPlusSizeOverflowIsTruncated) {

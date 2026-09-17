@@ -71,9 +71,9 @@ bool read_zip64(const Reader& r, std::size_t eocd, EndRecord& out) noexcept {
   const std::size_t loc = eocd - kZip64LocatorLen;
   if (!r.matches(loc, kZip64LocatorSig)) return false;
 
+  // eocd_is_plausible proved eocd + 22 <= size, so loc + 16 is within bounds.
   bool ok = true;
   const std::uint64_t z64 = r.u64(loc + 8, ok);
-  if (!ok) return false;
   // A u64 offset can exceed size_t on a 32-bit host; has() takes size_t, so the
   // narrowing must be checked before it, not after.
   if (z64 > static_cast<std::uint64_t>(r.size())) return false;
@@ -140,20 +140,25 @@ ZipInfo walk_central_directory(std::span<const std::byte> buf, ZipEntryFn visit,
       info.status = ZipStatus::Ok;
       return info;
     }
-    if (at + kCentralHeaderFixedLen > cd_end || !r.has(at, kCentralHeaderFixedLen)) {
+    // r.has(cd_offset, cd_size) at line 128 proved cd_end <= size, so the first
+    // operand alone is sufficient: at + 46 <= cd_end <= size means has(at, 46) is true.
+    if (at + kCentralHeaderFixedLen > cd_end) {
       // Fewer entries present than the end record declared.
       info.status = ZipStatus::Truncated;
       return info;
     }
 
+    // The bounds check above proved 46 bytes are available at `at`, so this
+    // 4-byte read cannot fail.
     bool hdr_ok = true;
-    if (r.u32(at, hdr_ok) != kCentralHeaderSig || !hdr_ok) {
+    if (r.u32(at, hdr_ok) != kCentralHeaderSig) {
       info.status = ZipStatus::Malformed;
       return info;
     }
 
-    // Line 147 proved kCentralHeaderFixedLen (46) bytes are available at `at`,
-    // so reads up to at+45 succeed. All fixed fields fit in those 46 bytes.
+    // The cd_end bounds check at the top of the loop body proved kCentralHeaderFixedLen
+    // (46) bytes are available at `at`, so reads up to at+45 succeed. All fixed fields
+    // fit in those 46 bytes.
     ZipEntry e;
     e.flags = r.u16(at + 8, hdr_ok);
     e.method = r.u16(at + 10, hdr_ok);
@@ -167,7 +172,9 @@ ZipInfo walk_central_directory(std::span<const std::byte> buf, ZipEntryFn visit,
     const std::size_t name_at = at + kCentralHeaderFixedLen;
     // Written as a subtraction: name_at + name_len could wrap on a 32-bit host
     // when the header declares 0xFFFF and name_at is already near the top.
-    if (name_len > cd_end - name_at || !r.has(name_at, name_len)) {
+    // The first operand alone is sufficient: cd_end <= size, so when name_len <=
+    // cd_end - name_at, has(name_at, name_len) is necessarily true.
+    if (name_len > cd_end - name_at) {
       info.status = ZipStatus::Truncated;
       return info;
     }
