@@ -114,6 +114,12 @@ TEST(ExtensionTable, UnknownAndDegenerateInputsReturnNull) {
   // A value one past a real entry must not match it.
   EXPECT_EQ(lookup_extension("pngg"), nullptr);
   EXPECT_EQ(lookup_extension("pn"), nullptr);
+  // Over-length input is rejected (distinct from the parser's own length check).
+  const std::string overlength(kMaxExtensionLen + 1, 'a');
+  EXPECT_EQ(lookup_extension(overlength), nullptr);
+  // Keys that sort before the first entry ("7z") or after the last ("zip").
+  EXPECT_EQ(lookup_extension("0000"), nullptr);
+  EXPECT_EQ(lookup_extension("zzzz"), nullptr);
 }
 
 TEST(ExtensionTable, EntriesAreUniqueAndConsistent) {
@@ -163,7 +169,12 @@ TEST(ExtensionFromHint, AcceptsBareExtensionDottedAndFullPaths) {
       {"UPPER.TXT", "txt"},
       {"a.b.c.d.json", "json"},
       {".hidden", "hidden"},  // discrimination is the table's job, not the parser's
-      {"README", "readme"},   // bare input with no dot → extracted as candidate, table rejects
+      // NOTE: README expectation intentionally differs from the original design doc.
+      // Bare input with no dot yields a lowercased candidate, which the table then
+      // rejects. This is consistent with accepting bare "png" and fixes handling of
+      // paths like "dir.d/file". The parser's job is to extract and lowercase; the
+      // table decides validity.
+      {"README", "readme"},
   };
   for (const auto& c : kCases) {
     SCOPED_TRACE(c.hint);
@@ -183,6 +194,8 @@ TEST(ExtensionFromHint, RejectsInputWithNoUsableExtension) {
       {"f.thisextensioniswaytoolongtofit", "exceeds kMaxExtensionLen"},
       {"f.a b", "space is not a valid extension character"},
       {"f.a/b", "separator inside the candidate"},
+      {"f.a{b", "character after 'z' in ASCII"},
+      {"f.:", "character between '9' and 'A' in ASCII"},
   };
   for (const auto& c : kCases) {
     SCOPED_TRACE(::testing::Message() << c.hint << " (" << c.why << ")");
@@ -209,6 +222,26 @@ TEST(ExtensionFromHint, ExtensionExactlyAtTheLengthLimitIsAccepted) {
 TEST(ExtensionFromHint, IsNoexcept) {
   char scratch[kMaxExtensionLen] = {};
   static_assert(noexcept(extension_from_hint("a.txt", scratch)));
+}
+
+TEST(ExtensionFromHint, AcceptsDigitsAndLowercaseBoundaryChars) {
+  // Cover the ASCII lowercasing loop branches: digits and boundary lowercase.
+  struct Case { std::string_view hint; std::string_view want; };
+  constexpr Case kCases[] = {
+      {"file.mp3", "mp3"},       // digits
+      {"video.h264", "h264"},    // digits
+      {"archive.7z", "7z"},      // starts with digit
+      {"file.123", "123"},       // all digits
+      {"test.09", "09"},         // digit boundaries '0' and '9'
+      {"a.a", "a"},              // lowercase boundary 'a'
+      {"z.z", "z"},              // lowercase boundary 'z'
+      {"test.a0z9", "a0z9"},     // mix of boundaries and digits
+  };
+  for (const auto& c : kCases) {
+    SCOPED_TRACE(c.hint);
+    char scratch[kMaxExtensionLen] = {};
+    EXPECT_EQ(extension_from_hint(c.hint, scratch), c.want);
+  }
 }
 
 }  // namespace

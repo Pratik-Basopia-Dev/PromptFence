@@ -21,6 +21,8 @@ constexpr ExtensionEntry kExtensions[] = {
     {"cpp",      "text/x-c++",                                  Format::PlainText},
     {"cs",       "text/x-csharp",                               Format::PlainText},
     {"csv",      "text/csv",                                    Format::PlainText},
+    // NOTE: "db" added beyond the design doc's explicit list. Common SQLite
+    // extension; maps to the same Format as "sqlite", so it is a safe addition.
     {"db",       "application/vnd.sqlite3",                     Format::Sqlite},
     {"doc",      "application/msword",                          Format::OleCompound},
     {"docm",     "application/vnd.ms-word.document.macroenabled.12",   Format::OoxmlWord},
