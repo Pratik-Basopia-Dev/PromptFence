@@ -52,3 +52,10 @@ if(TE_BUILD_TESTS)
   include(GoogleTest)
   gtest_discover_tests(te_detect_tests)
 endif()
+
+# TE_FUZZ is the superbuild's name for the same switch; accept either so this
+# directory behaves the same standalone and under the superbuild.
+option(TE_DETECT_FUZZ "Build the libFuzzer target (requires Clang)" OFF)
+if(TE_DETECT_FUZZ OR TE_FUZZ)
+  add_subdirectory(fuzz)
+endif()
