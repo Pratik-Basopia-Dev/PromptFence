@@ -33,7 +33,8 @@ if(TE_BUILD_TESTS)
   add_executable(te_detect_tests
     test/test_extension_table.cpp
     test/test_format_table.cpp
-    test/test_identify.cpp)
+    test/test_identify.cpp
+    test/test_reader.cpp)
   target_link_libraries(te_detect_tests PRIVATE libte_detect GTest::gtest_main)
   target_include_directories(te_detect_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/test)
