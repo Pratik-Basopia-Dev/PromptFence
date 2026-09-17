@@ -42,8 +42,11 @@ struct ZipMember {
   std::string   content;
   std::uint16_t method = 0;  ///< 0 = STORED. The walker never decompresses.
   std::uint16_t flags = 0;   ///< bit 0 set marks the entry encrypted.
-  std::string   extra;       ///< Extra field data (rarely used).
-  std::string   comment;     ///< Entry comment (rarely used).
+  // Default member initializers, not bare declarations: without them
+  // -Wmissing-field-initializers (an error here) forces every call site to write
+  // `, "", ""` even when it cares about neither field.
+  std::string   extra{};     ///< Extra field data (rarely used).
+  std::string   comment{};   ///< Entry comment (rarely used).
 };
 
 /// STORED-only archive: local headers, central directory, EOCD. CRC-32 is

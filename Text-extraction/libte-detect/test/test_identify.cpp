@@ -25,8 +25,14 @@
 
 namespace {
 
+using te::detect::Format;
+using te::detect::Verdict;
+using te::detect::internal::ContainerInfo;
 using te::detect::internal::Reader;
 using te::detect::internal::TextShape;
+using te::detect::internal::cfb_has_encrypted_package;
+using te::detect::internal::classify_zip;
+using te::detect::internal::kCfbScanLimit;
 using te::detect::internal::ZipEntry;
 using te::detect::internal::ZipInfo;
 using te::detect::internal::ZipStatus;
@@ -779,6 +785,244 @@ TEST(Zip, Zip64ArchiveWithSaturatedFieldsIsWalkedCorrectly) {
   EXPECT_EQ(c.names[0], "[Content_Types].xml");
   EXPECT_EQ(c.names[1], "_rels/.rels");
   EXPECT_EQ(c.names[2], "word/document.xml");
+}
+
+// =========================================================================
+// Container discrimination: which document a zip actually is
+// =========================================================================
+
+ContainerInfo classify(const std::vector<ZipMember>& members) {
+  const auto buf = build_zip(members);
+  return classify_zip(span_of(buf));
+}
+
+/// The mimetype entry as OCF requires it: first, STORED, no extra field.
+ZipMember mimetype(const std::string& media_type) {
+  return {"mimetype", media_type, 0, 0, "", ""};
+}
+
+TEST(ClassifyZip, IdentifiesOoxmlByMainPartName) {
+  EXPECT_EQ(classify({{"[Content_Types].xml", "<Types/>"},
+                      {"_rels/.rels", "<r/>"},
+                      {"word/document.xml", "<d/>"}})
+                .format,
+            Format::OoxmlWord);
+  EXPECT_EQ(classify({{"[Content_Types].xml", "<Types/>"}, {"xl/workbook.xml", "<w/>"}}).format,
+            Format::OoxmlExcel);
+  EXPECT_EQ(classify({{"[Content_Types].xml", "<Types/>"}, {"ppt/presentation.xml", "<p/>"}})
+                .format,
+            Format::OoxmlPowerPoint);
+  EXPECT_EQ(classify({{"[Content_Types].xml", "<Types/>"}, {"xl/workbook.bin", "\x01\x02"}})
+                .format,
+            Format::OoxmlBinary)
+      << ".xlsb: the binary part, which a rewriter must refuse to touch";
+}
+
+// A folder called "word" is not a Word document. Prefix matching would misfire.
+TEST(ClassifyZip, DirectoryPrefixAloneIsNotEnough) {
+  const ContainerInfo info = classify({{"word/notes.txt", "hello"}, {"word/other.txt", "hi"}});
+  EXPECT_EQ(info.format, Format::ArchiveZip)
+      << "no main part name: this is a plain archive";
+}
+
+TEST(ClassifyZip, IdentifiesOdfAndEpubFromTheMimetypeEntry) {
+  struct Case { const char* media_type; Format expected; };
+  const Case kCases[] = {
+      {"application/epub+zip", Format::Epub},
+      {"application/vnd.oasis.opendocument.text", Format::OdfText},
+      {"application/vnd.oasis.opendocument.spreadsheet", Format::OdfSpreadsheet},
+      {"application/vnd.oasis.opendocument.presentation", Format::OdfPresentation},
+      {"application/vnd.oasis.opendocument.graphics", Format::OdfGraphics},
+  };
+  for (const Case& c : kCases) {
+    SCOPED_TRACE(c.media_type);
+    const ContainerInfo info = classify(
+        {mimetype(c.media_type), {"content.xml", "<c/>"}, {"META-INF/manifest.xml", "<m/>"}});
+    EXPECT_EQ(info.format, c.expected);
+  }
+}
+
+// OCF requires mimetype to be first and STORED. When it is neither, the content
+// read is refused and the answer degrades rather than being invented.
+TEST(ClassifyZip, MimetypeMustBeTheFirstEntryAndStored) {
+  const ContainerInfo not_first =
+      classify({{"content.xml", "<c/>"}, mimetype("application/epub+zip")});
+  EXPECT_EQ(not_first.format, Format::ArchiveZip) << "mimetype is not the first entry";
+
+  const ContainerInfo deflated =
+      classify({{"mimetype", "application/epub+zip", 8, 0}, {"content.xml", "<c/>"}});
+  EXPECT_EQ(deflated.format, Format::ArchiveZip)
+      << "DEFLATE-d mimetype: this library never inflates, so it must not guess";
+}
+
+TEST(ClassifyZip, UnknownMimetypeValueDegradesToArchiveZip) {
+  const ContainerInfo info =
+      classify({mimetype("application/x-something-new"), {"content.xml", "<c/>"}});
+  EXPECT_EQ(info.format, Format::ArchiveZip)
+      << "an unrecognised media type is reported as a plain archive, never as a near miss";
+}
+
+// The ambiguity that must not be resolved by guessing: ODF-shaped, but no
+// readable mimetype, so the flavour is unknowable from the parts alone.
+TEST(ClassifyZip, OdfShapedWithoutAReadableMimetypeIsArchiveZip) {
+  const ContainerInfo info =
+      classify({{"content.xml", "<c/>"}, {"META-INF/manifest.xml", "<m/>"}, {"styles.xml", ""}});
+  EXPECT_EQ(info.format, Format::ArchiveZip)
+      << "text, spreadsheet, presentation and drawing are indistinguishable here; "
+         "identify() falls back to the filename hint instead of inventing one";
+}
+
+TEST(ClassifyZip, PlainArchiveStaysAPlainArchive) {
+  EXPECT_EQ(classify({{"a.txt", "x"}, {"b/c.png", "y"}}).format, Format::ArchiveZip);
+  EXPECT_EQ(classify({}).format, Format::ArchiveZip) << "an empty zip is still a zip";
+}
+
+TEST(ClassifyZip, DetectsOpcSignaturePart) {
+  const ContainerInfo info = classify({{"[Content_Types].xml", "<Types/>"},
+                                       {"word/document.xml", "<d/>"},
+                                       {"_xmlsignatures/sig1.xml", "<s/>"}});
+  EXPECT_EQ(info.format, Format::OoxmlWord);
+  EXPECT_TRUE(info.is_signed)
+      << "OPC signatures are detached from the content, so any rewrite invalidates them "
+         "and S0 must know before the grant";
+}
+
+TEST(ClassifyZip, DetectsOdfSignaturePart) {
+  const ContainerInfo info = classify({mimetype("application/vnd.oasis.opendocument.text"),
+                                       {"content.xml", "<c/>"},
+                                       {"META-INF/documentsignatures.xml", "<s/>"}});
+  EXPECT_EQ(info.format, Format::OdfText);
+  EXPECT_TRUE(info.is_signed);
+}
+
+TEST(ClassifyZip, UnsignedDocumentIsNotReportedAsSigned) {
+  const ContainerInfo info =
+      classify({{"[Content_Types].xml", "<Types/>"}, {"word/document.xml", "<d/>"}});
+  EXPECT_FALSE(info.is_signed);
+  EXPECT_FALSE(info.is_encrypted);
+}
+
+TEST(ClassifyZip, DetectsZipEntryEncryptionFlag) {
+  const ContainerInfo info = classify({{"[Content_Types].xml", "<Types/>", 0, 0},
+                                       {"word/document.xml", "<d/>", 8, 0x0001}});
+  EXPECT_TRUE(info.is_encrypted);
+  EXPECT_EQ(info.format, Format::OoxmlWord)
+      << "still identifiable: the part names are in the clear even when the data is not";
+}
+
+TEST(ClassifyZip, AFailedWalkIsReportedNotHidden) {
+  const auto text = bytes_of("not a zip");
+  const ContainerInfo info = classify_zip(span_of(text));
+  EXPECT_TRUE(info.walk_failed);
+  EXPECT_EQ(info.format, Format::ArchiveZip)
+      << "the magic bytes said zip; the structure did not parse. Both facts are reported.";
+  EXPECT_FALSE(info.is_signed) << "flags must not be asserted from a walk that failed";
+  EXPECT_FALSE(info.is_encrypted);
+}
+
+TEST(ClassifyZip, EmptyBufferIsAFailedWalk) {
+  const ContainerInfo info = classify_zip({});
+  EXPECT_TRUE(info.walk_failed);
+  EXPECT_EQ(info.format, Format::ArchiveZip);
+}
+
+// --- the mimetype content read, and each way it can refuse ----------------
+//
+// The central directory said "first entry, STORED, named mimetype". The local
+// file header at offset 0 is a *separate* copy of that record, and a hostile
+// archive can make the two disagree. Each case below reaches one refusal in the
+// content read; without them the read would be trusting a fact it never checked.
+
+TEST(ClassifyZip, LocalHeaderSignatureMismatchRefusesTheContentRead) {
+  auto buf = build_zip({mimetype("application/epub+zip"), {"content.xml", "<c/>"}});
+  corrupt_u32(buf, 0, 0xDEADBEEFU);  // offset 0 is no longer a local file header
+  EXPECT_EQ(classify_zip(span_of(buf)).format, Format::ArchiveZip)
+      << "OCF puts the mimetype local header at offset 0; when it is not there, the "
+         "bytes that follow are not the declared media type and must not be read as it";
+}
+
+TEST(ClassifyZip, LocalHeaderNameDisagreeingWithTheCentralDirectoryIsRefused) {
+  auto buf = build_zip({mimetype("application/epub+zip"), {"content.xml", "<c/>"}});
+  buf[30 + 7] = std::byte{'X'};  // "mimetype" -> "mimetypX" in the LOCAL header
+  EXPECT_EQ(classify_zip(span_of(buf)).format, Format::ArchiveZip)
+      << "the two copies of the name disagree, so the offset of the content is unproven";
+}
+
+TEST(ClassifyZip, EmptyMimetypeEntryIsRefused) {
+  EXPECT_EQ(classify({mimetype(""), {"content.xml", "<c/>"}}).format, Format::ArchiveZip)
+      << "a zero-length media type declares nothing";
+}
+
+TEST(ClassifyZip, AbsurdlyLongMimetypeEntryIsRefused) {
+  EXPECT_EQ(classify({mimetype(std::string(200, 'a')), {"content.xml", "<c/>"}}).format,
+            Format::ArchiveZip)
+      << "no media type we know is that long; the read is bounded rather than trusting "
+         "an attacker-supplied length";
+}
+
+TEST(ClassifyZip, MimetypeContentPushedOutOfBoundsByExtraLengthIsRefused) {
+  auto buf = build_zip({mimetype("application/epub+zip"), {"content.xml", "<c/>"}});
+  corrupt_u16(buf, 28, 0xFFFFU);  // local header extra field length
+  EXPECT_EQ(classify_zip(span_of(buf)).format, Format::ArchiveZip)
+      << "30 + name_len + 65535 is past the end; the bounds check must refuse rather "
+         "than wrap and read someone else's memory";
+}
+
+// --- CFB / encrypted OOXML ------------------------------------------------
+
+/// A CFB header followed by a UTF-16LE directory entry name.
+std::vector<std::byte> cfb_with_stream(const std::string& name, std::size_t pad_before) {
+  std::vector<std::byte> utf16;
+  for (const char c : name) {
+    utf16.push_back(static_cast<std::byte>(static_cast<unsigned char>(c)));
+    utf16.push_back(std::byte{0});
+  }
+  return concat({bytes_of({0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1}),
+                 repeat(std::byte{0}, pad_before), utf16});
+}
+
+TEST(CfbEncryptedPackage, FindsTheStreamNameInUtf16) {
+  const auto buf = cfb_with_stream("EncryptedPackage", 512);
+  EXPECT_TRUE(cfb_has_encrypted_package(span_of(buf)))
+      << "[MS-OFFCRYPTO] 1.3.3.4: an encrypted OOXML file is a CFB, not a zip";
+}
+
+TEST(CfbEncryptedPackage, APlainCompoundFileIsNotEncrypted) {
+  const auto buf = cfb_with_stream("WordDocument", 512);
+  EXPECT_FALSE(cfb_has_encrypted_package(span_of(buf)))
+      << "a legacy .doc is a CFB too, and is not an encrypted package";
+}
+
+TEST(CfbEncryptedPackage, AsciiStreamNameDoesNotMatch) {
+  const auto buf = concat({bytes_of({0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1}),
+                           repeat(std::byte{0}, 512), bytes_of("EncryptedPackage")});
+  EXPECT_FALSE(cfb_has_encrypted_package(span_of(buf)))
+      << "CFB directory names are UTF-16LE; matching plain ASCII would be a false positive "
+         "on any file that merely mentions the phrase";
+}
+
+TEST(CfbEncryptedPackage, ScanIsBoundedAndDegradesHonestly) {
+  // The name sits past the scan limit, so it is not found. That is the
+  // documented cost bound, not a defect.
+  const auto buf = cfb_with_stream("EncryptedPackage", kCfbScanLimit + 4096);
+  EXPECT_FALSE(cfb_has_encrypted_package(span_of(buf)));
+}
+
+TEST(CfbEncryptedPackage, DegenerateInputIsFalse) {
+  EXPECT_FALSE(cfb_has_encrypted_package({}));
+  const auto tiny = bytes_of({0xD0, 0xCF});
+  EXPECT_FALSE(cfb_has_encrypted_package(span_of(tiny)))
+      << "two bytes are not the eight-byte CFB magic";
+  // Magic present, but the buffer is shorter than the UTF-16LE name itself.
+  const auto magic_only = bytes_of({0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1});
+  EXPECT_FALSE(cfb_has_encrypted_package(span_of(magic_only)))
+      << "a 32-byte name cannot occur in an 8-byte buffer; the window arithmetic must "
+         "not wrap computing the last candidate offset";
+}
+
+TEST(Container, IsNoexcept) {
+  static_assert(noexcept(classify_zip({})));
+  static_assert(noexcept(cfb_has_encrypted_package({})));
 }
 
 }  // namespace

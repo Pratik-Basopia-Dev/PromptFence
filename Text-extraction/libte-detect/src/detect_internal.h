@@ -291,6 +291,43 @@ using ZipEntryFn = bool (*)(const ZipEntry& entry, void* user) noexcept;
 ZipInfo walk_central_directory(std::span<const std::byte> buf, ZipEntryFn visit,
                                void* user) noexcept;
 
+// ---------------------------------------------------------------------------
+// Container discrimination: which document a ZIP or a compound file actually is
+// ---------------------------------------------------------------------------
+
+/// Bytes scanned when looking for a CFB stream name. A directory sector can be
+/// anywhere in the file, and an unbounded scan over 32 MiB is a latency hazard;
+/// 1 MiB covers the directory of every real encrypted Office document.
+inline constexpr std::size_t kCfbScanLimit = 1U << 20;
+
+struct ContainerInfo {
+  /// The most specific format the part names support, or Format::ArchiveZip.
+  /// Never a near miss: an ODF-shaped archive whose flavour is unknowable stays
+  /// ArchiveZip so that identify() can fall back to the filename hint.
+  Format format{Format::ArchiveZip};
+  bool   is_encrypted{};
+  bool   is_signed{};
+  /// The zip structure could not be read. Flags are then left false, because
+  /// asserting them from a failed walk would be asserting a fact we do not have.
+  bool   walk_failed{};
+};
+
+/// Discriminate a zip from its central-directory part names. `buf` must span the
+/// end of the file (architecture doc §10.2).
+///
+/// Allocates nothing and inflates nothing. The single entry whose *content* is
+/// examined is `mimetype`, which OCF requires to be STORED, so reading it is a
+/// bounded copy-free look at uncompressed bytes rather than a decompression.
+///
+/// Nothing derived from a ZipEntry::name reaches the result: only the enums and
+/// bools below, so no view into `buf` can escape through a Verdict.
+ContainerInfo classify_zip(std::span<const std::byte> buf) noexcept;
+
+/// True when `buf` is an OLE compound file carrying an "EncryptedPackage"
+/// stream: [MS-OFFCRYPTO] §1.3.3.4's representation of an encrypted OOXML
+/// document, which is not a zip at all. Bounded by kCfbScanLimit.
+bool cfb_has_encrypted_package(std::span<const std::byte> buf) noexcept;
+
 }  // namespace te::detect::internal
 
 #endif  // TE_DETECT_INTERNAL_H

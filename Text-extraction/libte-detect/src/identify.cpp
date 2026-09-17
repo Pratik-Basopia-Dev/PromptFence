@@ -379,6 +379,185 @@ ZipInfo walk_central_directory(std::span<const std::byte> buf, ZipEntryFn visit,
   return info;
 }
 
+// ---------------------------------------------------------------------------
+// Container discrimination
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr std::uint32_t kLocalHeaderSig = 0x04034B50U;
+constexpr std::size_t kLocalHeaderFixedLen = 30;
+/// A media type longer than this is not one we know; bounds the content read.
+constexpr std::size_t kMaxMediaTypeLen = 96;
+
+/// What one pass over the part names learned. Bools only. Nothing here aliases
+/// the buffer, which is how the ZipEntry::name lifetime rule is kept: names are
+/// compared against literals during the walk and never retained.
+struct Parts {
+  bool word_main = false;
+  bool xl_main = false;
+  bool ppt_main = false;
+  bool xlsb_main = false;
+  bool opc_signature = false;
+  bool odf_signature = false;
+  bool mimetype_first = false;
+  std::uint16_t mimetype_method = 0;
+  bool first_entry_seen = false;
+};
+
+bool visit_part(const ZipEntry& e, void* user) noexcept {
+  auto* p = static_cast<Parts*>(user);
+  const std::string_view n = e.name;
+
+  if (!p->first_entry_seen) {
+    p->first_entry_seen = true;
+    // OCF (and EPUB 3 §4.3) require mimetype to be the FIRST entry. Recording
+    // "first" rather than "present" is what makes a trailing mimetype not count.
+    if (n == "mimetype") {
+      p->mimetype_first = true;
+      p->mimetype_method = e.method;
+    }
+  }
+
+  // Exact main part names, not directory prefixes: an archive that merely
+  // contains a folder called "word" is not a Word document. [Content_Types].xml
+  // is deliberately NOT consulted -- it proves only "some OPC package", and a
+  // package whose main part we do not recognise is honestly a plain archive, so
+  // reading it could not change any answer.
+  if (n == "word/document.xml") {
+    p->word_main = true;
+  } else if (n == "xl/workbook.xml") {
+    p->xl_main = true;
+  } else if (n == "ppt/presentation.xml") {
+    p->ppt_main = true;
+  } else if (n == "xl/workbook.bin") {
+    p->xlsb_main = true;
+  } else if (n == "META-INF/documentsignatures.xml") {
+    p->odf_signature = true;  // ODF signatures
+  } else if (n.starts_with("_xmlsignatures/")) {
+    p->opc_signature = true;  // ECMA-376 Part 2 signatures
+  }
+
+  return true;  // always walk the whole (capped) directory
+}
+
+/// Media type declared by the STORED `mimetype` entry whose local file header
+/// OCF places at offset 0. Empty when it cannot be read.
+///
+/// This is the only place entry content is examined, and it is safe because OCF
+/// requires the entry be uncompressed -- nothing is inflated. The returned view
+/// aliases `buf` and is consumed immediately by format_for_media_type(); it must
+/// never reach a Verdict.
+///
+/// The central directory already told us this entry is first and STORED, but the
+/// local file header is a second, independent copy of that record and a hostile
+/// archive can make the two disagree. Each refusal below is one such
+/// disagreement, and each has a test.
+std::string_view read_mimetype(std::span<const std::byte> buf) noexcept {
+  const Reader r(buf);
+  // A central-directory entry was walked, so the buffer holds at least a 46-byte
+  // central header, its name, and a 22-byte end record. Every fixed local-header
+  // field read here lies below offset 30 and is therefore in range, which is why
+  // `ok` is not consulted until after the two variable-length reads.
+  bool ok = true;
+  if (r.u32(0, ok) != kLocalHeaderSig) return {};
+  const std::uint32_t stored_len = r.u32(18, ok);  // compressed size
+  const std::uint16_t name_len = r.u16(26, ok);
+  const std::uint16_t extra_len = r.u16(28, ok);
+  // A failed chars() returns an empty view, which is not "mimetype", so the name
+  // comparison subsumes the range check on name_len.
+  if (r.chars(kLocalHeaderFixedLen, name_len, ok) != "mimetype") return {};
+  if (stored_len == 0 || stored_len > kMaxMediaTypeLen) return {};
+  const std::size_t at = kLocalHeaderFixedLen + name_len + extra_len;
+  const std::string_view value = r.chars(at, stored_len, ok);
+  if (!ok) return {};
+  return value;
+}
+
+/// An if-chain rather than a table: ten rules over string literals is clearer
+/// read top-to-bottom than a table plus a search, and there is no invariant a
+/// table could assert here that the compiler does not already check.
+///
+/// An unrecognised media type yields ArchiveZip -- a plain archive, never the
+/// nearest ODF flavour.
+Format format_for_media_type(std::string_view mt) noexcept {
+  if (mt == "application/epub+zip") return Format::Epub;
+  if (mt == "application/vnd.oasis.opendocument.text") return Format::OdfText;
+  if (mt == "application/vnd.oasis.opendocument.spreadsheet") return Format::OdfSpreadsheet;
+  if (mt == "application/vnd.oasis.opendocument.presentation") return Format::OdfPresentation;
+  if (mt == "application/vnd.oasis.opendocument.graphics") return Format::OdfGraphics;
+  return Format::ArchiveZip;
+}
+
+}  // namespace
+
+ContainerInfo classify_zip(std::span<const std::byte> buf) noexcept {
+  ContainerInfo out;
+  Parts parts;
+  const ZipInfo zi = walk_central_directory(buf, &visit_part, &parts);
+  if (zi.status != ZipStatus::Ok) {
+    // The magic bytes said zip and the structure did not parse. Report both
+    // facts and assert no flag we did not establish.
+    out.walk_failed = true;
+    return out;
+  }
+
+  out.is_encrypted = zi.any_entry_encrypted;
+  out.is_signed = parts.opc_signature || parts.odf_signature;
+
+  // Precedence: ODF/EPUB first, because a declared media type is the strongest
+  // evidence available; then OOXML main parts; then a plain archive.
+  if (parts.mimetype_first && parts.mimetype_method == 0) {
+    const Format f = format_for_media_type(read_mimetype(buf));
+    if (f != Format::ArchiveZip) {
+      out.format = f;
+      return out;
+    }
+  }
+
+  // xlsb before xlsx: a .xlsb carries xl/workbook.bin, and some producers ship
+  // both parts. The binary one is the one a rewriter must refuse, so it wins.
+  if (parts.word_main) {
+    out.format = Format::OoxmlWord;
+  } else if (parts.xlsb_main) {
+    out.format = Format::OoxmlBinary;
+  } else if (parts.xl_main) {
+    out.format = Format::OoxmlExcel;
+  } else if (parts.ppt_main) {
+    out.format = Format::OoxmlPowerPoint;
+  } else {
+    out.format = Format::ArchiveZip;
+  }
+  return out;
+}
+
+bool cfb_has_encrypted_package(std::span<const std::byte> buf) noexcept {
+  static constexpr std::byte kCfbMagic[]{std::byte{0xD0}, std::byte{0xCF}, std::byte{0x11},
+                                         std::byte{0xE0}, std::byte{0xA1}, std::byte{0xB1},
+                                         std::byte{0x1A}, std::byte{0xE1}};
+  // "EncryptedPackage" as CFB stores directory names: UTF-16LE. Matching plain
+  // ASCII would false-positive on any file that merely mentions the phrase.
+  static constexpr std::byte kName[]{
+      std::byte{'E'}, std::byte{0}, std::byte{'n'}, std::byte{0}, std::byte{'c'}, std::byte{0},
+      std::byte{'r'}, std::byte{0}, std::byte{'y'}, std::byte{0}, std::byte{'p'}, std::byte{0},
+      std::byte{'t'}, std::byte{0}, std::byte{'e'}, std::byte{0}, std::byte{'d'}, std::byte{0},
+      std::byte{'P'}, std::byte{0}, std::byte{'a'}, std::byte{0}, std::byte{'c'}, std::byte{0},
+      std::byte{'k'}, std::byte{0}, std::byte{'a'}, std::byte{0}, std::byte{'g'}, std::byte{0},
+      std::byte{'e'}, std::byte{0}};
+
+  const Reader r(buf);
+  if (!r.matches(0, kCfbMagic)) return false;
+
+  const std::size_t window = buf.size() < kCfbScanLimit ? buf.size() : kCfbScanLimit;
+  // Subtraction, not addition: window - sizeof(kName) would wrap for a buffer
+  // that carries the magic but is shorter than the name.
+  if (window < std::size(kName)) return false;
+  const std::size_t last = window - std::size(kName);
+  for (std::size_t at = 0; at <= last; ++at) {
+    if (r.matches(at, kName)) return true;
+  }
+  return false;
+}
+
 }  // namespace te::detect::internal
 
 namespace te::detect {
