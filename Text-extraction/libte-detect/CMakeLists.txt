@@ -17,7 +17,8 @@ add_library(libte_detect STATIC
   src/extension_table.cpp
   src/format_table.cpp
   src/identify.cpp
-  src/signature.cpp)
+  src/signature.cpp
+  src/text.cpp)
 add_library(te::detect ALIAS libte_detect)
 
 target_include_directories(libte_detect
@@ -37,7 +38,8 @@ if(TE_BUILD_TESTS)
     test/test_format_table.cpp
     test/test_identify.cpp
     test/test_reader.cpp
-    test/test_signature.cpp)
+    test/test_signature.cpp
+    test/test_text.cpp)
   target_link_libraries(te_detect_tests PRIVATE libte_detect GTest::gtest_main)
   target_include_directories(te_detect_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/test)
