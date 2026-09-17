@@ -561,12 +561,101 @@ bool cfb_has_encrypted_package(std::span<const std::byte> buf) noexcept {
 }  // namespace te::detect::internal
 
 namespace te::detect {
+namespace {
 
-Verdict identify(std::span<const std::byte> head,
-                 std::string_view           filename_hint) noexcept {
-  static_cast<void>(head);
-  static_cast<void>(filename_hint);
-  return Verdict{};
+using internal::ContainerInfo;
+using internal::ExtensionEntry;
+using internal::TextShape;
+
+/// Fill mime/extension/is_container from the format table, letting a hint entry
+/// override with its more specific values when the hint is what chose `f`
+/// (text/x-c for a .c file, where info_of(PlainText).mime is only text/plain).
+///
+/// Every view involved is static storage -- the format table or the extension
+/// table -- so a Verdict may outlive `head` and `filename_hint` both.
+Verdict finish(Verdict v, Format f, const ExtensionEntry* from_hint) noexcept {
+  const internal::FormatInfo& fi = internal::info_of(f);
+  v.format = f;
+  v.mime = fi.mime;
+  v.extension = fi.extension;
+  v.is_container = fi.is_container;
+  if (from_hint != nullptr && from_hint->format == f) {
+    v.mime = from_hint->mime;
+    v.extension = from_hint->extension;
+  }
+  return v;
+}
+
+}  // namespace
+
+Verdict identify(std::span<const std::byte> head, std::string_view filename_hint) noexcept {
+  Verdict v;
+
+  // 1. No content is no evidence. A hint is a tiebreaker, never a source of
+  //    truth, and Format is a routing decision -- routing an empty buffer
+  //    anywhere is meaningless. It still goes through finish(), so mime and
+  //    extension are populated from the Unknown row rather than left empty: a
+  //    caller must never have to special-case an empty mime.
+  if (head.empty()) return finish(v, Format::Unknown, nullptr);
+
+  // The scratch buffer is a fixed-size stack array and the view into it dies
+  // with this frame; only `hint`, which points into the static extension table,
+  // may contribute to the result.
+  char scratch[internal::kMaxExtensionLen] = {};
+  const std::string_view ext = internal::extension_from_hint(filename_hint, scratch);
+  const ExtensionEntry* hint = ext.empty() ? nullptr : internal::lookup_extension(ext);
+
+  const Format sig = internal::match_signature(head);
+
+  // 3. A zip's part names are stronger evidence than any filename.
+  if (sig == Format::ArchiveZip) {
+    const ContainerInfo ci = internal::classify_zip(head);
+    v.is_encrypted = ci.is_encrypted;
+    v.is_signed = ci.is_signed;
+    // 5. Refinement only when the parts were inconclusive, and only inside the
+    //    family the content already established.
+    if (ci.format == Format::ArchiveZip && hint != nullptr &&
+        internal::is_zip_family(hint->format)) {
+      return finish(v, hint->format, hint);
+    }
+    return finish(v, ci.format, nullptr);
+  }
+
+  // 4. A CFB may be an encrypted OOXML package. That sets a flag; it does not
+  //    change the format, because the file on disk really is a compound file.
+  if (sig == Format::OleCompound) {
+    v.is_encrypted = internal::cfb_has_encrypted_package(head);
+    return finish(v, Format::OleCompound, nullptr);
+  }
+
+  // 2. Any other magic-byte match wins outright: a file renamed .txt that is
+  //    really a PDF resolves to PDF (§10.2).
+  if (sig != Format::Unknown) return finish(v, sig, hint);
+
+  switch (internal::classify_text(head)) {
+    case TextShape::Utf8:
+      // 5, 6. The hint may name a text-family format; otherwise PlainText.
+      if (hint != nullptr && internal::is_text_family(hint->format)) {
+        return finish(v, hint->format, hint);
+      }
+      return finish(v, Format::PlainText, hint);
+    case TextShape::Utf16:
+      // 7. Format is a structural routing decision, and PlainText would assert
+      //    that the bytes are UTF-8 and byte-replaceable -- which for UTF-16 is
+      //    false. Binary is the honest structural answer. If a UTF-16-aware
+      //    consumer is ever added, this is the one branch that changes.
+      return finish(v, Format::Binary, nullptr);
+    default:
+      // 8. TextShape::Binary. The hint may not override it: a blob named .png
+      //    with no PNG magic is not a PNG.
+      //
+      //    `default` rather than `case TextShape::Binary`: a switch that names
+      //    every enumerator still carries a no-match edge that no input can
+      //    take, and an untakeable edge is exactly the dead code this library
+      //    refuses to carry. Spelling the last arm `default` makes the edge the
+      //    Binary path itself, which every binary blob exercises.
+      return finish(v, Format::Binary, nullptr);
+  }
 }
 
 }  // namespace te::detect

@@ -27,11 +27,14 @@ namespace {
 
 using te::detect::Format;
 using te::detect::Verdict;
+using te::detect::identify;
 using te::detect::internal::ContainerInfo;
 using te::detect::internal::Reader;
 using te::detect::internal::TextShape;
 using te::detect::internal::cfb_has_encrypted_package;
 using te::detect::internal::classify_zip;
+using te::detect::internal::is_text_family;
+using te::detect::internal::is_zip_family;
 using te::detect::internal::kCfbScanLimit;
 using te::detect::internal::ZipEntry;
 using te::detect::internal::ZipInfo;
@@ -1023,6 +1026,251 @@ TEST(CfbEncryptedPackage, DegenerateInputIsFalse) {
 TEST(Container, IsNoexcept) {
   static_assert(noexcept(classify_zip({})));
   static_assert(noexcept(cfb_has_encrypted_package({})));
+}
+
+// =========================================================================
+// identify(): the precedence ladder
+// =========================================================================
+
+Verdict id(const std::vector<std::byte>& v, std::string_view hint = {}) {
+  return identify(span_of(v), hint);
+}
+
+// --- 1. no content is no evidence ---------------------------------------
+//
+// Identify.EmptyInputIsUnknown, above, is the Task 1 test and still holds.
+
+TEST(Identify, EmptyInputStillCarriesAUsableMimeAndNotAnEmptyOne) {
+  const Verdict v = identify({}, {});
+  EXPECT_EQ(v.mime, "application/octet-stream")
+      << "a caller must never have to special-case an empty mime";
+  EXPECT_EQ(v.extension, "") << "there is no canonical extension for Unknown";
+}
+
+TEST(Identify, EmptyInputStaysUnknownEvenWithAConfidentHint) {
+  const Verdict v = identify({}, "report.pdf");
+  EXPECT_EQ(v.format, Format::Unknown)
+      << "zero content bytes are zero evidence; the hint is a tiebreaker, not a source";
+}
+
+// --- 2. magic bytes outrank the filename -------------------------------
+
+TEST(Identify, MagicBytesOutrankAMisleadingExtension) {
+  const auto pdf = bytes_of("%PDF-1.7\n%%EOF\n");
+  const Verdict v = id(pdf, "innocent.txt");
+  EXPECT_EQ(v.format, Format::Pdf) << "architecture doc 10.2: the hint is a hint";
+  EXPECT_EQ(v.mime, "application/pdf");
+  EXPECT_EQ(v.extension, "pdf");
+}
+
+TEST(Identify, IdentifiesRasterAndArchiveFamiliesFromContentAlone) {
+  EXPECT_EQ(id(bytes_of({0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A})).format,
+            Format::RasterPng);
+  EXPECT_EQ(id(bytes_of({0xFF, 0xD8, 0xFF, 0xE0})).format, Format::Jpeg);
+  EXPECT_EQ(id(bytes_of({0x1F, 0x8B, 0x08})).format, Format::ArchiveGzip);
+  EXPECT_EQ(id(concat({repeat(std::byte{0}, 257), bytes_of("ustar")})).format,
+            Format::ArchiveTar);
+}
+
+TEST(Identify, GenericArchivesAreMarkedAsContainers) {
+  EXPECT_TRUE(id(bytes_of({0x1F, 0x8B, 0x08})).is_container);
+  EXPECT_TRUE(id(bytes_of({0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C})).is_container);
+  EXPECT_FALSE(id(bytes_of("%PDF-1.7")).is_container)
+      << "is_container says the caller MAY recurse; a PDF is not a recursion target here";
+}
+
+// --- 3. zip part names outrank the filename ---------------------------
+
+TEST(Identify, ZipPartNamesResolveTheDocxXlsxOdtEpubAmbiguity) {
+  struct Case { std::vector<ZipMember> members; Format expected; const char* mime; };
+  const std::vector<Case> kCases = {
+      {{{"[Content_Types].xml", "<T/>"}, {"word/document.xml", "<d/>"}},
+       Format::OoxmlWord,
+       "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+      {{{"[Content_Types].xml", "<T/>"}, {"xl/workbook.xml", "<w/>"}},
+       Format::OoxmlExcel,
+       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+      {{{"mimetype", "application/vnd.oasis.opendocument.text", 0, 0},
+        {"content.xml", "<c/>"}},
+       Format::OdfText,
+       "application/vnd.oasis.opendocument.text"},
+      {{{"mimetype", "application/epub+zip", 0, 0}, {"META-INF/container.xml", "<c/>"}},
+       Format::Epub,
+       "application/epub+zip"},
+  };
+  for (const Case& c : kCases) {
+    const auto buf = build_zip(c.members);
+    // A deliberately wrong hint, to prove the part names are what decided it.
+    const Verdict v = identify(span_of(buf), "misleading.zip");
+    EXPECT_EQ(v.format, c.expected);
+    EXPECT_EQ(v.mime, c.mime);
+    EXPECT_FALSE(v.is_container) << "a document is not a generic archive";
+  }
+}
+
+TEST(Identify, PropagatesSignedAndEncryptedFlagsFromTheContainer) {
+  const auto signed_docx = build_zip({{"[Content_Types].xml", "<T/>"},
+                                      {"word/document.xml", "<d/>"},
+                                      {"_xmlsignatures/sig1.xml", "<s/>"}});
+  const Verdict a = identify(span_of(signed_docx), "a.docx");
+  EXPECT_EQ(a.format, Format::OoxmlWord);
+  EXPECT_TRUE(a.is_signed);
+
+  const auto enc = build_zip({{"[Content_Types].xml", "<T/>", 0, 0},
+                              {"word/document.xml", "<d/>", 8, 0x0001}});
+  EXPECT_TRUE(identify(span_of(enc), "b.docx").is_encrypted);
+}
+
+TEST(Identify, PlainZipIsAContainer) {
+  const auto buf = build_zip({{"a.txt", "x"}, {"b.txt", "y"}});
+  const Verdict v = identify(span_of(buf), "bundle.zip");
+  EXPECT_EQ(v.format, Format::ArchiveZip);
+  EXPECT_TRUE(v.is_container);
+}
+
+// --- 4. CFB -----------------------------------------------------------
+
+TEST(Identify, EncryptedOoxmlIsACompoundFileFlaggedEncrypted) {
+  const auto buf = cfb_with_stream("EncryptedPackage", 512);
+  const Verdict v = identify(span_of(buf), "protected.docx");
+  EXPECT_EQ(v.format, Format::OleCompound)
+      << "[MS-OFFCRYPTO] 1.3.3.4: an encrypted OOXML file is a CFB, not a docx";
+  EXPECT_TRUE(v.is_encrypted);
+}
+
+TEST(Identify, LegacyDocIsACompoundFileAndNotEncrypted) {
+  const auto buf = concat({bytes_of({0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1}),
+                           repeat(std::byte{0}, 600)});
+  const Verdict v = identify(span_of(buf), "old.doc");
+  EXPECT_EQ(v.format, Format::OleCompound);
+  EXPECT_FALSE(v.is_encrypted);
+}
+
+// --- 5. the hint refines only within the established family -----------
+
+TEST(Identify, HintRefinesAnInconclusiveZipWithinTheZipFamily) {
+  // ODF-shaped, no readable mimetype: the flavour is unknowable from the parts.
+  const auto buf = build_zip({{"content.xml", "<c/>"}, {"META-INF/manifest.xml", "<m/>"}});
+  EXPECT_EQ(identify(span_of(buf), "budget.ods").format, Format::OdfSpreadsheet);
+  EXPECT_EQ(identify(span_of(buf), "notes.odt").format, Format::OdfText);
+  EXPECT_EQ(identify(span_of(buf), {}).format, Format::ArchiveZip)
+      << "no hint, no refinement: a plain archive is the honest answer";
+}
+
+TEST(Identify, HintCannotRefineAZipAcrossFamilies) {
+  const auto buf = build_zip({{"content.xml", "<c/>"}});
+  const Verdict v = identify(span_of(buf), "picture.png");
+  EXPECT_EQ(v.format, Format::ArchiveZip)
+      << "cross-family refinement is refused; the content says zip";
+}
+
+TEST(Identify, HintRefinesSignatureLessTextWithinTheTextFamily) {
+  const auto json = bytes_of("{\"a\": 1}");
+  EXPECT_EQ(id(json, "data.json").format, Format::Json);
+  EXPECT_EQ(id(json, "log.jsonl").format, Format::JsonLines);
+  EXPECT_EQ(id(bytes_of("{\"cells\":[]}"), "nb.ipynb").format, Format::Notebook);
+  EXPECT_EQ(id(bytes_of("<html><body/></html>"), "page.html").format, Format::Markup);
+  EXPECT_EQ(id(bytes_of("<svg xmlns=\"...\"/>"), "logo.svg").format, Format::Svg);
+}
+
+TEST(Identify, HintSuppliesTheMoreSpecificMimeWhenItSetTheFormat) {
+  const Verdict v = id(bytes_of("int main() { return 0; }\n"), "main.c");
+  EXPECT_EQ(v.format, Format::PlainText) << "source code is structurally plain text";
+  EXPECT_EQ(v.mime, "text/x-c") << "more specific than info_of(PlainText).mime";
+  EXPECT_EQ(v.extension, "c");
+}
+
+TEST(Identify, HintCannotRefineTextAcrossFamilies) {
+  const Verdict v = id(bytes_of("this is just prose\n"), "photo.png");
+  EXPECT_EQ(v.format, Format::PlainText)
+      << "the content is valid UTF-8 with no PNG magic; a .png hint cannot make it a PNG";
+  EXPECT_EQ(v.mime, "text/plain");
+}
+
+TEST(Identify, AnUnknownExtensionIsSimplyNoHint) {
+  const Verdict v = id(bytes_of("plain prose\n"), "notes.qqzz");
+  EXPECT_EQ(v.format, Format::PlainText);
+  EXPECT_EQ(v.mime, "text/plain")
+      << "an extension absent from the table refines nothing and invents nothing";
+}
+
+// --- 6, 7, 8. the fallbacks -------------------------------------------
+
+TEST(Identify, SignatureLessUtf8WithoutAHintIsPlainText) {
+  const Verdict v = id(bytes_of("hello, caf\xC3\xA9\n"));
+  EXPECT_EQ(v.format, Format::PlainText);
+  EXPECT_EQ(v.mime, "text/plain");
+  EXPECT_EQ(v.extension, "txt");
+}
+
+TEST(Identify, Utf16TextIsReportedAsBinary) {
+  const auto buf = bytes_of({0xFF, 0xFE, 'h', 0x00, 'i', 0x00});
+  const Verdict v = identify(span_of(buf), "notes.txt");
+  EXPECT_EQ(v.format, Format::Binary)
+      << "Format is a structural routing decision, and PlainText would assert the bytes "
+         "are UTF-8 and byte-replaceable, which for UTF-16 is false";
+}
+
+TEST(Identify, UnrecognisedBinaryIsBinaryAndTheHintCannotOverrideIt) {
+  const auto blob = bytes_of({0x03, 0x00, 0x91, 0x7F, 0x00, 0xAB, 0x11, 0x00});
+  EXPECT_EQ(identify(span_of(blob), {}).format, Format::Binary);
+  EXPECT_EQ(identify(span_of(blob), "photo.png").format, Format::Binary)
+      << "a blob named .png with no PNG magic is not a PNG";
+}
+
+// --- the returned views must outlive the buffer -----------------------
+
+TEST(Identify, ReturnedViewsSurviveTheInputBuffer) {
+  Verdict v;
+  {
+    const auto buf = bytes_of("%PDF-1.7");
+    v = identify(span_of(buf), std::string("scratch.pdf"));
+  }  // buf and the hint string are both gone
+  EXPECT_EQ(v.mime, "application/pdf") << "views must point into static storage (10.2)";
+  EXPECT_EQ(v.extension, "pdf");
+}
+
+// A zip is the one case where a returned view could plausibly have been taken
+// from a part name inside the buffer. It must not have been.
+TEST(Identify, AZipVerdictHoldsNoViewIntoTheArchive) {
+  Verdict v;
+  const std::byte* lo = nullptr;
+  const std::byte* hi = nullptr;
+  {
+    const auto buf = build_zip({mimetype("application/vnd.oasis.opendocument.text"),
+                                {"content.xml", "<c/>"}});
+    lo = buf.data();
+    hi = buf.data() + buf.size();
+    v = identify(span_of(buf), "doc.odt");
+  }
+  EXPECT_EQ(v.format, Format::OdfText);
+  const auto* m = reinterpret_cast<const std::byte*>(v.mime.data());
+  const auto* e = reinterpret_cast<const std::byte*>(v.extension.data());
+  EXPECT_FALSE(m >= lo && m < hi) << "mime must not alias the archive it was read from";
+  EXPECT_FALSE(e >= lo && e < hi) << "nor must the extension";
+}
+
+// --- the refinement predicates ---------------------------------------
+
+TEST(Precedence, TheTwoFamiliesAreDisjointAndExcludeGenericArchives) {
+  for (std::size_t i = 0; i < static_cast<std::size_t>(Format::kCount); ++i) {
+    const auto f = static_cast<Format>(i);
+    SCOPED_TRACE(i);
+    EXPECT_FALSE(is_zip_family(f) && is_text_family(f))
+        << "a format cannot be refined to from both families";
+  }
+  EXPECT_FALSE(is_zip_family(Format::ArchiveZip))
+      << "otherwise an inconclusive zip could be 'refined' back to itself, and worse, "
+         "a .zip hint would mark a document as a recursable container";
+  EXPECT_FALSE(is_text_family(Format::Unknown));
+  EXPECT_FALSE(is_text_family(Format::Binary));
+}
+
+TEST(Precedence, EveryFamilyMemberIsListed) {
+  EXPECT_TRUE(is_zip_family(Format::OoxmlWord));
+  EXPECT_TRUE(is_zip_family(Format::Epub));
+  EXPECT_TRUE(is_text_family(Format::PlainText));
+  EXPECT_TRUE(is_text_family(Format::Notebook));
 }
 
 }  // namespace

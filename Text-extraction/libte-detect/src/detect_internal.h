@@ -328,6 +328,52 @@ ContainerInfo classify_zip(std::span<const std::byte> buf) noexcept;
 /// document, which is not a zip at all. Bounded by kCfbScanLimit.
 bool cfb_has_encrypted_package(std::span<const std::byte> buf) noexcept;
 
+// ---------------------------------------------------------------------------
+// Which formats a filename hint is allowed to refine to
+// ---------------------------------------------------------------------------
+//
+// A hint may only move the answer *within* the family the content already
+// established. Keeping the two families as explicit lists rather than a
+// scattering of comparisons is what makes the disjointness testable, and the
+// test that proves it also pins the reason ArchiveZip is in neither: otherwise a
+// ".zip" hint could "refine" an inconclusive zip back to itself and, worse, mark
+// a document as a recursable container.
+
+/// Formats whose files are zip archives. A hint may refine an inconclusive zip
+/// only to one of these; a .png hint on a zip does not make it a PNG.
+constexpr bool is_zip_family(Format f) noexcept {
+  switch (f) {
+    case Format::OoxmlWord:
+    case Format::OoxmlExcel:
+    case Format::OoxmlPowerPoint:
+    case Format::OoxmlBinary:
+    case Format::OdfText:
+    case Format::OdfSpreadsheet:
+    case Format::OdfPresentation:
+    case Format::OdfGraphics:
+    case Format::Epub:
+      return true;
+    default:
+      return false;
+  }
+}
+
+/// Formats whose files are text with no magic bytes. A hint may refine
+/// signature-less valid UTF-8 only to one of these.
+constexpr bool is_text_family(Format f) noexcept {
+  switch (f) {
+    case Format::PlainText:
+    case Format::Markup:
+    case Format::Svg:
+    case Format::Json:
+    case Format::JsonLines:
+    case Format::Notebook:
+      return true;
+    default:
+      return false;
+  }
+}
+
 }  // namespace te::detect::internal
 
 #endif  // TE_DETECT_INTERNAL_H
