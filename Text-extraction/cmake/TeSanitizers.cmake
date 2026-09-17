@@ -1,3 +1,9 @@
+# The project's sanitizer policy, applied per target by te_apply_sanitizers().
+#
+# Runtime-check builds only: sanitizers are opt-in via -DTE_SANITIZE and never
+# affect a release build. -fno-sanitize-recover=all is deliberate -- a sanitizer
+# report must fail the test run, not print and continue.
+
 # TE_SANITIZE is a semicolon list of sanitizer names, e.g. "address;undefined"
 # or "thread". Thread cannot be combined with address.
 function(te_apply_sanitizers target)

@@ -1,5 +1,13 @@
-# Instruments a target for coverage and, on first use, defines the `te-coverage`
-# target that aggregates every instrumented target in the build.
+# The project's coverage policy: te_apply_coverage() instruments one target and
+# te_define_coverage_target() defines the aggregating `te-coverage` target.
+#
+# Before editing: only product code is measured (see the --extract scope below) --
+# widening it to test/ inflates the ratio and defeats the gate. gcov must match
+# the compiler major version, and coverage must be captured on a clean build tree
+# or gcov emits a profiling error and bogus counts.
+
+# Instruments a single target. Optimisation and inlining are off so that line and
+# branch counts map back to source.
 function(te_apply_coverage target)
   if(NOT TE_COVERAGE)
     return()

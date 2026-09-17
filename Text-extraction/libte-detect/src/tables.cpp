@@ -1,9 +1,94 @@
-#include "extension_table.h"
+// The library's static data: the Format metadata table, the extension table, and
+// the magic-signature table, each with the lookup that is inseparable from it.
+//
+// Responsibility: hold the tables and the compile-time assertions that keep them
+// well-formed. Three invariants are enforced by static_assert and must not be
+// relaxed -- one metadata row per Format in enum order, kExtensions sorted with
+// no duplicates (std::lower_bound silently misses entries otherwise), and
+// kSignatures ordered most-specific-first (the first match wins, so a weak
+// 2-byte rule placed early permanently shadows a longer one).
+//
+// Adding a row is the normal edit here. Reordering one is not.
+#include "detect_internal.h"
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 
 namespace te::detect::internal {
+
+// ---------------------------------------------------------------------------
+// Format metadata
+// ---------------------------------------------------------------------------
+namespace {
+
+// Indexed by Format. Order MUST match the enum exactly; the static_assert below
+// catches a missing row, and FormatTable.CanonicalExtensionsAreUnique catches a
+// copy-paste of the wrong one.
+constexpr FormatInfo kTable[] = {
+    /* Unknown        */ {"application/octet-stream", "", false},
+    /* Binary         */ {"application/octet-stream", "bin", false},
+
+    /* PlainText      */ {"text/plain", "txt", false},
+    /* Markup         */ {"text/xml", "xml", false},
+
+    /* Json           */ {"application/json", "json", false},
+    /* JsonLines      */ {"application/x-ndjson", "jsonl", false},
+    /* Notebook       */ {"application/x-ipynb+json", "ipynb", false},
+
+    /* OoxmlWord      */
+    {"application/vnd.openxmlformats-officedocument.wordprocessingml.document", "docx", false},
+    /* OoxmlExcel     */
+    {"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx", false},
+    /* OoxmlPowerPoint*/
+    {"application/vnd.openxmlformats-officedocument.presentationml.presentation", "pptx", false},
+    /* OdfText        */ {"application/vnd.oasis.opendocument.text", "odt", false},
+    /* OdfSpreadsheet */ {"application/vnd.oasis.opendocument.spreadsheet", "ods", false},
+    /* OdfPresentation*/ {"application/vnd.oasis.opendocument.presentation", "odp", false},
+    /* OdfGraphics    */ {"application/vnd.oasis.opendocument.graphics", "odg", false},
+    /* Epub           */ {"application/epub+zip", "epub", false},
+
+    /* RasterPng      */ {"image/png", "png", false},
+    /* RasterBmp      */ {"image/bmp", "bmp", false},
+    /* RasterTiff     */ {"image/tiff", "tiff", false},
+
+    /* OoxmlBinary    */ {"application/vnd.ms-excel.sheet.binary.macroenabled.12", "xlsb", false},
+    /* Pdf            */ {"application/pdf", "pdf", false},
+    /* Jpeg           */ {"image/jpeg", "jpg", false},
+    /* Gif            */ {"image/gif", "gif", false},
+    /* WebP           */ {"image/webp", "webp", false},
+    /* Svg            */ {"image/svg+xml", "svg", false},
+    /* Rtf            */ {"application/rtf", "rtf", false},
+    /* OleCompound    */ {"application/x-ole-storage", "doc", false},
+    /* Sqlite         */ {"application/vnd.sqlite3", "sqlite", false},
+    /* Parquet        */ {"application/vnd.apache.parquet", "parquet", false},
+
+    /* ArchiveZip     */ {"application/zip", "zip", true},
+    /* ArchiveTar     */ {"application/x-tar", "tar", true},
+    /* ArchiveGzip    */ {"application/gzip", "gz", true},
+    /* ArchiveBzip2   */ {"application/x-bzip2", "bz2", true},
+    /* ArchiveXz      */ {"application/x-xz", "xz", true},
+    /* Archive7z      */ {"application/x-7z-compressed", "7z", true},
+    /* ArchiveRar     */ {"application/vnd.rar", "rar", true},
+};
+
+static_assert(std::size(kTable) == static_cast<std::size_t>(Format::kCount),
+              "kTable has one row per Format, in enum order. A row was added to "
+              "the enum without a matching row here, or vice versa.");
+
+}  // namespace
+
+const FormatInfo& info_of(Format f) noexcept {
+  const auto i = static_cast<std::size_t>(f);
+  if (i >= std::size(kTable)) {
+    return kTable[static_cast<std::size_t>(Format::Unknown)];
+  }
+  return kTable[i];
+}
+
+// ---------------------------------------------------------------------------
+// Extension table
+// ---------------------------------------------------------------------------
 namespace {
 
 // Sorted by extension. The static_assert below enforces it; without sorting,
@@ -164,50 +249,119 @@ const ExtensionEntry* lookup_extension(std::string_view lowercase_ext) noexcept 
 
 std::span<const ExtensionEntry> all_extensions() noexcept { return kExtensions; }
 
-std::string_view extension_from_hint(std::string_view hint,
-                                     char (&scratch)[kMaxExtensionLen]) noexcept {
-  // Trim to the filename component first, so "dir.d/file" has no extension.
-  const std::size_t slash = hint.find_last_of("/\\");
-  const bool had_separator = (slash != std::string_view::npos);
-  if (had_separator) {
-    hint.remove_prefix(slash + 1);
-  }
-  const std::size_t dot = hint.find_last_of('.');
-  std::string_view candidate;
-  if (dot == std::string_view::npos) {
-    // No dot in the filename part.
-    if (had_separator) {
-      // A path like "dir/file" with no extension in the filename → reject.
-      return {};
-    }
-    // No dot, no separator: treat the whole thing as a bare extension ("png").
-    candidate = hint;
-  } else if (dot == 0) {
-    // ".png" is a bare dotted extension; ".gitignore" is a dotfile. They are
-    // indistinguishable by shape, so accept the candidate and let the table
-    // decide — "gitignore" is simply not in it.
-    candidate = hint.substr(1);
-  } else {
-    candidate = hint.substr(dot + 1);
-  }
+// ---------------------------------------------------------------------------
+// Magic signatures
+// ---------------------------------------------------------------------------
+namespace {
 
-  if (candidate.empty() || candidate.size() > kMaxExtensionLen) {
-    return {};
+constexpr std::size_t kMaxPattern = 16;
+constexpr std::size_t kMaxPattern2 = 8;
+
+/// One magic-byte rule. `length2 == 0` means the second fragment is unused.
+/// Two fragments exist for RIFF-family containers, where the form type at
+/// offset 8 is what distinguishes WebP from WAV or AVI.
+struct Signature {
+  Format        format;
+  std::uint16_t offset;
+  std::uint8_t  length;
+  std::uint8_t  pattern[kMaxPattern];
+  std::uint16_t offset2;
+  std::uint8_t  length2;
+  std::uint8_t  pattern2[kMaxPattern2];
+};
+
+// Order is precedence: the first match wins. Longer and more specific
+// signatures come first so that a weak two-byte rule such as BMP's "BM" can
+// never shadow a longer one. Sorting by descending length is the convention;
+// the OrderIsMostSpecificFirst test pins the behaviour that depends on it.
+constexpr Signature kSignatures[] = {
+    // --- 16 bytes -------------------------------------------------------
+    {Format::Sqlite, 0, 16,
+     {'S', 'Q', 'L', 'i', 't', 'e', ' ', 'f', 'o', 'r', 'm', 'a', 't', ' ', '3', 0x00},
+     0, 0, {}},
+    // --- 8 bytes --------------------------------------------------------
+    {Format::RasterPng, 0, 8, {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}, 0, 0, {}},
+    {Format::OleCompound, 0, 8, {0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1}, 0, 0, {}},
+    {Format::ArchiveRar, 0, 8, {'R', 'a', 'r', '!', 0x1A, 0x07, 0x01, 0x00}, 0, 0, {}},
+    // --- 7 bytes --------------------------------------------------------
+    {Format::ArchiveRar, 0, 7, {'R', 'a', 'r', '!', 0x1A, 0x07, 0x00}, 0, 0, {}},
+    // --- 6 bytes --------------------------------------------------------
+    {Format::Gif, 0, 6, {'G', 'I', 'F', '8', '7', 'a'}, 0, 0, {}},
+    {Format::Gif, 0, 6, {'G', 'I', 'F', '8', '9', 'a'}, 0, 0, {}},
+    {Format::ArchiveXz, 0, 6, {0xFD, '7', 'z', 'X', 'Z', 0x00}, 0, 0, {}},
+    {Format::Archive7z, 0, 6, {0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C}, 0, 0, {}},
+    // --- 5 bytes --------------------------------------------------------
+    {Format::Pdf, 0, 5, {'%', 'P', 'D', 'F', '-'}, 0, 0, {}},
+    {Format::Rtf, 0, 5, {'{', '\\', 'r', 't', 'f'}, 0, 0, {}},
+    // tar: "ustar" at 257. Deliberately before the short archive rules so a
+    // tar whose first bytes happen to look like filler is still a tar.
+    {Format::ArchiveTar, 257, 5, {'u', 's', 't', 'a', 'r'}, 0, 0, {}},
+    // --- two-fragment ---------------------------------------------------
+    {Format::WebP, 0, 4, {'R', 'I', 'F', 'F'}, 8, 4, {'W', 'E', 'B', 'P'}},
+    // --- 4 bytes --------------------------------------------------------
+    {Format::ArchiveZip, 0, 4, {'P', 'K', 0x03, 0x04}, 0, 0, {}},
+    {Format::ArchiveZip, 0, 4, {'P', 'K', 0x05, 0x06}, 0, 0, {}},
+    {Format::ArchiveZip, 0, 4, {'P', 'K', 0x07, 0x08}, 0, 0, {}},
+    {Format::RasterTiff, 0, 4, {0x49, 0x49, 0x2A, 0x00}, 0, 0, {}},
+    {Format::RasterTiff, 0, 4, {0x4D, 0x4D, 0x00, 0x2A}, 0, 0, {}},
+    {Format::Parquet, 0, 4, {'P', 'A', 'R', '1'}, 0, 0, {}},
+    // --- 3 bytes --------------------------------------------------------
+    {Format::Jpeg, 0, 3, {0xFF, 0xD8, 0xFF}, 0, 0, {}},
+    {Format::ArchiveBzip2, 0, 3, {'B', 'Z', 'h'}, 0, 0, {}},
+    // --- 2 bytes: the weakest rules, last ------------------------------
+    {Format::ArchiveGzip, 0, 2, {0x1F, 0x8B}, 0, 0, {}},
+    {Format::RasterBmp, 0, 2, {'B', 'M'}, 0, 0, {}},
+};
+
+constexpr bool patterns_fit() noexcept {
+  for (const Signature& s : kSignatures) {
+    if (s.length == 0 || s.length > kMaxPattern) return false;
+    if (s.length2 > kMaxPattern2) return false;
   }
-  for (std::size_t i = 0; i < candidate.size(); ++i) {
-    const char ch = candidate[i];
-    if (ch >= 'A' && ch <= 'Z') {
-      scratch[i] = static_cast<char>(ch - 'A' + 'a');
-    } else if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
-      scratch[i] = ch;
-    } else {
-      // Anything else — space, separator, punctuation, any non-ASCII byte — is
-      // not an extension. Reject rather than sanitise: a mangled hint that
-      // happens to match a table entry would be a silent misidentification.
-      return {};
+  return true;
+}
+static_assert(patterns_fit(), "every signature length must be in 1..kMaxPattern");
+
+/// Descending primary length, so a short rule cannot shadow a longer one.
+constexpr bool ordered_by_specificity() noexcept {
+  for (std::size_t i = 1; i < std::size(kSignatures); ++i) {
+    const auto& prev = kSignatures[i - 1];
+    const auto& cur = kSignatures[i];
+    // tar is the documented exception: its 5-byte pattern sits at offset 257,
+    // so it is more specific than its length suggests and is placed by hand.
+    if (cur.offset != 0 || prev.offset != 0) continue;
+    if (cur.length > prev.length) return false;
+  }
+  return true;
+}
+static_assert(ordered_by_specificity(),
+              "kSignatures must be ordered by descending pattern length for "
+              "offset-0 rules; the first match wins, so a weak 2-byte rule "
+              "placed early would shadow a longer, more specific one.");
+
+/// Adapts signature-table types to Reader::matches without duplicating the loop.
+bool matches_pattern(const Reader& r, std::uint16_t offset,
+                     std::uint8_t length, const std::uint8_t* pattern) noexcept {
+  return r.matches(static_cast<std::size_t>(offset),
+                   std::as_bytes(std::span<const std::uint8_t>{pattern, length}));
+}
+
+}  // namespace
+
+Format match_signature(std::span<const std::byte> head) noexcept {
+  if (head.empty()) return Format::Unknown;
+  const Reader r(head);
+  for (const Signature& s : kSignatures) {
+    if (!matches_pattern(r, s.offset, s.length, s.pattern)) continue;
+    if (s.length2 != 0 && !matches_pattern(r, s.offset2, s.length2, s.pattern2)) {
+      // First fragment matched but the form type did not, or the buffer stopped
+      // short of it. Either way this rule does not apply; keep looking rather
+      // than reporting a half-match.
+      continue;
     }
+    return s.format;
   }
-  return std::string_view(scratch, candidate.size());
+  return Format::Unknown;
 }
 
 }  // namespace te::detect::internal

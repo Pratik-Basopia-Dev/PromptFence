@@ -1,0 +1,296 @@
+// Every internal declaration of libte-detect, in one header.
+//
+// Responsibility: the shared vocabulary of the two implementation files --
+// Reader, the static-table row types and their lookups, and the declarations of
+// the detection logic. It is deliberately NOT installed: ZipEntry::name aliases
+// the caller's buffer rather than static storage, so nothing declared here may
+// appear in a public Verdict.
+//
+// Before editing: the guarantees documented per section are the contract the
+// tests pin. Read the comment above a declaration before changing it.
+#ifndef TE_DETECT_INTERNAL_H
+#define TE_DETECT_INTERNAL_H
+
+#include <te/detect.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string_view>
+
+namespace te::detect::internal {
+
+// ---------------------------------------------------------------------------
+// Bounds-checked buffer access
+// ---------------------------------------------------------------------------
+// The one place in libte-detect that indexes a buffer.
+//
+// Every ZIP field read goes through Reader, which confines out-of-bounds reads
+// to this header. Two properties are load-bearing:
+//
+//   * Range checks are overflow-safe. A hostile central-directory entry can
+//     declare a name length of 2^32-1; `offset + count <= size()` wraps and
+//     admits it. The check here subtracts instead, so it cannot wrap.
+//
+//   * `ok` is sticky. A failed read returns zero AND clears `ok`, and no later
+//     read ever sets it back to true. A dozen adjacent header fields can
+//     therefore be read with one check at the end, and a forgotten check
+//     cannot turn a truncated header into a plausible answer.
+//
+// Integers are little-endian by construction: ZIP is defined little-endian
+// (APPNOTE §4.4) irrespective of host byte order, and assembling values from
+// individual bytes is correct on either endianness with no conditional code.
+
+class Reader {
+ public:
+  static constexpr std::size_t kNpos = static_cast<std::size_t>(-1);
+
+  explicit constexpr Reader(std::span<const std::byte> buf) noexcept : buf_(buf) {}
+
+  [[nodiscard]] constexpr std::size_t size() const noexcept { return buf_.size(); }
+
+  /// True when [offset, offset+count) lies within the buffer. Overflow-safe.
+  [[nodiscard]] constexpr bool has(std::size_t offset, std::size_t count) const noexcept {
+    // Written as a subtraction so that neither operand can wrap: offset alone is
+    // compared first, then the remaining space is compared against count.
+    return offset <= buf_.size() && count <= buf_.size() - offset;
+  }
+
+  [[nodiscard]] constexpr std::uint8_t u8(std::size_t offset, bool& ok) const noexcept {
+    if (!has(offset, 1)) { ok = false; return 0; }
+    return static_cast<std::uint8_t>(buf_[offset]);
+  }
+
+  [[nodiscard]] constexpr std::uint16_t u16(std::size_t offset, bool& ok) const noexcept {
+    if (!has(offset, 2)) { ok = false; return 0; }
+    return static_cast<std::uint16_t>(static_cast<unsigned>(raw(offset)) |
+                                      (static_cast<unsigned>(raw(offset + 1)) << 8U));
+  }
+
+  [[nodiscard]] constexpr std::uint32_t u32(std::size_t offset, bool& ok) const noexcept {
+    if (!has(offset, 4)) { ok = false; return 0; }
+    std::uint32_t v = 0;
+    for (std::size_t i = 0; i < 4; ++i) {
+      v |= static_cast<std::uint32_t>(raw(offset + i)) << (8U * i);
+    }
+    return v;
+  }
+
+  [[nodiscard]] constexpr std::uint64_t u64(std::size_t offset, bool& ok) const noexcept {
+    if (!has(offset, 8)) { ok = false; return 0; }
+    std::uint64_t v = 0;
+    for (std::size_t i = 0; i < 8; ++i) {
+      v |= static_cast<std::uint64_t>(raw(offset + i)) << (8U * i);
+    }
+    return v;
+  }
+
+  [[nodiscard]] constexpr std::span<const std::byte> bytes(std::size_t offset,
+                                                           std::size_t count,
+                                                           bool& ok) const noexcept {
+    if (!has(offset, count)) { ok = false; return {}; }
+    return buf_.subspan(offset, count);
+  }
+
+  /// A view of `count` raw bytes as characters. Used for ZIP entry names, which
+  /// APPNOTE defines as bytes; no transcoding is performed or implied.
+  [[nodiscard]] std::string_view chars(std::size_t offset, std::size_t count,
+                                       bool& ok) const noexcept {
+    if (!has(offset, count)) { ok = false; return {}; }
+    return {reinterpret_cast<const char*>(buf_.data()) + offset, count};
+  }
+
+  /// Byte-compare `pattern` at `offset`. Out of range is false, not a failure:
+  /// callers use this to test candidates, and a short buffer simply does not match.
+  [[nodiscard]] constexpr bool matches(std::size_t offset,
+                                       std::span<const std::byte> pattern) const noexcept {
+    if (!has(offset, pattern.size())) return false;
+    for (std::size_t i = 0; i < pattern.size(); ++i) {
+      if (buf_[offset + i] != pattern[i]) return false;
+    }
+    return true;
+  }
+
+  /// Last offset at which `pattern` occurs, searching only the final
+  /// `search_limit` bytes of the buffer. kNpos when absent. An empty pattern is
+  /// never found, so callers cannot accidentally "locate" a zero-length marker.
+  [[nodiscard]] constexpr std::size_t rfind(std::span<const std::byte> pattern,
+                                            std::size_t search_limit) const noexcept {
+    if (pattern.empty() || pattern.size() > buf_.size() || search_limit == 0) {
+      return kNpos;
+    }
+    // Last offset at which the pattern can still fit.
+    const std::size_t highest = buf_.size() - pattern.size();
+    // Clamp the window, taking care that buf_.size() - search_limit cannot wrap.
+    const std::size_t lowest =
+        search_limit >= buf_.size() ? 0 : buf_.size() - search_limit;
+    for (std::size_t off = highest + 1; off-- > lowest;) {
+      if (matches(off, pattern)) return off;
+    }
+    return kNpos;
+  }
+
+ private:
+  [[nodiscard]] constexpr std::uint8_t raw(std::size_t i) const noexcept {
+    return static_cast<std::uint8_t>(buf_[i]);
+  }
+
+  std::span<const std::byte> buf_;
+};
+
+// ---------------------------------------------------------------------------
+// Format -> {mime, canonical extension, is_container}
+// ---------------------------------------------------------------------------
+
+struct FormatInfo {
+  std::string_view mime;
+  std::string_view extension;  ///< Canonical; empty only for Unknown.
+  bool             is_container;
+};
+
+/// Total function: every Format has a row. An out-of-range value yields the
+/// Unknown row rather than reading past the table.
+const FormatInfo& info_of(Format f) noexcept;
+
+// ---------------------------------------------------------------------------
+// extension -> {Format, mime}
+//
+// The fine-grained half of the type system: Format says how to redact, this
+// table says what the file is. Sorted by extension and searched with
+// std::lower_bound, asserted sorted at compile time.
+// ---------------------------------------------------------------------------
+
+/// Longest extension the library will consider. The longest real entry is
+/// "markdown" (8); the headroom is for future entries, not for arbitrary input.
+inline constexpr std::size_t kMaxExtensionLen = 16;
+
+struct ExtensionEntry {
+  std::string_view extension;  ///< Lowercase, no leading dot.
+  std::string_view mime;       ///< Static, NUL-terminated.
+  Format           format;
+};
+
+/// Binary search. `lowercase_ext` must already be lowercase and dot-free;
+/// use extension_from_hint() to produce it. Returns nullptr when absent.
+const ExtensionEntry* lookup_extension(std::string_view lowercase_ext) noexcept;
+
+/// The whole table, for invariant tests. Not part of the public surface.
+std::span<const ExtensionEntry> all_extensions() noexcept;
+
+/// Extract the final dot-separated component of `hint` — which may be a bare
+/// extension, a ".ext", a filename, or a full path with either separator — and
+/// lowercase it into `scratch`.
+///
+/// Returns a view into `scratch`, or {} when there is no usable extension:
+/// no dot, an empty or over-long candidate, a dot that belongs to a directory
+/// component, a dotfile such as ".gitignore", or a non-alphanumeric character
+/// in the candidate.
+///
+/// Allocates nothing. The array-reference parameter makes the buffer size a
+/// compile-time fact, so the function cannot be handed a short buffer.
+std::string_view extension_from_hint(std::string_view hint,
+                                     char (&scratch)[kMaxExtensionLen]) noexcept;
+
+// ---------------------------------------------------------------------------
+// Is this buffer text, and if so in what shape?
+// ---------------------------------------------------------------------------
+
+/// Bytes examined at most. Bounds the cost for a 32 MiB input; a file whose
+/// first 8 KiB are valid text is treated as text.
+inline constexpr std::size_t kTextScanLimit = 8192;
+
+enum class TextShape : std::uint8_t {
+  Binary,  ///< Not text. Also the answer for an empty buffer.
+  Utf8,    ///< Valid UTF-8, with or without a BOM. Plain ASCII lands here.
+  Utf16,   ///< Carries a UTF-16 BOM. Text, but not byte-replaceable as UTF-8.
+};
+
+/// Classify the first kTextScanLimit bytes. Total, noexcept, non-allocating.
+///
+/// UTF-8 validation is strict: overlong encodings, surrogate halves, and code
+/// points above U+10FFFF are all rejected. A lenient validator would accept
+/// arbitrary Latin-1 as text and would let an overlong form through, which is a
+/// known sanitiser bypass.
+TextShape classify_text(std::span<const std::byte> head) noexcept;
+
+// ---------------------------------------------------------------------------
+// Content-based identification from a byte prefix
+// ---------------------------------------------------------------------------
+
+/// The most specific format whose magic bytes `head` carries, or
+/// Format::Unknown. A prefix of a signature never matches: an answer is
+/// returned only when every pattern byte was present and equal.
+///
+/// ZIP local-file, empty-archive, and spanned-archive headers all report
+/// Format::ArchiveZip. Discriminating a document from a bare archive requires
+/// the central directory, which is walk_central_directory()'s job, not this
+/// function's.
+Format match_signature(std::span<const std::byte> head) noexcept;
+
+// ---------------------------------------------------------------------------
+// Allocation-free ZIP central-directory enumeration
+// ---------------------------------------------------------------------------
+
+/// Upper bound on entries visited in one walk. A header may declare four
+/// billion; visiting them all to answer "is this a docx" is a denial-of-service
+/// vector, and the answer never needs more than the first few dozen names.
+inline constexpr std::uint64_t kMaxEntriesVisited = 4096;
+
+/// Backwards-scan candidates for the end-of-central-directory record. The four
+/// bytes PK\x05\x06 occur inside compressed data by chance, so more than one
+/// candidate may need rejecting before the real record is found.
+inline constexpr int kMaxEocdCandidates = 8;
+
+enum class ZipStatus : std::uint8_t {
+  Ok,           ///< A consistent end record and central directory were walked.
+  NoEndRecord,  ///< No valid EOCD. Not a zip, or the buffer is a prefix (§10.2).
+  Truncated,    ///< Structure points outside the buffer, or entries ran out early.
+  Malformed,    ///< Structure is internally inconsistent (bad signature, bad Zip64).
+};
+
+/// One central-directory entry.
+///
+/// LIFETIME: `name` aliases the buffer passed to walk_central_directory. It is
+/// NOT static storage. Nothing derived from it may reach a public `Verdict`,
+/// whose views must outlive `head` (Global Constraints). Callers compare `name`
+/// against literals during the walk and keep only bools and enums. This is why
+/// this header is internal and never installed.
+struct ZipEntry {
+  std::string_view name{};
+  std::uint16_t    flags{};
+  std::uint16_t    method{};  ///< 0 = STORED, 8 = DEFLATE.
+  std::uint64_t    compressed_size{};
+  std::uint64_t    uncompressed_size{};
+  bool             is_encrypted{};  ///< General-purpose bit 0 or bit 6.
+};
+
+/// Outcome of a walk. `declared_entries` and `visited_entries` are both
+/// reported on purpose: a disagreement is the truncation signal, and collapsing
+/// them into one number would make it undetectable.
+struct ZipInfo {
+  ZipStatus     status{ZipStatus::NoEndRecord};
+  std::uint64_t declared_entries{};
+  std::uint64_t visited_entries{};
+  bool          any_entry_encrypted{};
+  bool          entry_limit_hit{};  ///< kMaxEntriesVisited reached; status stays Ok.
+};
+
+/// Visitor. Return false to stop the walk; stopping is not an error. Declared
+/// noexcept so no exception can cross the walker and leave the loop half-done.
+/// A capture-free lambda converts to this type implicitly.
+using ZipEntryFn = bool (*)(const ZipEntry& entry, void* user) noexcept;
+
+/// Locate the end record, then walk the central directory, calling `visit` for
+/// each entry. `visit` may be nullptr when only the counts are wanted.
+///
+/// `buf` must span the end of the file. A prefix yields ZipStatus::NoEndRecord;
+/// the function never falls back to guessing from local file headers, because a
+/// guess and a fact are indistinguishable to the caller.
+///
+/// Allocates nothing. Never reads outside `buf`.
+ZipInfo walk_central_directory(std::span<const std::byte> buf, ZipEntryFn visit,
+                               void* user) noexcept;
+
+}  // namespace te::detect::internal
+
+#endif  // TE_DETECT_INTERNAL_H

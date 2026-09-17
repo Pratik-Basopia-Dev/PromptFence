@@ -1,3 +1,9 @@
+# Superbuild for the PromptFence Text Extraction components.
+#
+# Responsibility: fix the language standard, reject toolchains whose C++20 is too
+# incomplete, own the TE_* options, and pull in the shared warning/sanitizer/
+# coverage policy before any target is defined. Per-component build rules belong
+# in that component's own CMakeLists.txt, not here.
 cmake_minimum_required(VERSION 3.20)
 project(promptfence_te LANGUAGES CXX
         DESCRIPTION "PromptFence Text Extraction: detection, redaction, extraction")
