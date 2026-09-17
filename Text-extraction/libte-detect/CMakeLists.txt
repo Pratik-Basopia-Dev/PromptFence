@@ -38,9 +38,12 @@ te_apply_coverage(libte_detect)
 if(TE_BUILD_TESTS)
   add_executable(te_detect_tests
     test/fixtures.cpp
+    test/test_concurrency.cpp
     test/test_identify.cpp
     test/test_tables.cpp)
-  target_link_libraries(te_detect_tests PRIVATE libte_detect GTest::gtest_main)
+  find_package(Threads REQUIRED)  # test_concurrency.cpp only; the library needs no threads.
+  target_link_libraries(te_detect_tests PRIVATE libte_detect GTest::gtest_main
+                                                Threads::Threads)
   target_include_directories(te_detect_tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/test)
   te_set_warnings(te_detect_tests)

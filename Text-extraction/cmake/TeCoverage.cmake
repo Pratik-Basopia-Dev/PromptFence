@@ -15,7 +15,14 @@ function(te_apply_coverage target)
   if(MSVC)
     message(FATAL_ERROR "TE_COVERAGE requires a GCC or Clang toolchain")
   endif()
-  target_compile_options(${target} PRIVATE --coverage -O0 -g -fno-inline
+  # -fprofile-update=atomic is not optional here. The default counter update is a
+  # non-atomic read-modify-write, so test_concurrency.cpp's eight threads racing
+  # through identify() corrupt the counters: lcov then reports "negative counts
+  # found in tracefile" and understates coverage (measured: 98.9% lines / 94.7%
+  # branches with racy counters vs 100%/100% with atomic ones, same tests). Atomic
+  # counters cost throughput in an -O0 coverage build and nothing in a real one.
+  target_compile_options(${target} PRIVATE --coverage -fprofile-update=atomic
+                                           -O0 -g -fno-inline
                                            -fno-elide-constructors)
   target_link_options(${target} PRIVATE --coverage)
 endfunction()
