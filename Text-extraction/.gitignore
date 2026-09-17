@@ -1,0 +1,7 @@
+build/
+build-*/
+*.gcda
+*.gcno
+*.gcov
+coverage/
+coverage.info
