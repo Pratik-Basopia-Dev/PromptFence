@@ -60,13 +60,16 @@ fi
 #                            ABI even though nothing here throws
 #   __stack_chk_fail         -fstack-protector's failure handler
 #   memchr, memcmp, strlen   the only libc calls: pure, allocation-free, no syscall
-#   std::__throw_out_of_range_fmt
-#                            libstdc++'s own throw helper inside string_view::substr.
-#                            Unreachable here (see src/identify.cpp: substr's
-#                            argument is always <= size()), but the call site is
-#                            emitted regardless. It is not a capability: it cannot
-#                            open, log, or map anything.
-allowed_re='^(_GLOBAL_OFFSET_TABLE_|__gxx_personality_v0|__stack_chk_fail|memchr|memcmp|strlen|_ZSt24__throw_out_of_range_fmtPKcz|_ZN2te6detect.*|_ZNK2te6detect.*)$'
+#
+# Deliberately NOT allowlisted: std::__throw_out_of_range_fmt. libstdc++ emits it
+# from string_view::substr and, less obviously, from starts_with -- which is
+# implemented through compare() -> substr(). Both call sites were provably in
+# range, but a gate can only see the symbol, not the proof, so allowlisting it
+# would have made this library's "cannot throw" guarantee an assertion rather than
+# a check. src/identify.cpp uses remove_prefix and a local has_prefix() instead,
+# so the symbol is absent and the guarantee is enforced. If it reappears, a
+# bounds-checked standard call was introduced: replace it, do not allowlist it.
+allowed_re='^(_GLOBAL_OFFSET_TABLE_|__gxx_personality_v0|__stack_chk_fail|memchr|memcmp|strlen|_ZN2te6detect.*|_ZNK2te6detect.*)$'
 
 unexpected="$(printf '%s\n' "$undefined" | grep -Ev "$allowed_re" || true)"
 if [[ -n "$unexpected" ]]; then

@@ -25,7 +25,6 @@ std::string_view extension_from_hint(std::string_view hint,
     hint.remove_prefix(slash + 1);
   }
   const std::size_t dot = hint.find_last_of('.');
-  std::string_view candidate;
   if (dot == std::string_view::npos) {
     // No dot in the filename part.
     if (had_separator) {
@@ -33,15 +32,20 @@ std::string_view extension_from_hint(std::string_view hint,
       return {};
     }
     // No dot, no separator: treat the whole thing as a bare extension ("png").
-    candidate = hint;
-  } else if (dot == 0) {
-    // ".png" is a bare dotted extension; ".gitignore" is a dotfile. They are
-    // indistinguishable by shape, so accept the candidate and let the table
-    // decide — "gitignore" is simply not in it.
-    candidate = hint.substr(1);
   } else {
-    candidate = hint.substr(dot + 1);
+    // `dot != npos` implies `dot < hint.size()`, so `dot + 1 <= size()` and this
+    // can neither overrun nor wrap. remove_prefix is used rather than substr
+    // because substr may throw std::out_of_range, which leaves libstdc++'s throw
+    // helper in the link closure of a library that promises it cannot throw --
+    // making that promise trusted rather than provable by check-no-syscalls.sh.
+    //
+    // ".png" (dot == 0) and "file.png" need no separate cases: both are
+    // `remove_prefix(dot + 1)`. A dotfile such as ".gitignore" is
+    // indistinguishable in shape from a bare dotted extension, so it is accepted
+    // here and the table decides — "gitignore" is simply not in it.
+    hint.remove_prefix(dot + 1);
   }
+  const std::string_view candidate = hint;
 
   if (candidate.empty() || candidate.size() > kMaxExtensionLen) {
     return {};
@@ -404,6 +408,22 @@ struct Parts {
   bool first_entry_seen = false;
 };
 
+/// Does `s` begin with `prefix`?
+///
+/// std::string_view::starts_with is not used: libstdc++ implements it through
+/// compare() -> substr(), which references std::__throw_out_of_range_fmt. The
+/// bound is provably satisfied here, but check-no-syscalls.sh can only see the
+/// symbol and not the proof, so using it would force the gate to allowlist an
+/// exception to this library's "cannot throw, cannot allocate" guarantee.
+/// operator[] is unchecked, so this cannot throw and needs no allowlist entry.
+constexpr bool has_prefix(std::string_view s, std::string_view prefix) noexcept {
+  if (s.size() < prefix.size()) return false;
+  for (std::size_t i = 0; i < prefix.size(); ++i) {
+    if (s[i] != prefix[i]) return false;
+  }
+  return true;
+}
+
 bool visit_part(const ZipEntry& e, void* user) noexcept {
   auto* p = static_cast<Parts*>(user);
   const std::string_view n = e.name;
@@ -433,7 +453,7 @@ bool visit_part(const ZipEntry& e, void* user) noexcept {
     p->xlsb_main = true;
   } else if (n == "META-INF/documentsignatures.xml") {
     p->odf_signature = true;  // ODF signatures
-  } else if (n.starts_with("_xmlsignatures/")) {
+  } else if (has_prefix(n, "_xmlsignatures/")) {
     p->opc_signature = true;  // ECMA-376 Part 2 signatures
   }
 
