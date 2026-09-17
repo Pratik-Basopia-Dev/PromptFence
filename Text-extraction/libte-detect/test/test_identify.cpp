@@ -40,7 +40,11 @@ using te::detect::internal::ZipEntry;
 using te::detect::internal::ZipInfo;
 using te::detect::internal::ZipStatus;
 using te::detect::internal::classify_text;
+using te::detect::internal::kMarkupSniffLimit;
 using te::detect::internal::kMaxEntriesVisited;
+using te::detect::internal::kMaxMediaTypeLen;
+using te::detect::internal::read_mimetype;
+using te::detect::internal::sniff_markup;
 using te::detect::internal::kTextScanLimit;
 using te::detect::internal::walk_central_directory;
 using te::detect::test::ZipMember;
@@ -318,6 +322,22 @@ TEST(ClassifyText, TooManyControlCharactersIsBinary) {
   const auto few = repeat(std::byte{0x01}, 5);
   ok.insert(ok.end(), few.begin(), few.end());
   EXPECT_EQ(shape(ok), TextShape::Utf8);
+}
+
+// The comparison is `controls * 10 > limit`, so the boundary sits between 10 and
+// 11 controls in 100 bytes. Without these two cases the threshold could be
+// written as >= and every test above would still pass, which would silently
+// reclassify a class of real log files as binary.
+TEST(ClassifyText, TheControlCharacterThresholdIsInclusiveAtExactlyTenPercent) {
+  auto at_limit = repeat(std::byte{'a'}, 90);
+  const auto ten = repeat(std::byte{0x01}, 10);
+  at_limit.insert(at_limit.end(), ten.begin(), ten.end());
+  EXPECT_EQ(shape(at_limit), TextShape::Utf8) << "exactly 10% is not 'too many'";
+
+  auto over = repeat(std::byte{'a'}, 89);
+  const auto eleven = repeat(std::byte{0x01}, 11);
+  over.insert(over.end(), eleven.begin(), eleven.end());
+  EXPECT_EQ(shape(over), TextShape::Binary) << "one control past the threshold decides";
 }
 
 TEST(ClassifyText, ATruncatedSequenceAtTheWindowEdgeIsNotAFailure) {
@@ -951,16 +971,69 @@ TEST(ClassifyZip, LocalHeaderNameDisagreeingWithTheCentralDirectoryIsRefused) {
       << "the two copies of the name disagree, so the offset of the content is unproven";
 }
 
+// The next two assert on read_mimetype directly, and on data() rather than on
+// the format. Through classify_zip both a refusal and a successful read of an
+// unknown media type give ArchiveZip, so a format assertion here passes with the
+// length bound deleted -- it was testing nothing. A refusal returns a view with a
+// null data pointer; a successful read returns one that points into the buffer,
+// even when the value is empty. That distinction is what the bound moves.
+
 TEST(ClassifyZip, EmptyMimetypeEntryIsRefused) {
-  EXPECT_EQ(classify({mimetype(""), {"content.xml", "<c/>"}}).format, Format::ArchiveZip)
-      << "a zero-length media type declares nothing";
+  const auto buf = build_zip({mimetype(""), {"content.xml", "<c/>"}});
+  const std::string_view value = read_mimetype(span_of(buf), 0);
+  EXPECT_EQ(value.data(), nullptr) << "a zero-length media type declares nothing, and "
+                                      "refusing it is not the same as reading it as empty";
+  EXPECT_EQ(classify_zip(span_of(buf)).format, Format::ArchiveZip);
 }
 
 TEST(ClassifyZip, AbsurdlyLongMimetypeEntryIsRefused) {
-  EXPECT_EQ(classify({mimetype(std::string(200, 'a')), {"content.xml", "<c/>"}}).format,
-            Format::ArchiveZip)
+  const auto buf =
+      build_zip({mimetype(std::string(kMaxMediaTypeLen + 1, 'a')), {"content.xml", "<c/>"}});
+  const std::string_view value = read_mimetype(span_of(buf), 0);
+  EXPECT_EQ(value.data(), nullptr)
       << "no media type we know is that long; the read is bounded rather than trusting "
-         "an attacker-supplied length";
+         "an attacker-supplied 32-bit length. Delete the bound and this view becomes a "
+         "non-null 97-byte one.";
+  EXPECT_EQ(classify_zip(span_of(buf)).format, Format::ArchiveZip);
+}
+
+TEST(ClassifyZip, AMediaTypeExactlyAtTheBoundIsStillRead) {
+  const std::string longest(kMaxMediaTypeLen, 'a');
+  const auto buf = build_zip({mimetype(longest), {"content.xml", "<c/>"}});
+  const std::string_view value = read_mimetype(span_of(buf), 0);
+  EXPECT_EQ(value, longest) << "the bound is an upper limit, not an off-by-one exclusion";
+}
+
+// I3: the central directory's own +42 field, and the local header's own method.
+
+TEST(ClassifyZip, MimetypeEntryWhoseLocalHeaderIsNotAtOffsetZeroIsRefused) {
+  const auto buf = build_zip({mimetype("application/epub+zip"), {"content.xml", "<c/>"}});
+  EXPECT_EQ(read_mimetype(span_of(buf), 1).data(), nullptr)
+      << "OCF fixes the mimetype local header at offset 0. When the central directory "
+         "says otherwise, the record at offset 0 belongs to a different entry and "
+         "following it would let a docx prepend a decoy mimetype and steal the answer.";
+}
+
+TEST(ClassifyZip, ASpoofedFirstEntryDoesNotStealTheAnswerFromARealDocx) {
+  // A real OOXML package whose first member is a decoy "mimetype" entry claiming
+  // to be an EPUB. The central directory records the decoy's own local-header
+  // offset, so nothing points at offset 0 for the entry the walker picks.
+  const auto buf = build_zip({{"decoy.bin", "application/epub+zip"},
+                              {"mimetype", "application/epub+zip"},
+                              {"[Content_Types].xml", "<Types/>"},
+                              {"word/document.xml", "<d/>"}});
+  EXPECT_EQ(classify_zip(span_of(buf)).format, Format::OoxmlWord)
+      << "the part names are the evidence; a mimetype entry that is not where OCF puts "
+         "it is not read";
+}
+
+TEST(ClassifyZip, ADeflatedLocalHeaderForTheMimetypeEntryIsRefused) {
+  auto buf = build_zip({mimetype("application/epub+zip"), {"content.xml", "<c/>"}});
+  corrupt_u16(buf, 8, 8);  // the LOCAL header's method: 8 = DEFLATE
+  EXPECT_EQ(read_mimetype(span_of(buf), 0).data(), nullptr)
+      << "'STORED, therefore these bytes are the media type in the clear' is the entire "
+         "justification for reading them, and it has to rest on the record the bytes "
+         "actually follow, not on the central directory's copy";
 }
 
 TEST(ClassifyZip, MimetypeContentPushedOutOfBoundsByExtraLengthIsRefused) {
@@ -973,8 +1046,31 @@ TEST(ClassifyZip, MimetypeContentPushedOutOfBoundsByExtraLengthIsRefused) {
 
 // --- CFB / encrypted OOXML ------------------------------------------------
 
-/// A CFB header followed by a UTF-16LE directory entry name.
-std::vector<std::byte> cfb_with_stream(const std::string& name, std::size_t pad_before) {
+/// A CFB header plus directory entries, the last of which is named `name`.
+/// Mirrors [MS-CFB] 2.6.1: the 512-byte header, then 128-byte entries carrying
+/// the UTF-16LE name at +0, its byte length including the terminator at +64, and
+/// the object type at +66 (2 = stream).
+std::vector<std::byte> cfb_dir_entry(const std::string& name, std::size_t entry_index = 0,
+                                     std::uint8_t object_type = 2) {
+  auto buf = concat({bytes_of({0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1}),
+                     repeat(std::byte{0}, 512 - 8)});
+  const std::size_t at = 512 + entry_index * 128;
+  buf.resize(at + 128, std::byte{0});
+  std::size_t w = at;
+  for (const char c : name) {
+    buf[w++] = static_cast<std::byte>(static_cast<unsigned char>(c));
+    buf[w++] = std::byte{0};
+  }
+  const int len = static_cast<int>(name.size()) * 2 + 2;
+  buf[at + 64] = static_cast<std::byte>(len & 0xFF);
+  buf[at + 65] = static_cast<std::byte>((len >> 8) & 0xFF);
+  buf[at + 66] = std::byte{object_type};
+  return buf;
+}
+
+/// The UTF-16LE name bytes at an arbitrary offset with no directory entry around
+/// them: a file whose *content* merely contains the phrase.
+std::vector<std::byte> cfb_with_content(const std::string& name, std::size_t pad_before) {
   std::vector<std::byte> utf16;
   for (const char c : name) {
     utf16.push_back(static_cast<std::byte>(static_cast<unsigned char>(c)));
@@ -985,15 +1081,47 @@ std::vector<std::byte> cfb_with_stream(const std::string& name, std::size_t pad_
 }
 
 TEST(CfbEncryptedPackage, FindsTheStreamNameInUtf16) {
-  const auto buf = cfb_with_stream("EncryptedPackage", 512);
+  const auto buf = cfb_dir_entry("EncryptedPackage");
   EXPECT_TRUE(cfb_has_encrypted_package(span_of(buf)))
       << "[MS-OFFCRYPTO] 1.3.3.4: an encrypted OOXML file is a CFB, not a zip";
 }
 
+TEST(CfbEncryptedPackage, FindsTheEntryAtALaterDirectorySlot) {
+  const auto buf = cfb_dir_entry("EncryptedPackage", 3);
+  EXPECT_TRUE(cfb_has_encrypted_package(span_of(buf)))
+      << "the stream is rarely the first entry; the scan steps entry by entry";
+}
+
 TEST(CfbEncryptedPackage, APlainCompoundFileIsNotEncrypted) {
-  const auto buf = cfb_with_stream("WordDocument", 512);
+  const auto buf = cfb_dir_entry("WordDocument");
   EXPECT_FALSE(cfb_has_encrypted_package(span_of(buf)))
       << "a legacy .doc is a CFB too, and is not an encrypted package";
+}
+
+// I1: the name bytes alone are not evidence. All three tests below carry the
+// exact 32 name bytes and must still be false, because a hit that is not a
+// well-formed directory entry is content, not structure.
+
+TEST(CfbEncryptedPackage, NameNotAtADirectoryEntryOffsetIsNotEvidence) {
+  // 8 bytes of magic + 516 of padding puts the name at 524: inside the directory
+  // region, but not on a 128-byte boundary measured from the end of the header.
+  const auto buf = cfb_with_content("EncryptedPackage", 516);
+  EXPECT_FALSE(cfb_has_encrypted_package(span_of(buf)))
+      << "a stray occurrence in stream data is not a directory entry";
+}
+
+TEST(CfbEncryptedPackage, ALongerNameStartingWithThePhraseIsNotEvidence) {
+  const auto buf = cfb_dir_entry("EncryptedPackageXY");
+  EXPECT_FALSE(cfb_has_encrypted_package(span_of(buf)))
+      << "the name length field says 38 bytes, so this is a different stream that "
+         "merely shares a prefix";
+}
+
+TEST(CfbEncryptedPackage, AStorageObjectWithThatNameIsNotEvidence) {
+  const auto buf = cfb_dir_entry("EncryptedPackage", 0, /*object_type=*/1);
+  EXPECT_FALSE(cfb_has_encrypted_package(span_of(buf)))
+      << "[MS-OFFCRYPTO] EncryptedPackage is a stream (type 2); a storage of that "
+         "name carries no encrypted payload";
 }
 
 TEST(CfbEncryptedPackage, AsciiStreamNameDoesNotMatch) {
@@ -1007,7 +1135,7 @@ TEST(CfbEncryptedPackage, AsciiStreamNameDoesNotMatch) {
 TEST(CfbEncryptedPackage, ScanIsBoundedAndDegradesHonestly) {
   // The name sits past the scan limit, so it is not found. That is the
   // documented cost bound, not a defect.
-  const auto buf = cfb_with_stream("EncryptedPackage", kCfbScanLimit + 4096);
+  const auto buf = cfb_dir_entry("EncryptedPackage", kCfbScanLimit / 128);
   EXPECT_FALSE(cfb_has_encrypted_package(span_of(buf)));
 }
 
@@ -1131,11 +1259,26 @@ TEST(Identify, PlainZipIsAContainer) {
 // --- 4. CFB -----------------------------------------------------------
 
 TEST(Identify, EncryptedOoxmlIsACompoundFileFlaggedEncrypted) {
-  const auto buf = cfb_with_stream("EncryptedPackage", 512);
+  const auto buf = cfb_dir_entry("EncryptedPackage");
   const Verdict v = identify(span_of(buf), "protected.docx");
   EXPECT_EQ(v.format, Format::OleCompound)
       << "[MS-OFFCRYPTO] 1.3.3.4: an encrypted OOXML file is a CFB, not a docx";
   EXPECT_TRUE(v.is_encrypted);
+}
+
+TEST(Identify, ALegacyWorkbookKeepsItsOwnMimeAndExtension) {
+  // I5: the CFB path passes the hint to finish(), so xls/ppt/msg -- all of which
+  // map to OleCompound -- are refined within the family instead of every compound
+  // file being reported as application/x-ole-storage with extension "doc".
+  const auto buf = concat({bytes_of({0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1}),
+                           repeat(std::byte{0}, 600)});
+  const Verdict v = identify(span_of(buf), "budget.xls");
+  EXPECT_EQ(v.format, Format::OleCompound);
+  EXPECT_EQ(v.extension, "xls");
+  EXPECT_EQ(v.mime, "application/vnd.ms-excel");
+  const Verdict msg = identify(span_of(buf), "mail.msg");
+  EXPECT_EQ(msg.extension, "msg");
+  EXPECT_EQ(msg.mime, "application/vnd.ms-outlook");
 }
 
 TEST(Identify, LegacyDocIsACompoundFileAndNotEncrypted) {
@@ -1271,6 +1414,200 @@ TEST(Precedence, EveryFamilyMemberIsListed) {
   EXPECT_TRUE(is_zip_family(Format::Epub));
   EXPECT_TRUE(is_text_family(Format::PlainText));
   EXPECT_TRUE(is_text_family(Format::Notebook));
+}
+
+// =========================================================================
+// The bounded markup sniff (review finding I4)
+// =========================================================================
+//
+// Format::Svg is block-listed and Format::PlainText is not, so while Svg was
+// reachable only from the filename, renaming evil.svg to evil.txt walked the
+// block. This sniff is deliberately minimal: a leading token after an optional
+// BOM and leading whitespace, no XML parser, and a fixed window.
+
+Format sniff(const std::vector<std::byte>& v) { return sniff_markup(span_of(v)); }
+
+TEST(SniffMarkup, RecognisesTheRootElementForms) {
+  EXPECT_EQ(sniff(bytes_of("<svg viewBox=\"0 0 1 1\"/>")), Format::Svg);
+  EXPECT_EQ(sniff(bytes_of("<?xml version=\"1.0\"?><svg/>")), Format::Svg);
+  EXPECT_EQ(sniff(bytes_of("<?xml version=\"1.0\"?><note><to>a</to></note>")), Format::Markup);
+  EXPECT_EQ(sniff(bytes_of("<!DOCTYPE html><title>x</title>")), Format::Markup);
+  EXPECT_EQ(sniff(bytes_of("<html><body/></html>")), Format::Markup);
+}
+
+TEST(SniffMarkup, IsCaseInsensitiveOnTheTagName) {
+  EXPECT_EQ(sniff(bytes_of("<SVG/>")), Format::Svg) << "HTML and XML tag matching here is "
+                                                       "ASCII case-insensitive; <SVG> is an SVG";
+  EXPECT_EQ(sniff(bytes_of("<HTML></HTML>")), Format::Markup);
+  EXPECT_EQ(sniff(bytes_of("<!doctype html>")), Format::Markup);
+}
+
+TEST(SniffMarkup, SkipsAByteOrderMarkAndLeadingWhitespace) {
+  EXPECT_EQ(sniff(concat({bytes_of({0xEF, 0xBB, 0xBF}), bytes_of("<svg/>")})), Format::Svg)
+      << "a UTF-8 BOM is legal before an XML declaration";
+  // One of each whitespace byte the skip accepts, then a non-whitespace byte.
+  EXPECT_EQ(sniff(bytes_of("\x20\x09\x0A\x0D<svg/>")), Format::Svg);
+  EXPECT_EQ(sniff(concat({bytes_of({0xEF, 0xBB, 0xBF}), bytes_of("\n  <html>")})),
+            Format::Markup);
+}
+
+TEST(SniffMarkup, TheWhitespaceSkipIsBounded) {
+  // The skip stops at the sniff window, so a document padded past it is not
+  // chased. That is the documented cost bound, and PlainText is the safe answer.
+  const auto padded = concat({repeat(std::byte{' '}, kMarkupSniffLimit + 1), bytes_of("<svg/>")});
+  EXPECT_EQ(sniff(padded), Format::Unknown);
+  // The skip stops *at* the limit, so a root element starting exactly there is
+  // still read. One byte further is not.
+  const auto just_inside =
+      concat({repeat(std::byte{' '}, kMarkupSniffLimit), bytes_of("<svg/>")});
+  EXPECT_EQ(sniff(just_inside), Format::Svg);
+}
+
+TEST(SniffMarkup, TheSearchForTheSvgRootIsBounded) {
+  // <?xml, then a comment longer than the window, then the root element. Not
+  // found, so the answer is generic markup -- still not PlainText.
+  const auto far = concat({bytes_of("<?xml version=\"1.0\"?><!--"),
+                           repeat(std::byte{'x'}, kMarkupSniffLimit), bytes_of("--><svg/>")});
+  EXPECT_EQ(sniff(far), Format::Markup);
+  const auto near = concat({bytes_of("<?xml version=\"1.0\"?><!--"),
+                            repeat(std::byte{'x'}, 32), bytes_of("--><svg/>")});
+  EXPECT_EQ(sniff(near), Format::Svg);
+}
+
+TEST(SniffMarkup, OrdinaryTextAndShortBuffersAreUnknown) {
+  EXPECT_EQ(sniff_markup({}), Format::Unknown);
+  EXPECT_EQ(sniff(bytes_of("<")), Format::Unknown) << "one byte cannot spell a root element";
+  EXPECT_EQ(sniff(bytes_of("<sv")), Format::Unknown);
+  EXPECT_EQ(sniff(bytes_of("   ")), Format::Unknown) << "whitespace to the end of the buffer";
+  EXPECT_EQ(sniff(bytes_of("hello, world")), Format::Unknown);
+  EXPECT_EQ(sniff(bytes_of("<p>a fragment, not a document</p>")), Format::Unknown)
+      << "no leading declaration or root element this recognises; PlainText is the "
+         "honest answer and is in the same redaction group";
+  EXPECT_EQ(sniff(bytes_of("{\"a\": 1}")), Format::Unknown);
+}
+
+TEST(SniffMarkup, IsNoexcept) { static_assert(noexcept(sniff_markup({}))); }
+
+TEST(Identify, SvgIsRecognisedFromContentDespiteATextExtension) {
+  const auto svg = bytes_of("<?xml version=\"1.0\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\"/>");
+  const Verdict v = identify(span_of(svg), "harmless.txt");
+  EXPECT_EQ(v.format, Format::Svg)
+      << "Svg is block-listed and PlainText is not; if the hint decided this, renaming "
+         "the file would walk the block";
+  EXPECT_EQ(v.mime, "image/svg+xml");
+  EXPECT_EQ(v.extension, "svg");
+}
+
+TEST(Identify, MarkupIsRecognisedFromContentDespiteATextExtension) {
+  const Verdict v = identify(span_of(bytes_of("<!DOCTYPE html>\n<title>hi</title>\n")), "a.txt");
+  EXPECT_EQ(v.format, Format::Markup);
+  EXPECT_EQ(v.mime, "text/xml") << "the .txt hint cannot refine across into text/plain, so the "
+                                   "content-derived format keeps info_of(Markup)'s mime";
+}
+
+TEST(Identify, ContentSniffedMarkupStillTakesTheHintWithinItsFamily) {
+  const auto xhtml = bytes_of("<?xml version=\"1.0\"?><html xmlns=\"...\"/>");
+  EXPECT_EQ(identify(span_of(xhtml), "page.xhtml").extension, "xhtml")
+      << "xhtml also maps to Markup, so the hint refines the mime and extension inside "
+         "the family, exactly as it does for jpeg/jpg";
+}
+
+TEST(Identify, JsonRemainsHintOnlyAndFallsBackToPlainText) {
+  // Documented in detect.h: telling Json from JsonLines, from a Notebook, or from
+  // prose that opens with a brace needs a parser. PlainText is the same
+  // redaction group, so the loss is precision, not safety.
+  const Verdict v = identify(span_of(bytes_of("{\"cells\": [], \"nbformat\": 4}")), {});
+  EXPECT_EQ(v.format, Format::PlainText);
+  EXPECT_EQ(identify(span_of(bytes_of("{\"cells\": []}")), "nb.json").format, Format::Json)
+      << "a notebook renamed .json reports Json: the hint is all there is";
+}
+
+TEST(Identify, ShortMagicNoLongerHijacksOrdinaryText) {
+  // The review's two triggering inputs, through the public entry point. Content
+  // outranks the hint, so before corroboration neither answer could be corrected
+  // by the filename and the text scanner never saw the text.
+  const Verdict csv = identify(span_of(bytes_of("BMI,weight,height\n1,2,3\n")), "data.csv");
+  EXPECT_EQ(csv.format, Format::PlainText);
+  EXPECT_EQ(csv.mime, "text/csv");
+  const Verdict prose =
+      identify(span_of(bytes_of("BZh is a prefix used by bzip2 archives.\n")), "notes.txt");
+  EXPECT_EQ(prose.format, Format::PlainText);
+  EXPECT_FALSE(prose.is_container) << "reported as an archive, it invited a caller to recurse";
+}
+
+// =========================================================================
+// structure_incomplete (review findings C1 and C3)
+// =========================================================================
+//
+// is_encrypted false used to be indistinguishable from "we never finished
+// looking". Both inputs below are the review's own: a caller that treats false as
+// "not encrypted" waves through an encrypted document in each case.
+
+TEST(Identify, AnEncryptedEntryPastTheVisitCapMarksTheStructureIncomplete) {
+  std::vector<ZipMember> members;
+  members.reserve(kMaxEntriesVisited + 105);
+  for (std::uint64_t i = 0; i < kMaxEntriesVisited + 104; ++i) {
+    members.push_back({"pad/" + std::to_string(i) + ".txt", "x", 0, 0, "", ""});
+  }
+  // The one entry that matters is past the cap, so the walk never sees its flag.
+  members.push_back({"secret.bin", "y", 8, 0x0001, "", ""});
+  const auto buf = build_zip(members);
+  const Verdict v = identify(span_of(buf), "bundle.zip");
+  EXPECT_EQ(v.format, Format::ArchiveZip);
+  EXPECT_FALSE(v.is_encrypted) << "the walker stopped before the encrypted entry; asserting "
+                                  "encryption it never saw would be a different lie";
+  EXPECT_TRUE(v.structure_incomplete)
+      << "the cap is the whole attack: 4200 padding entries hide the flag, and without "
+         "this field a caller reads is_encrypted == false as a fact";
+}
+
+TEST(Identify, AWholeSmallArchiveIsNotMarkedIncomplete) {
+  const auto buf = build_zip({{"[Content_Types].xml", "<Types/>"}, {"word/document.xml", "<d/>"}});
+  const Verdict v = identify(span_of(buf), "report.docx");
+  EXPECT_EQ(v.format, Format::OoxmlWord);
+  EXPECT_FALSE(v.structure_incomplete)
+      << "the directory was read end to end; false here is a fact, and if this flag were "
+         "set unconditionally it would be useless";
+}
+
+TEST(Identify, ACorruptedDirectoryMarksTheStructureIncomplete) {
+  // The review's flipped byte: a real docx whose central-directory offset in the
+  // end record is wrong, so the walk fails outright.
+  auto buf = build_zip({{"[Content_Types].xml", "<Types/>"}, {"word/document.xml", "<d/>"}});
+  const std::size_t eocd = buf.size() - 22;
+  corrupt_u32(buf, eocd + 16, 0xFFFFFFF0U);
+  const Verdict v = identify(span_of(buf), "report.docx");
+  EXPECT_EQ(v.format, Format::OoxmlWord) << "the hint still names the family";
+  EXPECT_TRUE(v.structure_incomplete)
+      << "nothing was enumerated, so is_encrypted and is_signed are both 'not observed'";
+  EXPECT_FALSE(v.is_encrypted);
+}
+
+TEST(Identify, APrefixWithNoEndRecordMarksTheStructureIncomplete) {
+  // Only the first 200 bytes of the archive were supplied: a legitimate, common
+  // case, and still not one in which is_signed == false means anything.
+  const auto whole = build_zip({{"[Content_Types].xml", "<Types/>"},
+                                {"word/document.xml", "<d/>"},
+                                {"_xmlsignatures/sig1.xml", "<s/>"}});
+  const std::vector<std::byte> prefix(whole.begin(), whole.begin() + 200);
+  const Verdict v = identify(span_of(prefix), "signed.docx");
+  EXPECT_TRUE(v.structure_incomplete)
+      << "the signature part is in the directory, which is not in this buffer";
+  EXPECT_FALSE(v.is_signed);
+}
+
+TEST(Identify, ATruncatedDirectoryMarksTheStructureIncomplete) {
+  auto buf = build_zip({{"[Content_Types].xml", "<Types/>"}, {"word/document.xml", "<d/>"}});
+  const std::size_t eocd = buf.size() - 22;
+  corrupt_u32(buf, eocd + 12, 0x00FFFFFFU);  // the directory claims to be 16MB
+  const Verdict v = identify(span_of(buf), "report.docx");
+  EXPECT_TRUE(v.structure_incomplete);
+}
+
+TEST(Identify, ANonContainerNeverReportsAnIncompleteStructure) {
+  EXPECT_FALSE(identify(span_of(bytes_of("%PDF-1.7")), {}).structure_incomplete)
+      << "the field is about container enumeration; there is no container here";
+  EXPECT_FALSE(identify({}, {}).structure_incomplete);
 }
 
 }  // namespace

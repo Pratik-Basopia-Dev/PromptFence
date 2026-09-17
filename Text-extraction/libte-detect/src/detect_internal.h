@@ -261,6 +261,11 @@ struct ZipEntry {
   std::uint16_t    method{};  ///< 0 = STORED, 8 = DEFLATE.
   std::uint64_t    compressed_size{};
   std::uint64_t    uncompressed_size{};
+  /// Central-directory field at +42: where this entry's local file header sits.
+  /// Read so that a caller which examines a local header can prove it is looking
+  /// at the record the central directory described, rather than assuming an
+  /// offset. Never resolved into a pointer here.
+  std::uint32_t    local_header_offset{};
   bool             is_encrypted{};  ///< General-purpose bit 0 or bit 6.
 };
 
@@ -310,6 +315,12 @@ struct ContainerInfo {
   /// The zip structure could not be read. Flags are then left false, because
   /// asserting them from a failed walk would be asserting a fact we do not have.
   bool   walk_failed{};
+  /// The central directory was not enumerated to its end, so is_encrypted and
+  /// is_signed are lower bounds. Set for every incomplete walk: a failed one
+  /// (walk_failed, including the legitimate-prefix NoEndRecord case) and a walk
+  /// capped at kMaxEntriesVisited, which reports ZipStatus::Ok. The second is the
+  /// dangerous one -- nothing else in the result hints that the answer is partial.
+  bool   structure_incomplete{};
 };
 
 /// Discriminate a zip from its central-directory part names. `buf` must span the
@@ -317,16 +328,62 @@ struct ContainerInfo {
 ///
 /// Allocates nothing and inflates nothing. The single entry whose *content* is
 /// examined is `mimetype`, which OCF requires to be STORED, so reading it is a
-/// bounded copy-free look at uncompressed bytes rather than a decompression.
+/// bounded copy-free look at uncompressed bytes rather than a decompression. Both
+/// copies of that record are cross-checked before the read -- see read_mimetype.
 ///
 /// Nothing derived from a ZipEntry::name reaches the result: only the enums and
 /// bools below, so no view into `buf` can escape through a Verdict.
 ContainerInfo classify_zip(std::span<const std::byte> buf) noexcept;
 
+/// Longest media type the `mimetype` entry may declare. A longer one is not a
+/// type we know, and the bound is what keeps an attacker-supplied 32-bit length
+/// from driving the content read.
+inline constexpr std::size_t kMaxMediaTypeLen = 96;
+
+/// Media type declared by the STORED `mimetype` entry whose local file header OCF
+/// places at offset 0. Empty when it cannot be read or must not be trusted.
+///
+/// `cd_local_header_offset` is the central directory's own +42 field for that
+/// entry: OCF puts the record at 0, and a value other than 0 means the central
+/// directory is describing a different record than the one at offset 0, so the
+/// content read is refused rather than performed against unproven bytes.
+///
+/// LIFETIME: the returned view aliases `buf`. It is consumed immediately by
+/// format_for_media_type() and must never reach a Verdict.
+std::string_view read_mimetype(std::span<const std::byte> buf,
+                               std::uint32_t cd_local_header_offset) noexcept;
+
 /// True when `buf` is an OLE compound file carrying an "EncryptedPackage"
-/// stream: [MS-OFFCRYPTO] §1.3.3.4's representation of an encrypted OOXML
-/// document, which is not a zip at all. Bounded by kCfbScanLimit.
+/// *directory entry*: [MS-OFFCRYPTO] §1.3.3.4's representation of an encrypted
+/// OOXML document, which is not a zip at all.
+///
+/// The match must sit at a 128-byte-aligned directory-entry offset inside the
+/// sector area and carry that entry's own name length and stream object type.
+/// Matching the UTF-16LE bytes anywhere in the file would false-positive on any
+/// compound file whose *content* mentions the phrase -- a `.msg` about encrypted
+/// packages is not an encrypted document. Bounded by kCfbScanLimit.
 bool cfb_has_encrypted_package(std::span<const std::byte> buf) noexcept;
+
+// ---------------------------------------------------------------------------
+// Bounded content sniff for the text path
+// ---------------------------------------------------------------------------
+
+/// Bytes examined when looking for `<svg` inside a document that opens with an
+/// XML declaration. Small on purpose: a real SVG names its root element in the
+/// first line or two, and this is a prefix test, not a parser.
+inline constexpr std::size_t kMarkupSniffLimit = 512;
+
+/// Format::Svg or Format::Markup when `head` opens as markup, else
+/// Format::Unknown. Called only on the text path, after match_signature() has
+/// already declined -- markup has no magic bytes, so it is otherwise reachable
+/// only from a filename, and Format::Svg is block-listed while the PlainText it
+/// would fall back to is not.
+///
+/// Recognises, after an optional UTF-8 BOM and leading whitespace: `<svg`,
+/// `<?xml` (then `<svg` within kMarkupSniffLimit bytes, else Markup),
+/// `<!doctype html` and `<html`, the tag names case-insensitively. It is
+/// deliberately not an XML parser: no entity handling, no well-formedness check.
+Format sniff_markup(std::span<const std::byte> head) noexcept;
 
 // ---------------------------------------------------------------------------
 // Which formats a filename hint is allowed to refine to

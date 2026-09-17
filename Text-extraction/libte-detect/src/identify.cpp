@@ -344,6 +344,7 @@ ZipInfo walk_central_directory(std::span<const std::byte> buf, ZipEntryFn visit,
     const std::uint16_t name_len = r.u16(at + 28, hdr_ok);
     const std::uint16_t extra_len = r.u16(at + 30, hdr_ok);
     const std::uint16_t comment_len = r.u16(at + 32, hdr_ok);
+    e.local_header_offset = r.u32(at + 42, hdr_ok);
     // Invariant: hdr_ok is true here; all reads are within the validated 46 bytes.
 
     const std::size_t name_at = at + kCentralHeaderFixedLen;
@@ -390,8 +391,6 @@ namespace {
 
 constexpr std::uint32_t kLocalHeaderSig = 0x04034B50U;
 constexpr std::size_t kLocalHeaderFixedLen = 30;
-/// A media type longer than this is not one we know; bounds the content read.
-constexpr std::size_t kMaxMediaTypeLen = 96;
 
 /// What one pass over the part names learned. Bools only. Nothing here aliases
 /// the buffer, which is how the ZipEntry::name lifetime rule is kept: names are
@@ -405,6 +404,9 @@ struct Parts {
   bool odf_signature = false;
   bool mimetype_first = false;
   std::uint16_t mimetype_method = 0;
+  /// The central directory's own +42 field for the mimetype entry, so the local
+  /// header read can be proved to describe the same record.
+  std::uint32_t mimetype_local_offset = 0;
   bool first_entry_seen = false;
 };
 
@@ -435,6 +437,7 @@ bool visit_part(const ZipEntry& e, void* user) noexcept {
     if (n == "mimetype") {
       p->mimetype_first = true;
       p->mimetype_method = e.method;
+      p->mimetype_local_offset = e.local_header_offset;
     }
   }
 
@@ -460,39 +463,6 @@ bool visit_part(const ZipEntry& e, void* user) noexcept {
   return true;  // always walk the whole (capped) directory
 }
 
-/// Media type declared by the STORED `mimetype` entry whose local file header
-/// OCF places at offset 0. Empty when it cannot be read.
-///
-/// This is the only place entry content is examined, and it is safe because OCF
-/// requires the entry be uncompressed -- nothing is inflated. The returned view
-/// aliases `buf` and is consumed immediately by format_for_media_type(); it must
-/// never reach a Verdict.
-///
-/// The central directory already told us this entry is first and STORED, but the
-/// local file header is a second, independent copy of that record and a hostile
-/// archive can make the two disagree. Each refusal below is one such
-/// disagreement, and each has a test.
-std::string_view read_mimetype(std::span<const std::byte> buf) noexcept {
-  const Reader r(buf);
-  // A central-directory entry was walked, so the buffer holds at least a 46-byte
-  // central header, its name, and a 22-byte end record. Every fixed local-header
-  // field read here lies below offset 30 and is therefore in range, which is why
-  // `ok` is not consulted until after the two variable-length reads.
-  bool ok = true;
-  if (r.u32(0, ok) != kLocalHeaderSig) return {};
-  const std::uint32_t stored_len = r.u32(18, ok);  // compressed size
-  const std::uint16_t name_len = r.u16(26, ok);
-  const std::uint16_t extra_len = r.u16(28, ok);
-  // A failed chars() returns an empty view, which is not "mimetype", so the name
-  // comparison subsumes the range check on name_len.
-  if (r.chars(kLocalHeaderFixedLen, name_len, ok) != "mimetype") return {};
-  if (stored_len == 0 || stored_len > kMaxMediaTypeLen) return {};
-  const std::size_t at = kLocalHeaderFixedLen + name_len + extra_len;
-  const std::string_view value = r.chars(at, stored_len, ok);
-  if (!ok) return {};
-  return value;
-}
-
 /// An if-chain rather than a table: ten rules over string literals is clearer
 /// read top-to-bottom than a table plus a search, and there is no invariant a
 /// table could assert here that the compiler does not already check.
@@ -510,6 +480,50 @@ Format format_for_media_type(std::string_view mt) noexcept {
 
 }  // namespace
 
+// This is the only place entry content is examined, and it is safe because OCF
+// requires the entry be uncompressed -- nothing is inflated.
+//
+// The central directory already told us this entry is first and STORED, but the
+// local file header is a second, independent copy of that record and a hostile
+// archive can make the two disagree. Each refusal below is one such disagreement,
+// and each has a test.
+std::string_view read_mimetype(std::span<const std::byte> buf,
+                               std::uint32_t cd_local_header_offset) noexcept {
+  // The central directory's +42 field says where this entry's local header is.
+  // OCF puts it at 0; anything else means the record at offset 0 belongs to some
+  // other entry, so a real .docx can prepend a decoy "mimetype" entry and steal
+  // the answer. Refuse rather than follow it: OCF fixes the offset, so following
+  // would be inventing a layout the format does not permit.
+  if (cd_local_header_offset != 0) return {};
+
+  const Reader r(buf);
+  // A central-directory entry was walked, so the buffer holds at least a 46-byte
+  // central header, its name, and a 22-byte end record. Every fixed local-header
+  // field read here lies below offset 30 and is therefore in range, which is why
+  // `ok` is not consulted until after the two variable-length reads.
+  bool ok = true;
+  if (r.u32(0, ok) != kLocalHeaderSig) return {};
+  // The local header's OWN method field. The central directory's copy said
+  // STORED, and "STORED, therefore these bytes are not compressed" is the whole
+  // justification for reading them; that justification has to rest on the record
+  // the bytes actually follow.
+  if (r.u16(8, ok) != 0) return {};
+  const std::uint32_t stored_len = r.u32(18, ok);  // compressed size
+  const std::uint16_t name_len = r.u16(26, ok);
+  const std::uint16_t extra_len = r.u16(28, ok);
+  // A failed chars() returns an empty view, which is not "mimetype", so the name
+  // comparison subsumes the range check on name_len.
+  if (r.chars(kLocalHeaderFixedLen, name_len, ok) != "mimetype") return {};
+  // The upper bound is what keeps an attacker-supplied 32-bit length from driving
+  // the read; the zero test distinguishes "declared nothing" from a successful
+  // read of an empty value, which is why the tests assert on data() == nullptr.
+  if (stored_len == 0 || stored_len > kMaxMediaTypeLen) return {};
+  const std::size_t at = kLocalHeaderFixedLen + name_len + extra_len;
+  const std::string_view value = r.chars(at, stored_len, ok);
+  if (!ok) return {};
+  return value;
+}
+
 ContainerInfo classify_zip(std::span<const std::byte> buf) noexcept {
   ContainerInfo out;
   Parts parts;
@@ -518,16 +532,23 @@ ContainerInfo classify_zip(std::span<const std::byte> buf) noexcept {
     // The magic bytes said zip and the structure did not parse. Report both
     // facts and assert no flag we did not establish.
     out.walk_failed = true;
+    out.structure_incomplete = true;
     return out;
   }
 
+  // The walk succeeded but may have stopped at kMaxEntriesVisited, in which case
+  // the flags below describe the entries we saw and nothing about the rest. An
+  // encrypted entry can legally sit past the cap in a standards-conforming
+  // archive, so reporting is_encrypted = false as a fact here would be reporting
+  // absence of evidence as evidence of absence.
+  out.structure_incomplete = zi.entry_limit_hit;
   out.is_encrypted = zi.any_entry_encrypted;
   out.is_signed = parts.opc_signature || parts.odf_signature;
 
   // Precedence: ODF/EPUB first, because a declared media type is the strongest
   // evidence available; then OOXML main parts; then a plain archive.
   if (parts.mimetype_first && parts.mimetype_method == 0) {
-    const Format f = format_for_media_type(read_mimetype(buf));
+    const Format f = format_for_media_type(read_mimetype(buf, parts.mimetype_local_offset));
     if (f != Format::ArchiveZip) {
       out.format = f;
       return out;
@@ -564,18 +585,100 @@ bool cfb_has_encrypted_package(std::span<const std::byte> buf) noexcept {
       std::byte{'k'}, std::byte{0}, std::byte{'a'}, std::byte{0}, std::byte{'g'}, std::byte{0},
       std::byte{'e'}, std::byte{0}};
 
+  // [MS-CFB] §2.2 and §2.6.1: the 512-byte header is followed by sectors, and a
+  // directory entry is 128 bytes -- name at +0, its byte length at +64, the object
+  // type at +66. Every sector size CFB permits (512 or 4096) is a multiple of 128,
+  // so a directory entry always begins at a 128-byte boundary measured from the
+  // end of the header. Only those offsets are candidates: matching the name bytes
+  // anywhere would flag a .msg whose *subject* mentions an encrypted package.
+  constexpr std::size_t kCfbHeaderLen = 512;
+  constexpr std::size_t kDirEntryLen = 128;
+  constexpr std::size_t kNameLenAt = 64;
+  constexpr std::size_t kObjectTypeAt = 66;
+  /// 16 UTF-16 code units plus the NUL terminator, in bytes. A longer name that
+  /// merely starts with "EncryptedPackage" is a different stream.
+  constexpr std::uint16_t kNameLenWithTerminator = 34;
+  constexpr std::uint8_t kObjectTypeStream = 2;
+
   const Reader r(buf);
   if (!r.matches(0, kCfbMagic)) return false;
 
   const std::size_t window = buf.size() < kCfbScanLimit ? buf.size() : kCfbScanLimit;
-  // Subtraction, not addition: window - sizeof(kName) would wrap for a buffer
-  // that carries the magic but is shorter than the name.
-  if (window < std::size(kName)) return false;
-  const std::size_t last = window - std::size(kName);
-  for (std::size_t at = 0; at <= last; ++at) {
-    if (r.matches(at, kName)) return true;
+  // Subtraction, not addition: window - kDirEntryLen would wrap for a buffer that
+  // carries the magic but is shorter than one directory entry.
+  if (window < kDirEntryLen) return false;
+  const std::size_t last = window - kDirEntryLen;
+  for (std::size_t at = kCfbHeaderLen; at <= last; at += kDirEntryLen) {
+    if (!r.matches(at, kName)) continue;
+    // Invariant: at <= last means at + 128 <= window <= size(), so both field
+    // reads below are in range and `ok` cannot be cleared.
+    bool ok = true;
+    if (r.u16(at + kNameLenAt, ok) != kNameLenWithTerminator) continue;
+    if (r.u8(at + kObjectTypeAt, ok) != kObjectTypeStream) continue;
+    return true;
   }
   return false;
+}
+
+// ---------------------------------------------------------------------------
+// Bounded content sniff for the text path
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr bool is_ascii_space(std::uint8_t b) noexcept {
+  return b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D;
+}
+
+constexpr std::uint8_t to_lower_ascii(std::uint8_t b) noexcept {
+  return (b >= 'A' && b <= 'Z') ? static_cast<std::uint8_t>(b - 'A' + 'a') : b;
+}
+
+/// Does `head` carry `lower` at `at`, comparing ASCII letters case-insensitively?
+/// `lower` must already be lowercase. Out of range is simply false.
+bool matches_ci(std::span<const std::byte> head, std::size_t at,
+                std::string_view lower) noexcept {
+  const Reader r(head);
+  if (!r.has(at, lower.size())) return false;
+  for (std::size_t i = 0; i < lower.size(); ++i) {
+    bool ok = true;
+    if (to_lower_ascii(r.u8(at + i, ok)) != static_cast<std::uint8_t>(lower[i])) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+Format sniff_markup(std::span<const std::byte> head) noexcept {
+  const Reader r(head);
+  std::size_t at = 0;
+  // A UTF-8 BOM is legal before an XML declaration, and classify_text already
+  // accepts it, so a document that carries one must not be missed here.
+  static constexpr std::byte kUtf8Bom[]{std::byte{0xEF}, std::byte{0xBB}, std::byte{0xBF}};
+  if (r.matches(0, kUtf8Bom)) at = std::size(kUtf8Bom);
+
+  // Leading whitespace only, and bounded by the sniff window: a document that
+  // opens with 512 spaces is not one this needs to chase.
+  bool ok = true;
+  while (at < kMarkupSniffLimit && is_ascii_space(r.u8(at, ok))) {
+    ++at;
+  }
+  // A short buffer clears `ok` and yields 0, which is not whitespace, so the loop
+  // stops at the end of the buffer without reading past it.
+
+  if (matches_ci(head, at, "<svg")) return Format::Svg;
+  if (matches_ci(head, at, "<?xml")) {
+    // An SVG normally opens with the XML declaration, then optionally a DOCTYPE
+    // or comments, then <svg. Look for the root element in a bounded window
+    // rather than parsing: a hit is Svg, a miss is honest generic markup.
+    const std::size_t limit = head.size() < kMarkupSniffLimit ? head.size() : kMarkupSniffLimit;
+    for (std::size_t i = at; i < limit; ++i) {
+      if (matches_ci(head, i, "<svg")) return Format::Svg;
+    }
+    return Format::Markup;
+  }
+  if (matches_ci(head, at, "<!doctype html")) return Format::Markup;
+  if (matches_ci(head, at, "<html")) return Format::Markup;
+  return Format::Unknown;
 }
 
 }  // namespace te::detect::internal
@@ -632,6 +735,12 @@ Verdict identify(std::span<const std::byte> head, std::string_view filename_hint
     const ContainerInfo ci = internal::classify_zip(head);
     v.is_encrypted = ci.is_encrypted;
     v.is_signed = ci.is_signed;
+    // The one thing the walk knows that the old Verdict could not say. Hint
+    // refinement below is unchanged and still correct -- a prefix of a .docx is
+    // still most usefully reported as OoxmlWord -- but the caller now learns that
+    // is_encrypted == false means "not observed", not "not encrypted". S0 gates
+    // content access on that flag, so the distinction is the whole point.
+    v.structure_incomplete = ci.structure_incomplete;
     // 5. Refinement only when the parts were inconclusive, and only inside the
     //    family the content already established.
     if (ci.format == Format::ArchiveZip && hint != nullptr &&
@@ -645,7 +754,12 @@ Verdict identify(std::span<const std::byte> head, std::string_view filename_hint
   //    change the format, because the file on disk really is a compound file.
   if (sig == Format::OleCompound) {
     v.is_encrypted = internal::cfb_has_encrypted_package(head);
-    return finish(v, Format::OleCompound, nullptr);
+    // `hint`, not nullptr: xls, ppt and msg all map to OleCompound in the
+    // extension table, so finish()'s `from_hint->format == f` test refines the
+    // mime and the canonical extension without crossing a family -- the same
+    // mechanism jpeg/jpg uses. Passing nullptr reported every compound file as
+    // application/x-ole-storage with extension "doc", including a workbook.
+    return finish(v, Format::OleCompound, hint);
   }
 
   // 2. Any other magic-byte match wins outright: a file renamed .txt that is
@@ -653,12 +767,22 @@ Verdict identify(std::span<const std::byte> head, std::string_view filename_hint
   if (sig != Format::Unknown) return finish(v, sig, hint);
 
   switch (internal::classify_text(head)) {
-    case TextShape::Utf8:
-      // 5, 6. The hint may name a text-family format; otherwise PlainText.
+    case TextShape::Utf8: {
+      // 5a. Markup has no magic bytes, so without this sniff Svg and Markup were
+      //     reachable only from the filename -- and Format::Svg is block-listed
+      //     while PlainText is not, so renaming evil.svg to evil.txt evaded the
+      //     block. Content beats the hint here as everywhere else.
+      const Format markup = internal::sniff_markup(head);
+      if (markup != Format::Unknown) return finish(v, markup, hint);
+      // 5, 6. The hint may name a text-family format; otherwise PlainText. Json,
+      //     JsonLines and Notebook stay hint-only: telling them apart, or from
+      //     prose beginning with '{', means parsing, and their fallback
+      //     (PlainText) is in the same redaction group. Documented in detect.h.
       if (hint != nullptr && internal::is_text_family(hint->format)) {
         return finish(v, hint->format, hint);
       }
       return finish(v, Format::PlainText, hint);
+    }
     case TextShape::Utf16:
       // 7. Format is a structural routing decision, and PlainText would assert
       //    that the bytes are UTF-8 and byte-replaceable -- which for UTF-16 is
