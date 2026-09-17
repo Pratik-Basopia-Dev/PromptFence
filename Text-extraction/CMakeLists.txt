@@ -6,7 +6,7 @@
 # in that component's own CMakeLists.txt, not here.
 cmake_minimum_required(VERSION 3.20)
 project(promptfence_te LANGUAGES CXX
-        DESCRIPTION "PromptFence Text Extraction: detection, redaction, extraction")
+        DESCRIPTION "PromptFence Text Extraction: detection and extraction")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

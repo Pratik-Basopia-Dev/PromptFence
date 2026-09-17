@@ -20,8 +20,15 @@ namespace te::detect {
 /// Structural classification: what a consumer must *do* with the bytes.
 ///
 /// Deliberately coarser than the extension list. `Verdict::extension` and
-/// `Verdict::mime` carry the specific type; `Format` carries the structure, so
-/// libte-redact dispatches on a value rather than string-matching a MIME type.
+/// `Verdict::mime` carry the specific type; `Format` carries the structure, so a
+/// consumer dispatches on a value rather than string-matching a MIME type.
+///
+/// The grouping below comes from the redaction analysis in
+/// `Text-extraction/doc/2026-09-14-te-redaction.md`: each group is a set of
+/// types that a rewriter would have to handle the same way. **Redaction itself
+/// is deferred** — no redaction code exists in this project — but the grouping
+/// is a sound structural taxonomy and is kept, both for its own sake and as the
+/// design record for whenever that work is picked up.
 ///
 /// Values are not stable ABI and must not be serialised. Add new enumerators
 /// immediately before kCount.
