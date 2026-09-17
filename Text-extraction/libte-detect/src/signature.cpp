@@ -92,16 +92,11 @@ static_assert(ordered_by_specificity(),
               "offset-0 rules; the first match wins, so a weak 2-byte rule "
               "placed early would shadow a longer, more specific one.");
 
-bool fragment_matches(const Reader& r, std::uint16_t offset, std::uint8_t length,
-                      const std::uint8_t* pattern) noexcept {
-  if (!r.has(offset, length)) return false;
-  for (std::uint8_t i = 0; i < length; ++i) {
-    bool ok = true;
-    if (r.u8(static_cast<std::size_t>(offset) + i, ok) != pattern[i] || !ok) {
-      return false;
-    }
-  }
-  return true;
+/// Adapts signature-table types to Reader::matches without duplicating the loop.
+bool matches_pattern(const Reader& r, std::uint16_t offset,
+                     std::uint8_t length, const std::uint8_t* pattern) noexcept {
+  return r.matches(static_cast<std::size_t>(offset),
+                   std::as_bytes(std::span<const std::uint8_t>{pattern, length}));
 }
 
 }  // namespace
@@ -110,8 +105,8 @@ Format match_signature(std::span<const std::byte> head) noexcept {
   if (head.empty()) return Format::Unknown;
   const Reader r(head);
   for (const Signature& s : kSignatures) {
-    if (!fragment_matches(r, s.offset, s.length, s.pattern)) continue;
-    if (s.length2 != 0 && !fragment_matches(r, s.offset2, s.length2, s.pattern2)) {
+    if (!matches_pattern(r, s.offset, s.length, s.pattern)) continue;
+    if (s.length2 != 0 && !matches_pattern(r, s.offset2, s.length2, s.pattern2)) {
       // First fragment matched but the form type did not, or the buffer stopped
       // short of it. Either way this rule does not apply; keep looking rather
       // than reporting a half-match.
