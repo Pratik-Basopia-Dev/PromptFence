@@ -342,9 +342,32 @@ TEST(ExtensionFromHint, AcceptsDigitsAndLowercaseBoundaryChars) {
 
 Format match(const std::vector<std::byte>& v) { return match_signature(span_of(v)); }
 
+std::vector<std::byte> le32(std::uint32_t v) {
+  return bytes_of({static_cast<int>(v & 0xFF), static_cast<int>((v >> 8) & 0xFF),
+                   static_cast<int>((v >> 16) & 0xFF), static_cast<int>((v >> 24) & 0xFF)});
+}
+
+/// A corroborated BMP header: "BM", the declared file size, the reserved pair,
+/// the pixel-data offset, and a DIB header whose first field is its own size.
+/// "BM" alone is two printable ASCII bytes and occurs in ordinary text, so the
+/// matcher requires these fields to agree before it will say BMP.
+std::vector<std::byte> bmp_header(std::uint32_t declared_size = 70,
+                                  std::uint32_t dib_len = 40) {
+  return concat({bytes_of({'B', 'M'}), le32(declared_size), bytes_of({0, 0, 0, 0}), le32(54),
+                 le32(dib_len)});
+}
+
+/// A corroborated bzip2 stream: "BZh", the block-size digit, and the compressed
+/// block magic (or the stream-end magic, for an empty archive).
+std::vector<std::byte> bzip2_header(char level = '9', bool empty_stream = false) {
+  return concat({bytes_of("BZh"), bytes_of({level}),
+                 empty_stream ? bytes_of({0x17, 0x72, 0x45, 0x38, 0x50, 0x90})
+                              : bytes_of({0x31, 0x41, 0x59, 0x26, 0x53, 0x59})});
+}
+
 TEST(Signature, IdentifiesRasterFamilies) {
   EXPECT_EQ(match(bytes_of({0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A})), Format::RasterPng);
-  EXPECT_EQ(match(bytes_of({'B', 'M', 0x36, 0x00, 0x00, 0x00})), Format::RasterBmp);
+  EXPECT_EQ(match(bmp_header()), Format::RasterBmp);
   EXPECT_EQ(match(bytes_of({0x49, 0x49, 0x2A, 0x00})), Format::RasterTiff) << "little-endian TIFF";
   EXPECT_EQ(match(bytes_of({0x4D, 0x4D, 0x00, 0x2A})), Format::RasterTiff) << "big-endian TIFF";
   EXPECT_EQ(match(bytes_of({0xFF, 0xD8, 0xFF, 0xE0})), Format::Jpeg);
@@ -377,7 +400,7 @@ TEST(Signature, IdentifiesArchiveFamilies) {
   EXPECT_EQ(match(bytes_of({'P', 'K', 0x05, 0x06})), Format::ArchiveZip) << "empty archive";
   EXPECT_EQ(match(bytes_of({'P', 'K', 0x07, 0x08})), Format::ArchiveZip) << "spanned archive";
   EXPECT_EQ(match(bytes_of({0x1F, 0x8B, 0x08})), Format::ArchiveGzip);
-  EXPECT_EQ(match(bytes_of("BZh9")), Format::ArchiveBzip2);
+  EXPECT_EQ(match(bzip2_header()), Format::ArchiveBzip2);
   EXPECT_EQ(match(bytes_of({0xFD, '7', 'z', 'X', 'Z', 0x00})), Format::ArchiveXz);
   EXPECT_EQ(match(bytes_of({0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C})), Format::Archive7z);
   EXPECT_EQ(match(bytes_of({'R', 'a', 'r', '!', 0x1A, 0x07, 0x00})), Format::ArchiveRar)
@@ -423,9 +446,76 @@ TEST(Signature, OrderIsMostSpecificFirst) {
   // A PNG whose bytes 0-1 are not "BM" — trivially fine — plus the reverse
   // check that a 2-byte signature never wins over a longer match at offset 0.
   EXPECT_EQ(match(bytes_of({0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A})), Format::RasterPng);
-  // "BMh9" would match BMP; "BZh9" must still be bzip2, since B-Z differs at
-  // byte 1 — this pins that the matcher compares all pattern bytes, not a prefix.
-  EXPECT_EQ(match(bytes_of("BZh9")), Format::ArchiveBzip2);
+  // "BMh9" would match BMP; a corroborated "BZh9" must still be bzip2, since B-Z
+  // differs at byte 1 — this pins that the matcher compares all pattern bytes,
+  // not a prefix.
+  EXPECT_EQ(match(bzip2_header()), Format::ArchiveBzip2);
+}
+
+// =========================================================================
+// Corroboration of short signatures (review finding C2)
+// =========================================================================
+//
+// A two- or three-byte pattern made of printable ASCII occurs in ordinary prose
+// and in CSV headers. Trusting it alone made identify() report a spreadsheet
+// column list as a bitmap and an English sentence as a compressed archive, which
+// on a trust boundary means the text scanner never saw the text. Each such rule
+// now carries a corroborator, and every way a corroborator can refuse is tested
+// below — including the review's own two triggering inputs.
+
+TEST(Signature, UncorroboratedShortMagicIsNotAMatch) {
+  EXPECT_EQ(match(bytes_of("BMI,weight,height\n1,2,3\n")), Format::Unknown)
+      << "the review's CSV: a column named BMI is not a bitmap";
+  EXPECT_EQ(match(bytes_of("BZh is a prefix used by bzip2 archives.")), Format::Unknown)
+      << "the review's prose: a sentence about bzip2 is not a bzip2 stream";
+  EXPECT_EQ(match(bytes_of({'B', 'M', 0x36, 0x00, 0x00, 0x00})), Format::Unknown)
+      << "the old fixture: six bytes cannot corroborate a BMP, so the honest answer "
+         "is Unknown and the text path gets to decide";
+  EXPECT_EQ(match(bytes_of("BZh9")), Format::Unknown)
+      << "a bzip2 header with no block after it";
+}
+
+TEST(Signature, BmpCorroborationChecksEveryHeaderField) {
+  EXPECT_EQ(match(bytes_of({'B', 'M'})), Format::Unknown) << "no header fields at all";
+  EXPECT_EQ(match(bmp_header(70, 99)), Format::Unknown) << "99 is not a DIB header size";
+  EXPECT_EQ(match(bmp_header(20, 40)), Format::Unknown)
+      << "a declared file size smaller than its own two headers is a contradiction";
+  // 40 bytes of buffer, but the file claims to be 26 bytes long.
+  EXPECT_EQ(match(concat({bmp_header(26, 12), repeat(std::byte{0}, 22)})), Format::Unknown)
+      << "the declared size must be at least the bytes we already hold";
+  // Every DIB header size the format defines is accepted, so a v4/v5 bitmap or an
+  // OS/2 BITMAPCOREHEADER is not misreported as text.
+  for (const std::uint32_t dib : {12U, 40U, 52U, 56U, 64U, 108U, 124U}) {
+    SCOPED_TRACE(dib);
+    EXPECT_EQ(match(bmp_header(4096, dib)), Format::RasterBmp);
+  }
+}
+
+TEST(Signature, Bzip2CorroborationChecksTheLevelAndTheBlockMagic) {
+  EXPECT_EQ(match(bytes_of("BZh")), Format::Unknown) << "no level digit, no block";
+  EXPECT_EQ(match(bzip2_header('0')), Format::Unknown) << "0 is not a legal block size";
+  EXPECT_EQ(match(bzip2_header('x')), Format::Unknown) << "not a digit at all";
+  EXPECT_EQ(match(bzip2_header('1')), Format::ArchiveBzip2) << "the lowest legal level";
+  EXPECT_EQ(match(bzip2_header('9', /*empty_stream=*/true)), Format::ArchiveBzip2)
+      << "an archive with no blocks: the stream-end magic follows the header directly";
+  EXPECT_EQ(match(concat({bytes_of("BZh9"), bytes_of({0x31, 0x41, 0x59, 0x26, 0x53, 0x00})})),
+            Format::Unknown)
+      << "the last byte of the block magic is wrong, so this is neither shape";
+}
+
+TEST(Signature, GzipCorroborationRequiresTheDeflateMethod) {
+  EXPECT_EQ(match(bytes_of({0x1F, 0x8B})), Format::Unknown) << "no method byte";
+  EXPECT_EQ(match(bytes_of({0x1F, 0x8B, 0x00})), Format::Unknown)
+      << "method 0 is 'stored', which gzip never emits; RFC 1952 reserves 0-7";
+}
+
+TEST(Signature, JpegCorroborationRequiresAMarkerAfterSoi) {
+  EXPECT_EQ(match(bytes_of({0xFF, 0xD8, 0xFF})), Format::Unknown) << "no marker byte";
+  EXPECT_EQ(match(bytes_of({0xFF, 0xD8, 0xFF, 0x00})), Format::Unknown)
+      << "FF 00 is a stuffed byte inside entropy-coded data, not a segment marker";
+  EXPECT_EQ(match(bytes_of({0xFF, 0xD8, 0xFF, 0xFF})), Format::Unknown) << "FF is a fill byte";
+  EXPECT_EQ(match(bytes_of({0xFF, 0xD8, 0xFF, 0xDB})), Format::Jpeg)
+      << "a quantisation table: a JFIF header is not the only legal third segment";
 }
 
 TEST(Signature, IsNoexcept) { static_assert(noexcept(match_signature({}))); }
