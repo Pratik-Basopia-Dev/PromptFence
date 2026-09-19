@@ -3,3 +3,6 @@ bin/
 *.out
 # scratch/progress ledger
 .superpowers/
+# Third-party deps — fetched from PromptFence-Tooling repo
+# Run: ./scripts/fetch-tooling.sh
+3p/

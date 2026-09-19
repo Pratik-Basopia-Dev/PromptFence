@@ -1,0 +1,40 @@
+## S2 pfextractd configuration
+
+server:
+  workers: 4
+
+input:
+  shared_memory:
+    name: pf_te_input
+    size: 268435456    # 256 MB
+
+output:
+  mode: shared_memory  # shared_memory | disk
+  shared_memory:
+    name: pf_te_output
+    size: 1073741824   # 1 GB
+  disk:
+    directory: /tmp/pf_te_output
+
+xberg:
+  use_cache: false
+  cache_namespace: null
+  cache_ttl_secs: null
+  extraction_timeout_secs: 30
+  disable_ocr: false
+  ocr_strategy:
+    mode: auto
+  security_limits:
+    max_archive_size: 524288000
+    max_compression_ratio: 100
+    max_files_in_archive: 10000
+    max_nesting_depth: 1024
+    max_content_size: 104857600
+  output_format: plain
+  result_format: unified
+
+logging:
+  level: info
+  file: /var/log/pfextractd
+  max_file_size: 10485760     # 10 MB
+  max_backup_files: 5
