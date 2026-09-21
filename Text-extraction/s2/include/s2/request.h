@@ -1,48 +1,90 @@
 /// @file request.h
-/// @brief Shared-memory request descriptor and completion status.
+/// @brief Shared-memory ring layout, request descriptor, and completion status.
 ///
-/// The descriptor is a fixed-layout POD placed in shared memory by S1.
-/// It contains only lightweight metadata — the actual file bytes stay
-/// in shared memory at base + data_offset.
+/// Every structure here is a fixed-layout POD placed in shared memory and read
+/// or written by two processes.  None of them may contain a pointer, a virtual
+/// table, or a std::string: an address is only meaningful in the process that
+/// produced it, so payloads are addressed by offset from the region base.
 
 #ifndef S2_REQUEST_H
 #define S2_REQUEST_H
 
+#include <atomic>
 #include <cstdint>
 
 namespace s2 {
 
-/// Fixed-layout descriptor written by S1 into the input shared-memory ring.
-/// POD — no pointers, no vtable, no padding surprises.
+/// Cross-process atomics only work if the compiler implements them without a
+/// side table keyed on the object's address; a lock-based fallback would use a
+/// different table in each process and silently corrupt the ring.
+static_assert(std::atomic<uint64_t>::is_always_lock_free,
+              "shared-memory rings require lock-free 64-bit atomics");
+
+/// Header at the start of a shared-memory ring, written by both processes.
+///
+/// `write_pos` and `read_pos` are free-running counters, not wrapped indices:
+/// the slot is `pos % capacity`, and the difference between the two counters is
+/// the queue depth.  Each counter sits on its own cache line so the producer
+/// and the consumer never contend on the same line.
+struct alignas(64) ring_header {
+    std::atomic<uint64_t> write_pos;  ///< Next slot the producer will write.
+    uint8_t _pad1[56];
+    std::atomic<uint64_t> read_pos;   ///< Next slot the consumer will read.
+    uint8_t _pad2[56];
+    uint64_t capacity;                ///< Number of slots; set by the creator.
+    uint8_t _pad3[56];
+};
+
+static_assert(sizeof(ring_header) == 192, "ring_header must be three cache lines");
+
+/// Descriptor written by S1 into the input ring.
+///
+/// Every offset and length in here is attacker-influenced as far as S2 is
+/// concerned and must be range-checked against the mapped region before use.
 struct alignas(64) request_descriptor {
     uint64_t request_id;     ///< Unique monotonic ID assigned by S1.
     uint64_t data_offset;    ///< Offset from shm base to file bytes.
     uint64_t data_size;      ///< Size of file bytes.
     uint32_t flags;          ///< Reserved (0 for now).
-    uint32_t mime_offset;    ///< Offset from shm base to NUL-terminated MIME.
-    uint32_t mime_len;       ///< Length of MIME string (excl NUL).
-    uint32_t filename_offset;///< Offset to NUL-terminated filename (0 = none).
-    uint32_t filename_len;   ///< Length of filename (excl NUL).
+    uint32_t mime_offset;    ///< Offset from shm base to the MIME string.
+    uint32_t mime_len;       ///< Length of the MIME string (no NUL required).
+    uint32_t filename_offset;///< Offset to the filename (0 with len 0 = none).
+    uint32_t filename_len;   ///< Length of the filename (no NUL required).
     uint32_t _pad;           ///< Pad to 64 bytes.
 };
 
 static_assert(sizeof(request_descriptor) == 64,
               "request_descriptor must be exactly 64 bytes (one cache line)");
 
-/// Extraction outcome written by S2 into the output/status region.
+/// Why a request did not produce usable text.
+///
+/// These are observations, never policy: S2 reports what happened and S1
+/// decides what to do about it.  `passed` is the only value that means output
+/// is available.
 enum class te_status : uint32_t {
-    passed = 0,   ///< Extraction succeeded; output is available.
-    failed = 1,   ///< Extraction failed; error_code has details.
+    passed             = 0,  ///< Extraction succeeded; output is available.
+    invalid_descriptor = 1,  ///< Offsets or lengths outside the input region.
+    too_large          = 2,  ///< Over limits.max_input_bytes; never parsed.
+    unsupported_format = 3,  ///< Xberg has no extractor for this input.
+    extract_failed     = 4,  ///< Xberg parsed the input but extraction failed.
+    timeout            = 5,  ///< Xberg hit extraction_timeout_secs.
+    limit_exceeded      = 6, ///< Hit an Xberg security_limits ceiling.
+    output_failed      = 7,  ///< Extraction worked; writing the output did not.
+    shutdown           = 8,  ///< Accepted but not run: S2 was stopping.
+    internal_error     = 9,  ///< Unexpected exception in a worker.
 };
 
-/// Lightweight completion result — returned to S1 via status region.
+/// Completion record written by S2 into the status ring and read by S1.
+///
+/// Carries no document content — only the id, the outcome, and where to find
+/// the output.  Bulk text never crosses this channel.
 struct alignas(64) completion_status {
     uint64_t  request_id;
     te_status status;
-    int32_t   error_code;    ///< xberg error code on failure, 0 on success.
-    uint64_t  output_offset; ///< Offset in output shm (or 0 for disk mode).
+    int32_t   error_code;    ///< Xberg error code on failure, 0 otherwise.
+    uint64_t  output_offset; ///< Offset in the output region (0 in disk mode).
     uint64_t  output_size;   ///< Bytes of extracted UTF-8 text.
-    uint32_t  _pad[4];       ///< Pad to 64 bytes.
+    uint32_t  _pad[8];       ///< Pad to 64 bytes.
 };
 
 static_assert(sizeof(completion_status) == 64,

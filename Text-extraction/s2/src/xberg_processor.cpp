@@ -1,125 +1,349 @@
 /// @file xberg_processor.cpp
 /// @brief Xberg extraction for a single request.
 ///
-/// Follows the official xberg-ffi README pattern:
-///   config_from_json → extract_input_from_bytes → extract →
-///   extraction_result_results → free.
+/// Xberg's generated header (xberg.h) cannot be included from C++: cbindgen
+/// emits `enum XBERGAlefFfiErrorCode {...}` followed by
+/// `typedef int32_t XBERGAlefFfiErrorCode`, which is valid C and a conflicting
+/// declaration in C++.  The symbols used here are therefore declared by hand,
+/// and tests/test_xberg_abi.c includes the real header to assert that these
+/// declarations still match it.
 
 #include "s2/xberg_processor.h"
 #include "te/log.h"
 
 #include <cstring>
+#include <stdexcept>
 
-// Forward-declare xberg C FFI functions (avoid including xberg.h directly
-// due to C++ incompatibility with its enum/typedef pattern).
-using XBERGAlefHandle = void*;
+// Mirrors `typedef uint64_t XBERGAlefHandle` in xberg.h.  A handle is an opaque
+// index, not an address: 0 is the null sentinel and values are packed
+// generation/slot pairs, so it must not be declared as a pointer type.
+using XBERGAlefHandle = uint64_t;
+
 extern "C" {
+XBERGAlefHandle xberg_extraction_config_from_json(const char* json);
+int32_t         xberg_extraction_config_validate(XBERGAlefHandle handle);
+void            xberg_extraction_config_free(XBERGAlefHandle handle);
 XBERGAlefHandle xberg_extract_input_from_bytes(const uint8_t* bytes,
                                                uintptr_t bytes_len,
                                                const char* mime_type,
                                                const char* filename);
 void            xberg_extract_input_free(XBERGAlefHandle handle);
-XBERGAlefHandle xberg_extraction_config_from_json(const char* json);
-void            xberg_extraction_config_free(XBERGAlefHandle handle);
 XBERGAlefHandle xberg_extract(XBERGAlefHandle input, XBERGAlefHandle config);
 char*           xberg_extraction_result_results(XBERGAlefHandle handle);
 void            xberg_extraction_result_free(XBERGAlefHandle handle);
 void            xberg_free_string(char* ptr);
 int32_t         xberg_last_error_code(void);
+const char*     xberg_last_error_context(void);
 }
 
 namespace s2 {
+namespace {
 
-// Lightweight JSON field extraction — same as libte-extract.
-static std::string_view json_string_field(std::string_view json,
-                                          std::string_view key) noexcept {
-    char needle[300];
-    if (key.size() + 4 > sizeof needle) return {};
-    needle[0] = '"';
-    std::memcpy(needle + 1, key.data(), key.size());
-    needle[key.size() + 1] = '"';
-    needle[key.size() + 2] = ':';
-    needle[key.size() + 3] = '"';
-    needle[key.size() + 4] = '\0';
+// Xberg error codes we can map to a specific outcome (see XBERGAlefFfiErrorCode
+// in xberg.h).  Anything else is reported as a generic extraction failure.
+constexpr int32_t kXbergUnsupportedFormat = 1010;
+constexpr int32_t kXbergTimeout           = 1014;
+constexpr int32_t kXbergSecurity          = 1016;
 
-    auto pos = json.find(std::string_view(needle, key.size() + 4));
-    if (pos == std::string_view::npos) return {};
-    auto val_start = pos + key.size() + 4;
-    auto i = val_start;
-    while (i < json.size()) {
-        if (json[i] == '"' && (i == 0 || json[i - 1] != '\\')) break;
-        ++i;
+te_status status_for(int32_t code) noexcept {
+    switch (code) {
+        case kXbergUnsupportedFormat: return te_status::unsupported_format;
+        case kXbergTimeout:           return te_status::timeout;
+        case kXbergSecurity:          return te_status::limit_exceeded;
+        default:                      return te_status::extract_failed;
     }
-    if (i >= json.size()) return {};
-    return json.substr(val_start, i - val_start);
 }
 
-extraction_result xberg_process(std::span<const uint8_t> bytes,
-                                std::string_view mime,
-                                const char* filename,
-                                const std::string& config_json) noexcept {
+/// Read the thread-local error immediately after the failing call, with no
+/// intervening FFI call that could overwrite it.
+int32_t last_error() noexcept { return xberg_last_error_code(); }
+
+void append_utf8(std::string& out, uint32_t cp) {
+    if (cp <= 0x7F) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FF) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+bool hex4(std::string_view s, std::size_t at, uint32_t& out) noexcept {
+    if (at + 4 > s.size()) return false;
+    uint32_t v = 0;
+    for (std::size_t i = at; i < at + 4; ++i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        uint32_t d;
+        if (c >= '0' && c <= '9')      d = static_cast<uint32_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') d = static_cast<uint32_t>(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = static_cast<uint32_t>(c - 'A' + 10);
+        else return false;
+        v = (v << 4) | d;
+    }
+    out = v;
+    return true;
+}
+
+/// Find the end of the JSON string whose opening quote is at @p i.
+/// On success @p i is advanced past the closing quote and [body_begin, body_end)
+/// spans the still-escaped contents.
+bool scan_string(std::string_view j, std::size_t& i,
+                 std::size_t& body_begin, std::size_t& body_end) noexcept {
+    if (i >= j.size() || j[i] != '"') return false;
+    ++i;
+    body_begin = i;
+    while (i < j.size()) {
+        const char c = j[i];
+        if (c == '\\') {
+            // Consume the escape as a unit; this is what makes a trailing
+            // backslash (`"...\\"`) terminate correctly instead of swallowing
+            // the closing quote and leaking JSON structure into the output.
+            i += 2;
+            continue;
+        }
+        if (c == '"') {
+            body_end = i;
+            ++i;
+            return true;
+        }
+        ++i;
+    }
+    return false;
+}
+
+void skip_ws(std::string_view j, std::size_t& i) noexcept {
+    while (i < j.size() &&
+           (j[i] == ' ' || j[i] == '\t' || j[i] == '\n' || j[i] == '\r'))
+        ++i;
+}
+
+/// Advance past one complete JSON value starting at @p i.
+bool skip_value(std::string_view j, std::size_t& i) noexcept {
+    skip_ws(j, i);
+    if (i >= j.size()) return false;
+
+    const char c = j[i];
+    if (c == '"') {
+        std::size_t b = 0, e = 0;
+        return scan_string(j, i, b, e);
+    }
+    if (c == '{' || c == '[') {
+        // Track nesting without interpreting the contents, skipping strings so a
+        // brace inside a string cannot unbalance the count.
+        int depth = 0;
+        while (i < j.size()) {
+            const char d = j[i];
+            if (d == '"') {
+                std::size_t b = 0, e = 0;
+                if (!scan_string(j, i, b, e)) return false;
+                continue;
+            }
+            if (d == '{' || d == '[') ++depth;
+            else if (d == '}' || d == ']') {
+                --depth;
+                ++i;
+                if (depth == 0) return true;
+                continue;
+            }
+            ++i;
+        }
+        return false;
+    }
+    // Number, true, false or null: run to the next structural character.
+    while (i < j.size() && j[i] != ',' && j[i] != '}' && j[i] != ']') ++i;
+    return true;
+}
+
+}  // namespace
+
+namespace detail {
+
+std::string json_unescape(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (std::size_t i = 0; i < raw.size();) {
+        const char c = raw[i];
+        if (c != '\\') { out.push_back(c); ++i; continue; }
+        if (i + 1 >= raw.size()) break;  // Truncated escape: drop it.
+        const char e = raw[i + 1];
+        i += 2;
+        switch (e) {
+            case '"':  out.push_back('"');  break;
+            case '\\': out.push_back('\\'); break;
+            case '/':  out.push_back('/');  break;
+            case 'b':  out.push_back('\b'); break;
+            case 'f':  out.push_back('\f'); break;
+            case 'n':  out.push_back('\n'); break;
+            case 'r':  out.push_back('\r'); break;
+            case 't':  out.push_back('\t'); break;
+            case 'u': {
+                uint32_t cp = 0;
+                if (!hex4(raw, i, cp)) break;
+                i += 4;
+                // Combine a surrogate pair when the low half follows.
+                if (cp >= 0xD800 && cp <= 0xDBFF &&
+                    i + 6 <= raw.size() && raw[i] == '\\' && raw[i + 1] == 'u') {
+                    uint32_t lo = 0;
+                    if (hex4(raw, i + 2, lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        i += 6;
+                    }
+                }
+                // A lone surrogate is not encodable; substitute U+FFFD so the
+                // output stays well-formed UTF-8.
+                if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
+                append_utf8(out, cp);
+                break;
+            }
+            default: out.push_back(e); break;  // Unknown escape: keep literally.
+        }
+    }
+    return out;
+}
+
+bool parse_first_result(std::string_view j,
+                        std::string& content,
+                        std::string& mime_type) {
+    std::size_t i = 0;
+    skip_ws(j, i);
+    if (i >= j.size() || j[i] != '[') return false;  // results is always an array
+    ++i;
+    skip_ws(j, i);
+    if (i >= j.size() || j[i] != '{') return false;  // no results at all
+    ++i;
+
+    bool found_content = false;
+    while (i < j.size()) {
+        skip_ws(j, i);
+        if (i < j.size() && j[i] == '}') break;   // end of element 0
+        if (i < j.size() && j[i] == ',') { ++i; continue; }
+
+        std::size_t kb = 0, ke = 0;
+        if (!scan_string(j, i, kb, ke)) return false;
+        const std::string_view key = j.substr(kb, ke - kb);
+
+        skip_ws(j, i);
+        if (i >= j.size() || j[i] != ':') return false;
+        ++i;
+        skip_ws(j, i);
+
+        if (key == "content" || key == "mime_type") {
+            if (i < j.size() && j[i] == '"') {
+                std::size_t vb = 0, ve = 0;
+                if (!scan_string(j, i, vb, ve)) return false;
+                auto decoded = json_unescape(j.substr(vb, ve - vb));
+                if (key == "content") { content = std::move(decoded); found_content = true; }
+                else                  { mime_type = std::move(decoded); }
+                continue;
+            }
+            // null or a non-string: treat as absent.
+            if (!skip_value(j, i)) return false;
+            continue;
+        }
+        if (!skip_value(j, i)) return false;
+    }
+    return found_content;
+}
+
+}  // namespace detail
+
+xberg_session::xberg_session(const std::string& config_json) {
+    config_ = xberg_extraction_config_from_json(config_json.c_str());
+    if (config_ == 0) {
+        // Xberg rejects unknown fields, so its message names the offending key.
+        const char* ctx = xberg_last_error_context();
+        throw std::runtime_error(
+            std::string("invalid xberg configuration: ") + (ctx ? ctx : "unknown"));
+    }
+    if (xberg_extraction_config_validate(config_) != 0) {
+        const char* ctx = xberg_last_error_context();
+        xberg_extraction_config_free(config_);
+        config_ = 0;
+        throw std::runtime_error(
+            std::string("xberg configuration failed validation: ") + (ctx ? ctx : "unknown"));
+    }
+}
+
+xberg_session::~xberg_session() {
+    if (config_ != 0) xberg_extraction_config_free(config_);
+}
+
+extraction_result xberg_session::extract(std::span<const uint8_t> bytes,
+                                         std::string_view mime,
+                                         std::string_view filename) noexcept {
+    extraction_result r;
+
     if (bytes.empty() || mime.empty()) {
-        return {false, {}, {}, -1};
+        r.status = te_status::invalid_descriptor;
+        return r;
     }
 
-    // NUL-terminate MIME for the C API.
+    // The C API needs NUL-terminated strings; both are short and bounded, so
+    // they go on the stack rather than through an allocation per request.
     char mime_buf[256];
     if (mime.size() >= sizeof mime_buf) {
-        return {false, {}, {}, -1};
+        r.status = te_status::invalid_descriptor;
+        return r;
     }
     std::memcpy(mime_buf, mime.data(), mime.size());
     mime_buf[mime.size()] = '\0';
 
-    // Build config.
-    auto cfg = xberg_extraction_config_from_json(config_json.c_str());
-    if (!cfg) {
-        TE_LOG_ERROR("xberg_process: config failed code={}", xberg_last_error_code());
-        return {false, {}, {}, xberg_last_error_code()};
+    char name_buf[1024];
+    const char* name_ptr = nullptr;
+    if (!filename.empty() && filename.size() < sizeof name_buf) {
+        std::memcpy(name_buf, filename.data(), filename.size());
+        name_buf[filename.size()] = '\0';
+        name_ptr = name_buf;
     }
 
-    // Build input.
-    auto input = xberg_extract_input_from_bytes(
-        bytes.data(), bytes.size(), mime_buf, filename);
-    if (!input) {
-        int32_t ec = xberg_last_error_code();
-        TE_LOG_ERROR("xberg_process: input rejected mime={} code={}", mime, ec);
-        xberg_extraction_config_free(cfg);
-        return {false, {}, {}, ec};
+    const XBERGAlefHandle input = xberg_extract_input_from_bytes(
+        bytes.data(), bytes.size(), mime_buf, name_ptr);
+    if (input == 0) {
+        r.error_code = last_error();
+        r.status     = status_for(r.error_code);
+        return r;
     }
 
-    // Extract.
-    auto result = xberg_extract(input, cfg);
+    const XBERGAlefHandle result = xberg_extract(input, config_);
+    if (result == 0) {
+        r.error_code = last_error();
+        xberg_extract_input_free(input);
+        r.status = status_for(r.error_code);
+        return r;
+    }
     xberg_extract_input_free(input);
-    xberg_extraction_config_free(cfg);
 
-    if (!result) {
-        int32_t ec = xberg_last_error_code();
-        TE_LOG_ERROR("xberg_process: extract failed code={}", ec);
-        return {false, {}, {}, ec};
+    // `results` is the only way out of an ExtractionResult in this ABI: there is
+    // no accessor returning an ExtractedDocument handle from a result, so the
+    // JSON array is parsed rather than avoided.
+    char* results = xberg_extraction_result_results(result);
+    if (results == nullptr) {
+        r.error_code = last_error();
+        xberg_extraction_result_free(result);
+        r.status = status_for(r.error_code);
+        return r;
     }
 
-    // Get results JSON array.
-    char* results_json = xberg_extraction_result_results(result);
+    std::string mime_out;
+    const bool parsed = detail::parse_first_result(results, r.content, mime_out);
+
+    xberg_free_string(results);
     xberg_extraction_result_free(result);
 
-    if (!results_json) {
-        return {false, {}, {}, xberg_last_error_code()};
+    if (!parsed) {
+        r.status = te_status::extract_failed;
+        return r;
     }
-
-    // Parse content and mime_type.
-    std::string_view json_sv(results_json);
-    auto content_sv = json_string_field(json_sv, "content");
-    auto mime_sv    = json_string_field(json_sv, "mime_type");
-
-    extraction_result er{
-        true,
-        std::string(content_sv),
-        std::string(mime_sv),
-        0
-    };
-
-    xberg_free_string(results_json);
-    return er;
+    r.status = te_status::passed;
+    return r;
 }
 
 }  // namespace s2

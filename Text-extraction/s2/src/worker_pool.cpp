@@ -1,99 +1,145 @@
 /// @file worker_pool.cpp
-/// @brief Worker pool — each worker dequeues, extracts via xberg, writes output.
+/// @brief Worker pool — each worker dequeues, extracts via Xberg, writes output.
 
 #include "s2/worker_pool.h"
 #include "s2/xberg_processor.h"
 #include "te/log.h"
 
-#include <chrono>
+#include <exception>
+#include <memory>
+#include <span>
+#include <string_view>
+#include <utility>
 
 namespace s2 {
+namespace {
+
+/// Wake-up interval while idle.  Workers block on the queue's semaphore, so this
+/// is only the granularity at which a worker notices a shutdown request, not a
+/// polling interval: an enqueued request wakes a worker immediately.
+constexpr std::int64_t kDequeueTimeoutUs = 50'000;  // 50 ms
+
+}  // namespace
 
 worker_pool::worker_pool(uint32_t num_workers,
                          request_queue& queue,
+                         const shared_memory_region& input_shm,
                          output_writer& writer,
-                         const xberg_config& xberg_cfg)
+                         status_writer& status,
+                         std::string xberg_json)
     : num_workers_(num_workers),
       queue_(queue),
+      shm_(input_shm),
       writer_(writer),
-      xberg_json_(xberg_cfg.json) {}
+      status_(status),
+      xberg_json_(std::move(xberg_json)) {}
+
+worker_pool::~worker_pool() {
+    stop();
+}
 
 void worker_pool::start() {
     running_.store(true, std::memory_order_release);
     threads_.reserve(num_workers_);
-    for (uint32_t i = 0; i < num_workers_; ++i) {
+    for (uint32_t i = 0; i < num_workers_; ++i)
         threads_.emplace_back(&worker_pool::worker_loop, this, i);
-    }
     TE_LOG_INFO("worker_pool started with {} workers", num_workers_);
 }
 
-void worker_pool::stop() {
+void worker_pool::stop() noexcept {
     running_.store(false, std::memory_order_release);
-    for (auto& t : threads_) {
+    for (auto& t : threads_)
         if (t.joinable()) t.join();
+    if (!threads_.empty()) {
+        threads_.clear();
+        TE_LOG_INFO("worker_pool stopped: processed={} failed={}",
+                    processed(), failed());
     }
-    threads_.clear();
-    TE_LOG_INFO("worker_pool stopped, processed={}", processed_.load());
 }
 
-void worker_pool::worker_loop(uint32_t worker_id) {
-    TE_LOG_DEBUG("worker {} started", worker_id);
-
-    while (running_.load(std::memory_order_acquire)) {
-        work_item item;
-        if (!queue_.try_dequeue(item)) {
-            // No work — brief sleep to avoid busy-spin.
-            std::this_thread::sleep_for(std::chrono::microseconds(100));
-            continue;
-        }
-
-        const auto& desc = item.desc;
-        TE_LOG_DEBUG("worker {}: processing request {} bytes={}",
-                     worker_id, desc.request_id, desc.data_size);
-
-        // Resolve MIME from shared memory.
-        std::string_view mime(
-            reinterpret_cast<const char*>(item.shm_base + desc.mime_offset),
-            desc.mime_len);
-
-        // Resolve optional filename.
-        const char* filename = nullptr;
-        // Stack buffer for NUL-terminated filename.
-        char fname_buf[1024];
-        if (desc.filename_len > 0 && desc.filename_len < sizeof(fname_buf)) {
-            std::memcpy(fname_buf,
-                        item.shm_base + desc.filename_offset,
-                        desc.filename_len);
-            fname_buf[desc.filename_len] = '\0';
-            filename = fname_buf;
-        }
-
-        // Resolve file bytes — zero-copy, read directly from shm.
-        std::span<const uint8_t> bytes(
-            item.shm_base + desc.data_offset,
-            desc.data_size);
-
-        // Extract.
-        auto result = xberg_process(bytes, mime, filename, xberg_json_);
-
-        if (result.ok) {
-            // Write output.
-            auto wr = writer_.write(desc.request_id, result.content);
-            if (!wr.ok) {
-                TE_LOG_ERROR("worker {}: output write failed for request {}",
-                             worker_id, desc.request_id);
-            }
-            // TODO: post completion_status to status region.
-        } else {
-            TE_LOG_WARN("worker {}: extraction failed for request {} code={}",
-                        worker_id, desc.request_id, result.error_code);
-            // TODO: post failed completion_status.
-        }
-
-        processed_.fetch_add(1, std::memory_order_relaxed);
+void worker_pool::worker_loop(uint32_t worker_id) noexcept {
+    // One Xberg config per worker, built once. Previously every request parsed
+    // the config JSON and allocated a fresh handle inside Xberg.
+    std::unique_ptr<xberg_session> session;
+    try {
+        session = std::make_unique<xberg_session>(xberg_json_);
+    } catch (const std::exception& e) {
+        TE_LOG_CRITICAL("worker {}: cannot build xberg config: {}", worker_id, e.what());
+        return;
     }
 
-    TE_LOG_DEBUG("worker {} stopped", worker_id);
+    work_item item;
+    for (;;) {
+        if (queue_.wait_dequeue(item, kDequeueTimeoutUs)) {
+            handle(item.desc, *session);
+            continue;
+        }
+        // Timed out with nothing to do. Exit only once the producer has stopped
+        // and the queue is drained, so a shutdown never discards accepted work.
+        if (!running_.load(std::memory_order_acquire)) {
+            while (queue_.try_dequeue(item))
+                handle(item.desc, *session);
+            break;
+        }
+    }
+}
+
+void worker_pool::handle(const request_descriptor& desc, xberg_session& session) noexcept {
+    completion_status st{};
+    st.request_id = desc.request_id;
+
+    try {
+        // Offsets were range-checked by the reader before this descriptor was
+        // enqueued; re-derive the spans from the same region object it validated
+        // against so there is one source of truth for the mapping's extent.
+        const uint8_t* base = shm_.base();
+
+        const std::string_view mime(
+            reinterpret_cast<const char*>(base + desc.mime_offset), desc.mime_len);
+        std::string_view filename;
+        if (desc.filename_len != 0)
+            filename = std::string_view(
+                reinterpret_cast<const char*>(base + desc.filename_offset),
+                desc.filename_len);
+        const std::span<const uint8_t> bytes(base + desc.data_offset, desc.data_size);
+
+        const auto result = session.extract(bytes, mime, filename);
+
+        if (!result.ok()) {
+            st.status     = result.status;
+            st.error_code = result.error_code;
+            failed_.fetch_add(1, std::memory_order_relaxed);
+            // Byte counts and codes only: never a fragment of the document.
+            TE_LOG_WARN("request {}: extraction failed status={} code={} bytes={}",
+                        desc.request_id, static_cast<uint32_t>(result.status),
+                        result.error_code, desc.data_size);
+        } else {
+            const auto wr = writer_.write(desc.request_id, result.content);
+            st.status        = wr.status;
+            st.output_offset = wr.offset;
+            st.output_size   = wr.size;
+            if (!wr.ok()) {
+                failed_.fetch_add(1, std::memory_order_relaxed);
+                TE_LOG_ERROR("request {}: output write failed", desc.request_id);
+            }
+        }
+    } catch (const std::exception& e) {
+        // An exception escaping a thread function terminates the process, so the
+        // boundary is closed here and the request is reported as failed.
+        st.status = te_status::internal_error;
+        failed_.fetch_add(1, std::memory_order_relaxed);
+        TE_LOG_ERROR("request {}: worker exception: {}", desc.request_id, e.what());
+    } catch (...) {
+        st.status = te_status::internal_error;
+        failed_.fetch_add(1, std::memory_order_relaxed);
+        TE_LOG_ERROR("request {}: unknown worker exception", desc.request_id);
+    }
+
+    // Exactly one status per accepted request, on every path.
+    if (!status_.post(st))
+        TE_LOG_ERROR("request {}: status ring full, completion dropped", desc.request_id);
+
+    processed_.fetch_add(1, std::memory_order_relaxed);
 }
 
 }  // namespace s2

@@ -4,74 +4,103 @@
 #include "s2/server.h"
 #include "te/log.h"
 
+#include <chrono>
 #include <csignal>
-#include <atomic>
-#include <condition_variable>
-#include <mutex>
+#include <exception>
+#include <thread>
 
 namespace s2 {
+namespace {
 
-// Global shutdown signal for the signal handler.
-static std::atomic<bool> g_shutdown{false};
-static std::mutex        g_shutdown_mu;
-static std::condition_variable g_shutdown_cv;
+/// The only mutable global, and it exists because a signal handler cannot be
+/// given context. It is `volatile sig_atomic_t` because that is the sole type a
+/// handler may portably touch.
+volatile std::sig_atomic_t g_signalled = 0;
 
-static void signal_handler(int sig) {
-    (void)sig;
-    g_shutdown.store(true, std::memory_order_release);
-    g_shutdown_cv.notify_all();
+extern "C" void on_signal(int) {
+    // Assigning the flag is the whole handler. The previous version called
+    // condition_variable::notify_all() here, which locks a mutex and allocates:
+    // neither is async-signal-safe, and a signal delivered while the same mutex
+    // was held could deadlock the process during shutdown.
+    g_signalled = 1;
 }
+
+/// How often run() checks the shutdown flag. Polling a flag is the price of
+/// keeping the handler trivial; 100 ms is imperceptible for a shutdown and costs
+/// ten wake-ups a second on one thread.
+constexpr auto kShutdownPoll = std::chrono::milliseconds(100);
+
+}  // namespace
 
 server::server(server_config cfg)
     : cfg_(std::move(cfg)),
-      queue_(4096) {}
+      queue_(cfg_.queue.capacity) {}
+
+server::~server() {
+    shutdown();
+}
 
 void server::run() {
-    TE_LOG_INFO("S2 server starting: workers={} input_shm={} output={}",
-                cfg_.workers, cfg_.input_shm.name,
+    TE_LOG_INFO("S2 server starting: workers={} input={} status={} output={}",
+                cfg_.workers, cfg_.input_shm.name, cfg_.status_shm.name,
                 cfg_.output.mode == output_config::mode_t::shared_memory ? "shm" : "disk");
 
-    // 1. Open input shared memory.
-    input_shm_ = std::make_unique<shared_memory_region>(
-        cfg_.input_shm.name, cfg_.input_shm.size, true);
+    g_signalled = 0;
 
-    // 2. Create output writer.
+    // Open or create the input region. It is not truncated unless this process
+    // created it, so starting S2 cannot resize a region S1 has already mapped.
+    input_shm_ = std::make_unique<shared_memory_region>(
+        cfg_.input_shm.name, cfg_.input_shm.size,
+        shared_memory_region::open_mode::open_or_create);
+
+    status_ = std::make_unique<status_writer>(cfg_.status_shm.name, cfg_.status_shm.size);
     writer_ = std::make_unique<output_writer>(cfg_.output);
 
-    // 3. Create and start shared-memory reader.
-    reader_ = std::make_unique<shm_reader>(*input_shm_, queue_);
-    reader_->start();
-
-    // 4. Create and start worker pool.
+    // Workers start before the reader so no request can sit in the queue waiting
+    // for a consumer that does not exist yet.
     workers_ = std::make_unique<worker_pool>(
-        cfg_.workers, queue_, *writer_, cfg_.xberg);
+        cfg_.workers, queue_, *input_shm_, *writer_, *status_, cfg_.xberg.json);
     workers_->start();
 
-    // 5. Install signal handlers for graceful shutdown.
-    std::signal(SIGINT,  signal_handler);
-    std::signal(SIGTERM, signal_handler);
+    reader_ = std::make_unique<shm_reader>(
+        *input_shm_, queue_, *status_, cfg_.limits.max_input_bytes);
+    reader_->start();
 
-    TE_LOG_INFO("S2 server running — waiting for shutdown signal");
+    std::signal(SIGINT, on_signal);
+    std::signal(SIGTERM, on_signal);
 
-    // 6. Block until shutdown.
-    {
-        std::unique_lock<std::mutex> lock(g_shutdown_mu);
-        g_shutdown_cv.wait(lock, [] { return g_shutdown.load(); });
-    }
+    TE_LOG_INFO("S2 server running");
 
-    TE_LOG_INFO("S2 server shutting down...");
-    stop();
+    while (g_signalled == 0)
+        std::this_thread::sleep_for(kShutdownPoll);
+
+    TE_LOG_INFO("S2 server shutting down");
+    shutdown();
     TE_LOG_INFO("S2 server stopped");
 }
 
 void server::stop() noexcept {
-    // Order matters: stop reader first (no new enqueues), then drain workers.
-    if (reader_)  reader_->stop();
-    if (workers_) workers_->stop();
+    g_signalled = 1;
+}
 
-    // Cleanup shared memory.
-    input_shm_.reset();
+void server::shutdown() noexcept {
+    // Order is the point: stop the reader first so nothing new is enqueued, then
+    // let the workers drain what was already accepted, and only then release the
+    // mapping and the writers they were using.
+    try {
+        if (reader_)  reader_->stop();
+        if (workers_) workers_->stop();
+    } catch (const std::exception& e) {
+        TE_LOG_ERROR("shutdown error: {}", e.what());
+    } catch (...) {
+        TE_LOG_ERROR("unknown shutdown error");
+    }
+
+    reader_.reset();
+    workers_.reset();
     writer_.reset();
+    status_.reset();
+    input_shm_.reset();
 }
 
 }  // namespace s2

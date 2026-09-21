@@ -1,15 +1,21 @@
 /// @file shm_reader.h
 /// @brief Dedicated shared-memory reader thread.
 ///
-/// Opens the input shared-memory region, watches for new request
-/// descriptors from S1, validates them, and pushes lightweight
-/// work_items into the internal concurrent queue.
+/// Input region layout, defined by this protocol and matched by S1:
+///
+///   [ring_header (192 B)] [request_descriptor × capacity] [data region ...]
+///
+/// S1 writes a descriptor into a slot and advances `write_pos`; S2 reads from
+/// `read_pos`, validates, enqueues, and advances `read_pos`.  Everything in the
+/// descriptor is treated as untrusted: a descriptor that does not validate is
+/// rejected with a status rather than followed.
 
 #ifndef S2_SHM_READER_H
 #define S2_SHM_READER_H
 
 #include "s2/request_queue.h"
 #include "s2/shared_memory.h"
+#include "s2/status_writer.h"
 
 #include <atomic>
 #include <cstdint>
@@ -17,33 +23,50 @@
 
 namespace s2 {
 
-/// Ring-buffer header at the start of input shared memory.
-/// Written by both S1 (producer) and S2 (consumer).
-struct alignas(64) ring_header {
-    std::atomic<uint64_t> write_pos;  ///< Next slot S1 will write (mod capacity).
-    uint8_t _pad1[56];
-    std::atomic<uint64_t> read_pos;   ///< Next slot S2 will read (mod capacity).
-    uint8_t _pad2[56];
-    uint64_t capacity;                ///< Number of descriptor slots.
-    uint8_t _pad3[56];
-};
-
 class shm_reader {
 public:
-    shm_reader(shared_memory_region& input_shm, request_queue& queue);
+    /// @param max_input_bytes Reject descriptors declaring more than this many
+    ///        bytes, so one request cannot monopolise memory (0 = no extra cap
+    ///        beyond the region size).
+    shm_reader(shared_memory_region& input_shm,
+               request_queue& queue,
+               status_writer& status,
+               uint64_t max_input_bytes);
 
-    /// Start the reader thread.
+    ~shm_reader();
+
+    shm_reader(const shm_reader&) = delete;
+    shm_reader& operator=(const shm_reader&) = delete;
+
+    /// Validate the ring geometry and start the reader thread.
+    /// Throws if the region is too small or its capacity is inconsistent.
     void start();
 
-    /// Signal shutdown and join the reader thread.
-    void stop();
+    /// Signal shutdown and join the reader thread.  Idempotent.
+    void stop() noexcept;
+
+    /// Descriptors rejected by validation.
+    [[nodiscard]] uint64_t rejected() const noexcept {
+        return rejected_.load(std::memory_order_relaxed);
+    }
 
 private:
-    void run();
+    void run() noexcept;
+    void reject(uint64_t request_id, te_status why) noexcept;
 
     shared_memory_region& shm_;
     request_queue&        queue_;
+    status_writer&        status_;
+    uint64_t              max_input_bytes_;
+
+    ring_header*              hdr_        = nullptr;
+    const request_descriptor* slots_      = nullptr;
+    uint64_t                  capacity_   = 0;
+    /// First byte that may hold payload: everything below it is control data.
+    uint64_t                  data_floor_ = 0;
+
     std::atomic<bool>     running_{false};
+    std::atomic<uint64_t> rejected_{0};
     std::thread           thread_;
 };
 

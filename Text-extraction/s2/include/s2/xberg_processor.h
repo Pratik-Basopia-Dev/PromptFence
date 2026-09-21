@@ -1,11 +1,15 @@
 /// @file xberg_processor.h
-/// @brief Wraps xberg extraction for a single request.
+/// @brief Xberg extraction for a single request.
 ///
-/// Takes a byte span + MIME from shared memory, calls xberg, returns
-/// extracted UTF-8 text.  Stateless — safe to call from multiple workers.
+/// All format handling — PDF, OOXML, ZIP and the rest of Xberg's format set,
+/// including recursing into archives and concatenating their members — happens
+/// inside Xberg.  S2 contributes no parsing of its own; it hands Xberg the bytes
+/// and the MIME type S1 resolved, and copies the text back out.
 
 #ifndef S2_XBERG_PROCESSOR_H
 #define S2_XBERG_PROCESSOR_H
+
+#include "s2/request.h"
 
 #include <cstdint>
 #include <span>
@@ -15,23 +19,61 @@
 namespace s2 {
 
 struct extraction_result {
-    bool        ok;
-    std::string content;     ///< Extracted UTF-8 text (moved out, not copied).
-    std::string mime_type;   ///< Confirmed MIME type from xberg.
-    int32_t     error_code;  ///< xberg error code on failure.
+    te_status   status = te_status::extract_failed;
+    std::string content;     ///< Extracted UTF-8 text.
+    int32_t     error_code = 0;  ///< Xberg error code, 0 on success.
+
+    [[nodiscard]] bool ok() const noexcept { return status == te_status::passed; }
 };
 
-/// Process one extraction request.
+/// Owns one Xberg ExtractionConfig handle.
 ///
-/// @param bytes     Raw file content in shared memory (read in place).
-/// @param mime      MIME type string.
-/// @param filename  Optional filename hint (nullptr if absent).
-/// @param config_json  xberg ExtractionConfig as JSON.
-/// @return Extraction result with content or error.
-extraction_result xberg_process(std::span<const uint8_t> bytes,
-                                std::string_view mime,
-                                const char* filename,
-                                const std::string& config_json) noexcept;
+/// Building the config parses JSON and allocates inside Xberg, so it is done
+/// once per worker rather than once per request.  Each worker owns its own
+/// session, which keeps the handle single-threaded without needing to know
+/// whether Xberg's handle registry tolerates sharing.
+class xberg_session {
+public:
+    /// Builds and validates the config.  Throws std::runtime_error with Xberg's
+    /// own message when the JSON is not a valid ExtractionConfig — which is how
+    /// a bad config becomes a startup failure instead of a per-request failure.
+    explicit xberg_session(const std::string& config_json);
+    ~xberg_session();
+
+    xberg_session(const xberg_session&) = delete;
+    xberg_session& operator=(const xberg_session&) = delete;
+    xberg_session(xberg_session&&) = delete;
+    xberg_session& operator=(xberg_session&&) = delete;
+
+    /// Extract text from bytes read in place out of shared memory.
+    ///
+    /// @param bytes    File content.  Xberg copies it into its own buffer.
+    /// @param mime     MIME type resolved by S1; authoritative, not sniffed here.
+    /// @param filename Optional filename hint, or an empty view.
+    [[nodiscard]] extraction_result extract(std::span<const uint8_t> bytes,
+                                            std::string_view mime,
+                                            std::string_view filename) noexcept;
+
+private:
+    uint64_t config_ = 0;  ///< XBERGAlefHandle; 0 is Xberg's null sentinel.
+};
+
+namespace detail {
+
+/// Decode a JSON string body (the bytes between the quotes, escapes intact)
+/// into raw UTF-8.  Exposed for testing.
+std::string json_unescape(std::string_view raw);
+
+/// Pull `content` and `mime_type` out of element 0 of Xberg's `results` array.
+///
+/// Only keys at the top level of that element are considered, so neither a
+/// nested `"content"` key nor the characters `"content":"` appearing inside a
+/// document's own text can be mistaken for the field.  Exposed for testing.
+bool parse_first_result(std::string_view json,
+                        std::string& content,
+                        std::string& mime_type);
+
+}  // namespace detail
 
 }  // namespace s2
 

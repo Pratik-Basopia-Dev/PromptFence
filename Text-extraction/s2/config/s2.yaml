@@ -1,25 +1,47 @@
 ## S2 pfextractd configuration
+##
+## Every key under `xberg:` is passed through to Xberg's own ExtractionConfig
+## parser, which rejects unknown fields. A typo therefore fails at startup with
+## Xberg naming the offending key, and S2 keeps no duplicate schema of its own.
 
 server:
   workers: 4
 
+queue:
+  # Backpressure point. Once full, the reader stops draining the input ring,
+  # which is what pushes backpressure back to S1 instead of growing memory.
+  capacity: 4096
+
+limits:
+  # Largest input S2 will accept from a descriptor. Must not exceed the input
+  # region size.
+  max_input_bytes: 67108864     # 64 MiB
+
 input:
   shared_memory:
     name: pf_te_input
-    size: 268435456    # 256 MB
+    size: 268435456             # 256 MB
+
+# Completion status ring: S2 writes {request_id, status, output span}, S1 reads.
+# Fixed 64-byte records only — extracted text never crosses this channel.
+status:
+  shared_memory:
+    name: pf_te_status
+    size: 262144                # 4096 slots
 
 output:
-  mode: shared_memory  # shared_memory | disk
+  mode: shared_memory           # shared_memory | disk
   shared_memory:
     name: pf_te_output
-    size: 1073741824   # 1 GB
+    size: 1073741824            # 1 GB
   disk:
     directory: /tmp/pf_te_output
 
 xberg:
+  # use_cache must stay false: Xberg's cache would write decrypted document text
+  # to disk. Omitting it is also safe — S2 forces it off — but an explicit `true`
+  # is rejected at startup.
   use_cache: false
-  cache_namespace: null
-  cache_ttl_secs: null
   extraction_timeout_secs: 30
   disable_ocr: false
   ocr_strategy:
@@ -28,13 +50,18 @@ xberg:
     max_archive_size: 524288000
     max_compression_ratio: 100
     max_files_in_archive: 10000
-    max_nesting_depth: 1024
+    max_nesting_depth: 16
     max_content_size: 104857600
+  concurrency:
+    # Threads inside one extraction. Left unset, Xberg uses
+    # min(cores, 8) per extraction, which multiplies against `workers`.
+    max_threads: 2
   output_format: plain
   result_format: unified
 
 logging:
   level: info
-  file: /var/log/pfextractd
-  max_file_size: 10485760     # 10 MB
+  directory: /var/log/pfextractd   # empty = stderr only
+  filename: pfextractd.log
+  max_file_size: 10485760          # 10 MB
   max_backup_files: 5
