@@ -21,7 +21,8 @@ Two hard product commitments drive every decision:
 1. **Local-first.** Sensitive content is inspected and enforced **on the customer's
    machine**. Raw prompt/document bytes never transit our SaaS. No per-request cloud call.
 2. **Never silent.** Every enforcement action (ALLOW / WARN / REDACT / BLOCK) is visible to
-   the user. Slow scans show progress; they never freeze the workflow unexplained.
+   the user. Slow scans say so — "scanning", without a completion fraction, since no stage
+   reports one to S1 — and they never freeze the workflow unexplained.
 
 **Target buyer:** CTO / CISO at 20–200-developer teams. **Fail-closed for secrets.**
 
@@ -86,7 +87,8 @@ flowchart TB
     PROXY --> ROUTER
 
     ROUTER -- "file / document" --> S2
-    S2 -- "extracted text" --> ROUTER
+    S2 -- "te_status only" --> ROUTER
+    S2 -- "one content.txt + per-part metadata<br/>(files under /output/&lt;request_id&gt;/)" --> S3
     ROUTER -- "SYNC" --> S3
     ROUTER -- "ASYNC job" --> S4
     S3 -- "fast result (~5 ms)" --> DECISION
@@ -122,7 +124,10 @@ flowchart TB
 
 - Traffic is captured by **S0** and handed to **S1 Core**.
 - **Core routes:** plain-text prompts go straight to detection; only files/documents detour
-  through **S2** extraction/OCR.
+  through **S2** extraction/OCR. S2 returns only `{request_id, te_status}` to S1 and writes the
+  extracted text — **one combined UTF-8 file per request** — its per-part metadata, and a
+  `response.json` manifest as files under `/output/<request_id>/` on tmpfs, which **S3 reads directly**
+  ([TE §3.1](../Text-extraction/doc/2026-09-14-te-architecture.md)).
 - Detection is **two-phase**: **S3** runs synchronously (instant block); **S4** runs async,
   streaming findings.
 - **S1** scores findings + applies policy; the decision is enforced by **S0** on the
@@ -474,23 +479,45 @@ sequenceDiagram
     participant ENF as S0 Enforcer (Go)
 
     S0->>S1: attach document
-    S1->>S2: extract (shared memory)
-    S2-->>S1: plain text
+    S1->>S2: extract (request_id + shared-memory input)
+    S2->>S2: write /output/&lt;request_id&gt;/ — one content.txt, per-part metadata,<br/>then response.json renamed last as the completion signal
+    S2-->>S1: { request_id, te_status: PASSED }
+    Note over S2,S3: S3 waits for response.json, then mmaps the one content file read-only;<br/>publication is a single atomic rename, not an incremental feed;<br/>extracted text never passes through S1
     S1->>S3: scan (sync, ~5 ms)
     S3-->>S1: structured hits
     alt secret / PCI present
         S1-->>ENF: BLOCK immediately (fail-closed)
     else proceed
-        S1-->>S0: "Scanning large document… 0%"
+        S1-->>S0: "Scanning large document…" (no percentage — S1 has no fraction)
         S1->>S4: async NER job (masked, chunked)
         loop per chunk
             S4-->>S1: chunk findings
-            S1-->>S0: progress % + streamed hits
+            S1-->>S0: streamed hits
         end
         S4-->>S1: complete
         S1-->>ENF: REDACT / BLOCK / ALLOW
     end
 ```
+
+Two properties of the S2 hop that an earlier draft of this section got wrong:
+
+- **S2's output is published once, not incrementally.** S2 produces **exactly one** UTF-8
+  content file per request; a container, archive or email with attachments has every supported
+  member extracted through Xberg and its text **concatenated into that one file**. Metadata stays
+  per-part, so provenance for each member survives. Each file is written to a `.part` name,
+  `fsync`ed and `renameat`ed into place, with `response.json` renamed **last** as the completion
+  signal. S3 therefore begins when `response.json` appears and cannot begin earlier. The earlier
+  design of per-window content files let S3 scan window 1 while S2 wrote window 2; that
+  pipelining is **gone**, and it is a real cost of the one-file contract rather than an oversight.
+  S2 still extracts in bounded page windows, but purely to bound peak RSS: each window's text is
+  appended to the single open file and its buffers freed before the next
+  ([TE §8.1](../Text-extraction/doc/2026-09-14-te-architecture.md)).
+- **S1 gets a status, never data, and never a fraction.** The whole reply is
+  `{request_id, te_status}`, plus an `error` string on failure — no text, no metadata, no file
+  lists, not even the file paths. There are no interim progress records: S1 knows an extraction is
+  outstanding because it dispatched it, so it says "scanning" with no number. Window progress
+  exists only in S2's per-part metadata and its own metrics, and S1 must not read S2's output
+  files, so there is no side channel either.
 
 ---
 
@@ -513,8 +540,12 @@ Fail-closed: any transport failure (dial, timeout, decode, oversized frame, bad 
 length) → gateway 502. See [interception/docs/core-architecture.md](../interception/docs/core-architecture.md) §4.
 
 **S1↔S2/S3/S4 (forward design):** the same shared-memory + gRPC pattern will carry
-large extracted documents and detection results between the Go core and the C++ native
-services:
+document payloads into the native services and control/results back out. One asymmetry is
+already settled: **S2's extracted text is never carried back to S1.** S2 writes it as one content
+file under `/output/<request_id>/` on tmpfs and replies with `{request_id, te_status}` only — never
+content, never metadata, never the paths. This holds in gRPC mode too: there is no gRPC content
+channel and no streaming sink, only the request in and the status out. S3 reads those files itself
+([TE §3.4](../Text-extraction/doc/2026-09-14-te-architecture.md)).
 
 ```yaml
 transport:
@@ -525,10 +556,12 @@ transport:
     large_payload_threshold_bytes: 262144   # ≥256 KB uses shared mem when enabled
 ```
 
-- **Large payloads** (extracted documents, MB-scale text) → **shared memory / mmap** to avoid
-  copying bytes across hops (Core→S2→S3/S4).
+- **Large payloads** (attachment bytes into S2, MB-scale extracted text into S3) → **shared
+  memory / mmap** to avoid copying bytes across hops (Core→S2, S2→S3). S2's outputs are always
+  files in the output location, in both transport modes; gRPC carries control and status only.
 - **Control + results/findings** → **gRPC** (typed, versioned) over UDS / named pipe.
-- `mode: grpc` sends everything over gRPC (simpler; fine for prompts, pays a copy on docs).
+- `mode: grpc` sends control over gRPC (simpler; fine for prompts, pays a copy on the document
+  going in).
 
 ---
 
@@ -628,7 +661,7 @@ language decision:
 | Path | S3 (deterministic) | S4 (NER) | UX |
 |---|---|---|---|
 | Prompt (4 KB) | ~5 ms | ~0.1–0.6 s CPU | inline, sub-second |
-| Document (4 MB) | ~5 ms (blocks secrets instantly) | ~1–2 min CPU (INT8+small+parallel) | async + progress + streamed hits |
+| Document (4 MB) | ~5 ms (blocks secrets instantly) | ~1–2 min CPU (INT8+small+parallel) | async + "scanning" (no fraction) + streamed hits |
 
 The regex-engine choice saves *milliseconds*; the **NER path is where the seconds-to-minutes
 live** — that is where async-UX, chunking, parallelism, and quantization go.

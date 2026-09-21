@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"sync/atomic"
 )
@@ -137,6 +138,13 @@ type descriptor struct {
 // This is the producer side — only S0 calls it. Not thread-safe: S0 has one
 // writer goroutine per request slot (serialized by the pool).
 func (r *Ring) Submit(id uint64, data, mime, filename []byte) error {
+	// Check ring is not full (producer must not lap the consumer).
+	wp := r.WritePos()
+	rp := r.ReadPos()
+	if wp-rp >= r.capacity {
+		return fmt.Errorf("pfdata: ring full (wp=%d rp=%d cap=%d)", wp, rp, r.capacity)
+	}
+
 	// Allocate space in the data region for all three payloads.
 	need := uint64(len(data) + len(mime) + len(filename))
 	if r.dataOffset+need > uint64(r.size) {
@@ -157,11 +165,9 @@ func (r *Ring) Submit(id uint64, data, mime, filename []byte) error {
 	mimeOff := allocate(mime)
 	fnameOff := allocate(filename)
 
-	// Check ring is not full (producer must not lap the consumer).
-	wp := r.WritePos()
-	rp := r.ReadPos()
-	if wp-rp >= r.capacity {
-		return fmt.Errorf("pfdata: ring full (wp=%d rp=%d cap=%d)", wp, rp, r.capacity)
+	// Guard against uint32 overflow for offsets.
+	if mimeOff > math.MaxUint32 || fnameOff > math.MaxUint32 {
+		return fmt.Errorf("pfdata: offset exceeds uint32 range")
 	}
 
 	// Write the descriptor into the slot.
