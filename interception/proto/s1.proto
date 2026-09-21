@@ -36,4 +36,3 @@ message Verdict {
   repeated FindingMeta findings = 4;
 }
 
-service S1 { rpc Evaluate(InterceptRequest) returns (Verdict); }

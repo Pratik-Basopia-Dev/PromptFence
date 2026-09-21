@@ -20,9 +20,8 @@ var defaultMarker = []byte("[REDACTED]")
 const (
 	// maxRedactions bounds how many spans one verdict may carry. It matches
 	// normalize.maxSpans, the ceiling on spans we ever *send*, so a well-behaved S1
-	// can never hit it. It exists because the verdict is untrusted input: in `grpc`
-	// mode S1 may be off-box, and this function otherwise allocates and sorts
-	// whatever length it is handed.
+	// can never hit it. It exists because the verdict is untrusted input, and this
+	// function otherwise allocates and sorts whatever length it is handed.
 	maxRedactions = 65536
 
 	// maxReplacementBytes bounds one replacement. A replacement stands in for a

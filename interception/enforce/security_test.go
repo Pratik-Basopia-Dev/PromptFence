@@ -30,8 +30,8 @@ func TestRewriteBodyRejectsOverflowSpan(t *testing.T) {
 	}
 }
 
-// The verdict is untrusted input (in grpc mode S1 may be off-box), so the number of
-// spans must be bounded before we allocate and sort a copy of them.
+// The verdict is untrusted input, so the number of spans must be bounded before
+// we allocate and sort a copy of them.
 func TestRewriteBodyRejectsTooManyRedactions(t *testing.T) {
 	body := bytes.Repeat([]byte("a"), 16)
 	rs := make([]model.Redaction, maxRedactions+1)

@@ -1,6 +1,6 @@
 // Package transport carries the S0<->S1 seam: an S0-side Client that satisfies
-// the gateway's Verdicter, and an S1-side Server that hosts an Evaluator. Two
-// carriers are selectable by config: shared_memory (default) and grpc.
+// the gateway's Verdicter, and an S1-side Server that hosts an Evaluator.
+// Transport is shared memory over a Unix control socket.
 package transport
 
 import (
@@ -34,32 +34,23 @@ type Server interface {
 	io.Closer
 }
 
-// NewClient dials the S1 host per cfg.Mode.
+// NewClient dials the S1 host.
 func NewClient(cfg config.TransportConfig) (Client, error) {
-	switch cfg.Mode {
-	case config.ModeSharedMemory:
-		return newSHMClient(cfg.SharedMemory)
-	case config.ModeGRPC:
-		return newGRPCClient(cfg.GRPC)
-	default:
+	if cfg.Mode != config.ModeSharedMemory {
 		return nil, fmt.Errorf("transport: unknown mode %q", cfg.Mode)
 	}
+	return newSHMClient(cfg.SharedMemory)
 }
 
-// Serve hosts e for S0 clients per cfg.Mode. maxBody is the largest request
-// body the surfaces will forward (gateway.max_body_bytes); the gRPC carrier
-// sizes its receive limit from it so switching transports does not silently
-// reject bodies the HTTP surfaces accept.
+// Serve hosts e for S0 clients. maxBody is the largest request body the surfaces
+// will forward (gateway.max_body_bytes); the transport uses it to validate the
+// arena geometry at startup.
 func Serve(cfg config.TransportConfig, maxBody int64, e Evaluator) (Server, error) {
 	if e == nil {
 		return nil, fmt.Errorf("transport: nil evaluator")
 	}
-	switch cfg.Mode {
-	case config.ModeSharedMemory:
-		return serveSHM(cfg.SharedMemory, e)
-	case config.ModeGRPC:
-		return serveGRPC(cfg.GRPC, maxBody, e)
-	default:
+	if cfg.Mode != config.ModeSharedMemory {
 		return nil, fmt.Errorf("transport: unknown mode %q", cfg.Mode)
 	}
+	return serveSHM(cfg.SharedMemory, e)
 }

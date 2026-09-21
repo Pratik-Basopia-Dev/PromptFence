@@ -396,224 +396,6 @@ func TestSpanFromProtoNil(t *testing.T) {
 	}
 }
 
-// Test GRPC error paths
-func TestGRPCClientDialFailure(t *testing.T) {
-	// Point to a non-existent unix socket
-	cfg := shmTestConfig(t) // reuse for temp dir
-	gcfg := config.GRPCConfig{
-		Address:       "unix://" + filepath.Join(cfg.ArenaPath, "noserver.sock"),
-		DialTimeoutMS: 100,
-	}
-	if _, err := newGRPCClient(gcfg); err == nil {
-		t.Fatal("expected dial error for non-existent server")
-	}
-}
-
-func TestGRPCClientBadTLSCA(t *testing.T) {
-	cfg := shmTestConfig(t)
-	gcfg := config.GRPCConfig{
-		Address:       "tcp://127.0.0.1:9999",
-		DialTimeoutMS: 100,
-		TLS: config.TLSConfig{
-			Enabled:    true,
-			CAFile:     filepath.Join(cfg.ArenaPath, "nonexistent_ca.pem"),
-			ServerName: "localhost",
-		},
-	}
-	if _, err := newGRPCClient(gcfg); err == nil {
-		t.Fatal("expected TLS error for missing CA file")
-	}
-}
-
-func TestGRPCServerMissingTLSCert(t *testing.T) {
-	cfg := shmTestConfig(t)
-	gcfg := config.GRPCConfig{
-		Address: "tcp://127.0.0.1:18444",
-		TLS: config.TLSConfig{
-			Enabled:  true,
-			CertFile: filepath.Join(cfg.ArenaPath, "missing.pem"),
-			KeyFile:  filepath.Join(cfg.ArenaPath, "missing.key"),
-		},
-	}
-	if _, err := serveGRPC(gcfg, 0, fakeEval{}); err == nil {
-		t.Fatal("expected error for missing TLS cert/key")
-	}
-}
-
-func TestGRPCAuthInterceptorEmptyToken(t *testing.T) {
-	// Empty auth_token_env means no auth required
-	gcfg := config.GRPCConfig{
-		Address:       "unix://" + filepath.Join(t.TempDir(), "s1.sock"),
-		AuthTokenEnv:  "", // no auth
-		DialTimeoutMS: 1000,
-		CallTimeoutMS: 2000,
-	}
-	srv, err := serveGRPC(gcfg, 0, fakeEval{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Close()
-	cli, err := newGRPCClient(gcfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cli.Close()
-	// Should succeed without token
-	if _, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("x")}); err != nil {
-		t.Fatalf("expected success with no auth required: %v", err)
-	}
-}
-
-func TestGRPCAuthInterceptorWrongToken(t *testing.T) {
-	t.Setenv("PF_GRPC_TOK", "correct")
-	gcfg := config.GRPCConfig{
-		Address:       "unix://" + filepath.Join(t.TempDir(), "s1.sock"),
-		AuthTokenEnv:  "PF_GRPC_TOK",
-		DialTimeoutMS: 1000,
-		CallTimeoutMS: 2000,
-	}
-	srv, err := serveGRPC(gcfg, 0, fakeEval{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Close()
-	// Client with wrong token
-	getenvOrig := getenv
-	getenv = func(string) string { return "wrong" }
-	defer func() { getenv = getenvOrig }()
-	cli, err := newGRPCClient(gcfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cli.Close()
-	if _, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("x")}); err == nil {
-		t.Fatal("expected auth error with wrong token")
-	}
-}
-
-func TestGRPCAuthInterceptorMissingToken(t *testing.T) {
-	t.Setenv("PF_GRPC_TOK", "required")
-	gcfg := config.GRPCConfig{
-		Address:       "unix://" + filepath.Join(t.TempDir(), "s1.sock"),
-		AuthTokenEnv:  "PF_GRPC_TOK",
-		DialTimeoutMS: 1000,
-		CallTimeoutMS: 2000,
-	}
-	srv, err := serveGRPC(gcfg, 0, fakeEval{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Close()
-	// Client with no token
-	getenvOrig := getenv
-	getenv = func(string) string { return "" }
-	defer func() { getenv = getenvOrig }()
-	cli, err := newGRPCClient(gcfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cli.Close()
-	if _, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("x")}); err == nil {
-		t.Fatal("expected auth error with missing token")
-	}
-}
-
-func TestGRPCClientClose(t *testing.T) {
-	gcfg := config.GRPCConfig{
-		Address:       "unix://" + filepath.Join(t.TempDir(), "s1.sock"),
-		DialTimeoutMS: 1000,
-	}
-	srv, err := serveGRPC(gcfg, 0, fakeEval{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Close()
-	cli, err := newGRPCClient(gcfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cli.Close(); err != nil {
-		t.Errorf("Close: %v", err)
-	}
-}
-
-// Test transport.go with GRPC mode
-func TestNewClientGRPCMode(t *testing.T) {
-	tcfg := config.TransportConfig{
-		Mode: config.ModeGRPC,
-		GRPC: config.GRPCConfig{
-			Address:       "unix://" + filepath.Join(t.TempDir(), "s1.sock"),
-			DialTimeoutMS: 1000,
-		},
-	}
-	srv, err := serveGRPC(tcfg.GRPC, 0, fakeEval{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Close()
-	cli, err := NewClient(tcfg)
-	if err != nil {
-		t.Fatalf("NewClient(grpc): %v", err)
-	}
-	defer cli.Close()
-	// Verify it works
-	if _, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("test")}); err != nil {
-		t.Errorf("Evaluate: %v", err)
-	}
-}
-
-// Test TLS functions
-func TestTLSLoadKeyPairBadFile(t *testing.T) {
-	_, err := tlsLoadKeyPair("/nonexistent/cert.pem", "/nonexistent/key.pem")
-	if err == nil {
-		t.Fatal("expected error for nonexistent cert/key")
-	}
-}
-
-func TestTLSLoadKeyPairEmpty(t *testing.T) {
-	_, err := tlsLoadKeyPair("", "key.pem")
-	if err == nil {
-		t.Fatal("expected error for empty certFile")
-	}
-}
-
-func TestClientCredsBadCAFile(t *testing.T) {
-	_, err := clientCreds(config.TLSConfig{
-		CAFile:     "/nonexistent/ca.pem",
-		ServerName: "localhost",
-	})
-	if err == nil {
-		t.Fatal("expected error for nonexistent CA file")
-	}
-}
-
-func TestClientCredsInvalidCAPEM(t *testing.T) {
-	// Write invalid PEM
-	badCA := filepath.Join(t.TempDir(), "bad_ca.pem")
-	if err := os.WriteFile(badCA, []byte("not a valid PEM"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	_, err := clientCreds(config.TLSConfig{
-		CAFile:     badCA,
-		ServerName: "localhost",
-	})
-	if err == nil {
-		t.Fatal("expected error for invalid CA PEM")
-	}
-}
-
-func TestClientCredsClientCertWithBadKeyFile(t *testing.T) {
-	cert, _ := writeSelfSigned(t)
-	_, err := clientCreds(config.TLSConfig{
-		CertFile: cert,
-		KeyFile:  "/nonexistent/key.pem",
-	})
-	if err == nil {
-		t.Fatal("expected error for nonexistent client key")
-	}
-}
-
-// Test GRPC server with eval error
 // Test SHM client with call timeout set
 func TestSHMClientWithCallTimeout(t *testing.T) {
 	cfg := shmTestConfig(t)
@@ -646,27 +428,6 @@ func TestConvertRoundTripEmpty(t *testing.T) {
 	}
 }
 
-func TestGRPCServerEvalError(t *testing.T) {
-	gcfg := config.GRPCConfig{
-		Address:       "unix://" + filepath.Join(t.TempDir(), "s1.sock"),
-		DialTimeoutMS: 1000,
-		CallTimeoutMS: 2000,
-	}
-	srv, err := serveGRPC(gcfg, 0, errEval{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Close()
-	cli, err := newGRPCClient(gcfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cli.Close()
-	if _, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("x")}); err == nil {
-		t.Fatal("expected error from errEval")
-	}
-}
-
 // Test more SHM server/client error paths
 func TestSHMServerTrackAfterClose(t *testing.T) {
 	cfg := shmTestConfig(t)
@@ -687,32 +448,9 @@ func TestSHMServerTrackAfterClose(t *testing.T) {
 	}
 }
 
-func TestServeGRPCMode(t *testing.T) {
-	tcfg := config.TransportConfig{
-		Mode: config.ModeGRPC,
-		GRPC: config.GRPCConfig{
-			Address:       "unix://" + filepath.Join(t.TempDir(), "s1.sock"),
-			DialTimeoutMS: 1000,
-		},
-	}
-	srv, err := Serve(tcfg, 0, fakeEval{})
-	if err != nil {
-		t.Fatalf("Serve(grpc): %v", err)
-	}
-	defer srv.Close()
-	cli, err := newGRPCClient(tcfg.GRPC)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cli.Close()
-	if _, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("test")}); err != nil {
-		t.Errorf("Evaluate: %v", err)
-	}
-}
-
 // ========== Additional tests to reach >=95% transport coverage ==========
 
-// 1. transport.go NewClient/Serve with unknown mode and grpc mode
+// 1. transport.go NewClient/Serve with unknown mode
 
 func TestNewClientUnknownModeBogus(t *testing.T) {
 	tcfg := config.TransportConfig{Mode: "bogus"}
@@ -981,37 +719,6 @@ func TestSHMServerHandleUnmarshalError(t *testing.T) {
 	}
 }
 
-// 6. grpc error paths
-
-func TestGRPCClientBadTLS(t *testing.T) {
-	gcfg := config.GRPCConfig{
-		Address:       "tcp://127.0.0.1:19999",
-		DialTimeoutMS: 100,
-		TLS: config.TLSConfig{
-			Enabled:    true,
-			CAFile:     "/does/not/exist.pem",
-			ServerName: "localhost",
-		},
-	}
-	if _, err := newGRPCClient(gcfg); err == nil {
-		t.Fatal("expected error for bad TLS CA file")
-	}
-}
-
-func TestGRPCServerMissingTLS(t *testing.T) {
-	gcfg := config.GRPCConfig{
-		Address: "tcp://127.0.0.1:19998",
-		TLS: config.TLSConfig{
-			Enabled:  true,
-			CertFile: "/does/not/exist.pem",
-			KeyFile:  "/does/not/exist.key",
-		},
-	}
-	if _, err := serveGRPC(gcfg, 0, fakeEval{}); err == nil {
-		t.Fatal("expected error when TLS cert files missing")
-	}
-}
-
 // Additional tests for higher coverage
 
 func TestOpenArenaFileStat(t *testing.T) {
@@ -1029,31 +736,6 @@ func TestOpenArenaFileStat(t *testing.T) {
 		t.Fatalf("openArena: %v", err)
 	}
 	a2.Close()
-}
-
-func TestGRPCAuthInterceptorRightToken(t *testing.T) {
-	t.Setenv("PF_GRPC_TOK", "secret")
-	gcfg := config.GRPCConfig{
-		Address:       "unix://" + filepath.Join(t.TempDir(), "s1.sock"),
-		AuthTokenEnv:  "PF_GRPC_TOK",
-		DialTimeoutMS: 1000,
-		CallTimeoutMS: 2000,
-	}
-	srv, err := serveGRPC(gcfg, 0, fakeEval{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Close()
-	// Client with correct token
-	cli, err := newGRPCClient(gcfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cli.Close()
-	// Should succeed
-	if _, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("secret")}); err != nil {
-		t.Fatalf("expected success with correct token: %v", err)
-	}
 }
 
 // ========== Raw UDS helpers for fail-closed error arm testing ==========
@@ -1492,34 +1174,7 @@ func TestServeSharedMemoryMode(t *testing.T) {
 
 // ========== Final 5 reachable paths to reach 95% ==========
 
-// Test serveGRPC listener error (item 6)
-func TestServeGRPCListenerError(t *testing.T) {
-	gcfg := config.GRPCConfig{
-		Address: "unix:///nonexistent-dir-xyz-12345/s.sock", // parent dir doesn't exist
-	}
-	if _, err := serveGRPC(gcfg, 0, fakeEval{}); err == nil {
-		t.Fatal("expected error when listener cannot bind")
-	}
-}
-
-// Test newGRPCClient TLS-creds error (item 5)
-func TestNewGRPCClientTLSCredsError(t *testing.T) {
-	gcfg := config.GRPCConfig{
-		Address:       "tcp://127.0.0.1:19999",
-		DialTimeoutMS: 100,
-		TLS: config.TLSConfig{
-			Enabled:  true,
-			CAFile:   "/nonexistent/ca.pem",
-			CertFile: "/nonexistent/c.pem",
-			KeyFile:  "/nonexistent/k.pem",
-		},
-	}
-	if _, err := newGRPCClient(gcfg); err == nil {
-		t.Fatal("expected error when TLS creds cannot be loaded")
-	}
-}
-
-// Test shm Evaluate proto.Unmarshal error on corrupted verdict (item 8 - FAIL-CLOSED)
+// Test shm Evaluate proto.Unmarshal error on corrupted verdict (FAIL-CLOSED)
 func TestSHMClientEvaluateProtoUnmarshalErrorOnVerdict(t *testing.T) {
 	arenaPath := filepath.Join(t.TempDir(), "arena")
 	// Create real arena so client openArena succeeds

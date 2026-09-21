@@ -120,8 +120,8 @@ func run(args runArgs) error {
 	// At info, not debug: it costs one record per process lifetime, and putting it
 	// behind a flag would mean the first triage step is always "restart it with
 	// -log-level debug and reproduce", which is exactly what you cannot do with an
-	// incident that already happened. Values only: no secrets (the gRPC auth token
-	// is read from an env var whose *name* is all that appears here).
+	// incident that already happened. Values only: no secrets (auth tokens are
+	// read from env vars whose *names* are all that appear here).
 	log.Info("pfcapture: effective config",
 		zap.String("config_path", args.cfgPath),
 		zap.String("transport_mode", cfg.Transport.Mode),

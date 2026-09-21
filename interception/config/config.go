@@ -16,11 +16,8 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Transport modes.
-const (
-	ModeSharedMemory = "shared_memory"
-	ModeGRPC         = "grpc"
-)
+// Transport mode.
+const ModeSharedMemory = "shared_memory"
 
 // Defaults. Chosen for low-end devices: bounded bodies, short dials, generous
 // streaming windows.
@@ -59,10 +56,8 @@ const (
 	defaultSlotBytes   = 16 << 20 // 16 MiB (>= default body + envelope)
 	defaultDialMS      = 2_000
 	defaultCallMS      = 5_000
-	defaultKeepaliveMS = 30_000
 	defaultControlSock = "unix:///run/promptfence/s1-control.sock"
 	defaultArenaPath   = "/run/promptfence/s1-arena"
-	defaultGRPCAddress = "unix:///run/promptfence/s1.sock"
 
 	// Capture-surface defaults. The ingest endpoint is the cert-free entry point
 	// shared by the browser and MCP surfaces; MITM binds its own port.
@@ -153,7 +148,6 @@ type GatewayConfig struct {
 type TransportConfig struct {
 	Mode         string             `yaml:"mode"`
 	SharedMemory SharedMemoryConfig `yaml:"shared_memory"`
-	GRPC         GRPCConfig         `yaml:"grpc"`
 }
 
 type SharedMemoryConfig struct {
@@ -169,27 +163,6 @@ type SharedMemoryConfig struct {
 func (s SharedMemoryConfig) DialTimeout() time.Duration { return ms(s.DialTimeoutMS) }
 func (s SharedMemoryConfig) CallTimeout() time.Duration { return ms(s.CallTimeoutMS) }
 
-type GRPCConfig struct {
-	Address       string    `yaml:"address"`
-	AuthTokenEnv  string    `yaml:"auth_token_env"`
-	DialTimeoutMS int       `yaml:"dial_timeout_ms"`
-	CallTimeoutMS int       `yaml:"call_timeout_ms"`
-	KeepaliveMS   int       `yaml:"keepalive_ms"`
-	TLS           TLSConfig `yaml:"tls"`
-}
-
-func (g GRPCConfig) DialTimeout() time.Duration { return ms(g.DialTimeoutMS) }
-func (g GRPCConfig) CallTimeout() time.Duration { return ms(g.CallTimeoutMS) }
-func (g GRPCConfig) Keepalive() time.Duration   { return ms(g.KeepaliveMS) }
-
-type TLSConfig struct {
-	Enabled            bool   `yaml:"enabled"`
-	InsecureSkipVerify bool   `yaml:"insecure_skip_verify"`
-	ServerName         string `yaml:"server_name"`
-	CAFile             string `yaml:"ca_file"`
-	CertFile           string `yaml:"cert_file"`
-	KeyFile            string `yaml:"key_file"`
-}
 
 // Load reads and validates the config file at path.
 func Load(path string) (Config, error) {
@@ -240,13 +213,6 @@ func (c *Config) applyDefaults() {
 	setDefaultInt64(&t.SharedMemory.SlotBytes, defaultSlotBytes)
 	setDefaultInt(&t.SharedMemory.DialTimeoutMS, defaultDialMS)
 	setDefaultInt(&t.SharedMemory.CallTimeoutMS, defaultCallMS)
-	if t.GRPC.Address == "" {
-		t.GRPC.Address = defaultGRPCAddress
-	}
-	setDefaultInt(&t.GRPC.DialTimeoutMS, defaultDialMS)
-	setDefaultInt(&t.GRPC.CallTimeoutMS, defaultCallMS)
-	setDefaultInt(&t.GRPC.KeepaliveMS, defaultKeepaliveMS)
-
 	cp := &c.Capture
 	if cp.IngestListen == "" {
 		cp.IngestListen = defaultIngestListen
@@ -381,14 +347,10 @@ func isLoopbackHost(host string) bool {
 }
 
 func (t TransportConfig) validate(maxBody int64) error {
-	switch t.Mode {
-	case ModeSharedMemory:
-		return t.SharedMemory.validate(maxBody)
-	case ModeGRPC:
-		return t.GRPC.validate()
-	default:
-		return fmt.Errorf("config: transport.mode %q must be %q or %q", t.Mode, ModeSharedMemory, ModeGRPC)
+	if t.Mode != ModeSharedMemory {
+		return fmt.Errorf("config: transport.mode %q must be %q", t.Mode, ModeSharedMemory)
 	}
+	return t.SharedMemory.validate(maxBody)
 }
 
 func (s SharedMemoryConfig) validate(maxBody int64) error {
@@ -425,40 +387,6 @@ func (s SharedMemoryConfig) validate(maxBody int64) error {
 	return nil
 }
 
-func (g GRPCConfig) validate() error {
-	if g.Address == "" {
-		return fmt.Errorf("config: transport.grpc.address is required")
-	}
-	network, address, err := ParseAddress(g.Address)
-	if err != nil {
-		return fmt.Errorf("config: transport.grpc.address %q invalid: %w", g.Address, err)
-	}
-	if (g.TLS.CertFile == "") != (g.TLS.KeyFile == "") {
-		return fmt.Errorf("config: transport.grpc.tls cert_file and key_file must be set together")
-	}
-	if network == "tcp" {
-		if _, _, err := net.SplitHostPort(address); err != nil {
-			return fmt.Errorf("config: transport.grpc.address %q is not host:port: %w", address, err)
-		}
-		if !g.TLS.Enabled {
-			return fmt.Errorf("config: transport.grpc over tcp requires tls.enabled=true")
-		}
-		if g.TLS.InsecureSkipVerify {
-			return fmt.Errorf("config: transport.grpc.tls.insecure_skip_verify must be false for remote")
-		}
-		if g.AuthTokenEnv == "" {
-			// No shared token → the only remaining authenticator is mutual TLS,
-			// which requires BOTH a server keypair (cert_file/key_file) AND a
-			// client CA (ca_file) so the server can verify client certs. A
-			// cert_file without a ca_file yields server-auth only (no client
-			// verification) and must NOT be accepted as auth for a remote peer.
-			if g.TLS.CertFile == "" || g.TLS.CAFile == "" {
-				return fmt.Errorf("config: transport.grpc remote requires auth: set auth_token_env, or full mTLS (tls.ca_file + cert_file + key_file)")
-			}
-		}
-	}
-	return nil
-}
 
 func ParseAddress(addr string) (network, address string, err error) {
 	u, err := url.Parse(addr)

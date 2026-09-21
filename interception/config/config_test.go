@@ -209,35 +209,6 @@ func TestValidateShmControlSocketMustBeUnix(t *testing.T) {
 	}
 }
 
-func TestValidateGRPCRemoteRequiresTLSAndAuth(t *testing.T) {
-	// tcp without tls -> error
-	noTLS := "gateway:\n  upstream: \"https://api.openai.com\"\n" +
-		"transport:\n  mode: grpc\n  grpc:\n    address: \"tcp://s1.example.com:8443\"\n"
-	if _, err := Load(writeTemp(t, noTLS)); err == nil {
-		t.Fatal("expected error: grpc tcp requires tls")
-	}
-	// tls enabled but no auth -> error
-	noAuth := "gateway:\n  upstream: \"https://api.openai.com\"\n" +
-		"transport:\n  mode: grpc\n  grpc:\n    address: \"tcp://s1.example.com:8443\"\n    tls:\n      enabled: true\n"
-	if _, err := Load(writeTemp(t, noAuth)); err == nil {
-		t.Fatal("expected error: grpc remote requires auth")
-	}
-	// insecure_skip_verify -> error
-	skip := "gateway:\n  upstream: \"https://api.openai.com\"\n" +
-		"transport:\n  mode: grpc\n  grpc:\n    address: \"tcp://s1.example.com:8443\"\n    auth_token_env: T\n    tls:\n      enabled: true\n      insecure_skip_verify: true\n"
-	if _, err := Load(writeTemp(t, skip)); err == nil {
-		t.Fatal("expected error: insecure_skip_verify forbidden for remote")
-	}
-}
-
-func TestValidateGRPCLocalUnixOK(t *testing.T) {
-	ok := "gateway:\n  upstream: \"http://127.0.0.1:11434\"\n" +
-		"transport:\n  mode: grpc\n  grpc:\n    address: \"unix:///run/s1.sock\"\n"
-	if _, err := Load(writeTemp(t, ok)); err != nil {
-		t.Fatalf("grpc unix local should be accepted: %v", err)
-	}
-}
-
 func TestValidateRejectsUnknownMode(t *testing.T) {
 	body := "gateway:\n  upstream: \"http://127.0.0.1:11434\"\ntransport:\n  mode: carrier-pigeon\n"
 	if _, err := Load(writeTemp(t, body)); err == nil {
@@ -268,14 +239,6 @@ func TestParseAddress(t *testing.T) {
 		if err != nil || n != c.network || a != c.address {
 			t.Errorf("ParseAddress(%q)=(%q,%q,%v)", c.in, n, a, err)
 		}
-	}
-}
-
-func TestValidateGRPCCertWithoutKey(t *testing.T) {
-	body := "gateway:\n  upstream: \"http://127.0.0.1:11434\"\n" +
-		"transport:\n  mode: grpc\n  grpc:\n    address: \"unix:///run/s1.sock\"\n    tls:\n      cert_file: \"/x/c.pem\"\n"
-	if _, err := Load(writeTemp(t, body)); err == nil {
-		t.Fatal("expected error: cert without key")
 	}
 }
 
@@ -312,34 +275,6 @@ func TestSharedMemoryDurationAccessors(t *testing.T) {
 	}
 }
 
-func TestGRPCDurationAccessors(t *testing.T) {
-	g := GRPCConfig{
-		DialTimeoutMS: 2000,
-		CallTimeoutMS: 4000,
-		KeepaliveMS:   1000,
-	}
-	if g.DialTimeout() != 2000*time.Millisecond {
-		t.Errorf("DialTimeout = %v, want 2000ms", g.DialTimeout())
-	}
-	if g.CallTimeout() != 4000*time.Millisecond {
-		t.Errorf("CallTimeout = %v, want 4000ms", g.CallTimeout())
-	}
-	if g.Keepalive() != 1000*time.Millisecond {
-		t.Errorf("Keepalive = %v, want 1000ms", g.Keepalive())
-	}
-	// Test zero case
-	g2 := GRPCConfig{}
-	if g2.DialTimeout() != 0 {
-		t.Errorf("DialTimeout unset = %v, want 0", g2.DialTimeout())
-	}
-	if g2.CallTimeout() != 0 {
-		t.Errorf("CallTimeout unset = %v, want 0", g2.CallTimeout())
-	}
-	if g2.Keepalive() != 0 {
-		t.Errorf("Keepalive unset = %v, want 0", g2.Keepalive())
-	}
-}
-
 func TestValidateShmMissingArenaPath(t *testing.T) {
 	// arena_path is defaulted by applyDefaults, so test via direct struct
 	c := Config{
@@ -359,51 +294,11 @@ func TestValidateShmMissingArenaPath(t *testing.T) {
 	}
 }
 
-func TestValidateGRPCMissingAddress(t *testing.T) {
-	// grpc address is defaulted by applyDefaults, so test via direct struct
-	c := Config{
-		Gateway: GatewayConfig{Upstream: "http://x", Listen: "127.0.0.1:1", MaxBodyBytes: 1},
-		Transport: TransportConfig{
-			Mode: ModeGRPC,
-			GRPC: GRPCConfig{
-				Address: "", // empty
-			},
-		},
-	}
-	if err := c.Validate(); err == nil {
-		t.Fatal("expected error: grpc address required")
-	}
-}
-
-func TestValidateGRPCInvalidAddressScheme(t *testing.T) {
-	body := "gateway:\n  upstream: \"http://127.0.0.1:11434\"\n" +
-		"transport:\n  mode: grpc\n  grpc:\n    address: \"ftp://invalid\"\n"
-	if _, err := Load(writeTemp(t, body)); err == nil {
-		t.Fatal("expected error: grpc address must be unix or tcp")
-	}
-}
-
 func TestValidateShmControlSocketInvalidScheme(t *testing.T) {
 	body := "gateway:\n  upstream: \"http://127.0.0.1:11434\"\n" +
 		"transport:\n  mode: shared_memory\n  shared_memory:\n    control_socket: \"tcp://127.0.0.1:9\"\n    arena_path: \"/t/a\"\n"
 	if _, err := Load(writeTemp(t, body)); err == nil {
 		t.Fatal("expected error: shm control_socket must be unix")
-	}
-}
-
-func TestValidateGRPCKeyWithoutCert(t *testing.T) {
-	body := "gateway:\n  upstream: \"http://127.0.0.1:11434\"\n" +
-		"transport:\n  mode: grpc\n  grpc:\n    address: \"unix:///run/s1.sock\"\n    tls:\n      key_file: \"/x/k.pem\"\n"
-	if _, err := Load(writeTemp(t, body)); err == nil {
-		t.Fatal("expected error: key without cert")
-	}
-}
-
-func TestValidateGRPCRemoteNoAuth(t *testing.T) {
-	body := "gateway:\n  upstream: \"https://api.openai.com\"\n" +
-		"transport:\n  mode: grpc\n  grpc:\n    address: \"tcp://s1.example.com:8443\"\n    tls:\n      enabled: true\n      ca_file: \"/x/ca.pem\"\n"
-	if _, err := Load(writeTemp(t, body)); err == nil {
-		t.Fatal("expected error: grpc remote requires auth token or mTLS cert")
 	}
 }
 

@@ -296,8 +296,8 @@ func (c *shmClient) refreshArena() error {
 }
 
 func (c *shmClient) Evaluate(ctx context.Context, ir model.InterceptRequest) (model.Verdict, error) {
-	// Bound the whole call — the wait for a pooled conn included — exactly as
-	// grpcClient.Evaluate does. Every surface passes a deadline-free r.Context(),
+	// Bound the whole call — the wait for a pooled conn included. Every surface
+	// passes a deadline-free r.Context(),
 	// so without this a request contending for a conn parks for as long as the
 	// client keeps the socket open, all the while holding one of the process-wide
 	// max_inflight slots.

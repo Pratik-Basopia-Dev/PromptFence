@@ -36,10 +36,10 @@ gateway:
   upstream_response_header_timeout_ms: 30000
   upstream_tls_handshake_timeout_ms: 10000
 
-# S0↔S1 transport — shared_memory (default, local-only) or grpc (local/remote)
+# S0↔S1 transport — shared memory over a Unix control socket.
 transport:
-  mode: shared_memory                 # shared_memory (default) | grpc
-  shared_memory:                      # local-only
+  mode: shared_memory
+  shared_memory:
     control_socket: "unix:///tmp/pf-demo/s1-control.sock"
     arena_path:     "/tmp/pf-demo/s1-arena"
     slots: 8
@@ -47,20 +47,6 @@ transport:
     auth_token_env: ""
     dial_timeout_ms: 2000
     call_timeout_ms: 5000
-  grpc:
-    address: "unix:///run/promptfence/s1.sock"   # unix:// local | tcp://host:port remote
-    auth_token_env: ""                # shared token (env var name); or use mTLS for auth
-    dial_timeout_ms: 5000
-    call_timeout_ms: 5000
-    keepalive_ms: 30000
-    tls:                              # tcp:// remote requires: tls.enabled=true, insecure_skip_verify=false,
-                                       # and auth via auth_token_env OR full mTLS (ca_file + cert_file + key_file)
-      enabled: false
-      insecure_skip_verify: false     # MUST be false for tcp:// remote
-      server_name: ""
-      ca_file: ""                     # for mTLS: CA that signed client certs (server-side) or server cert (client-side)
-      cert_file: ""                   # for mTLS: set with key_file
-      key_file: ""
 
 # Capture surfaces — which entry points S0 runs (cmd/pfcapture).
 #
