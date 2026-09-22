@@ -26,13 +26,13 @@ input:
 # Fixed 64-byte records only — extracted text never crosses this channel.
 status:
   shared_memory:
-    name: pf_te_status
+    name: /tmp/pf_te_status.shm
     size: 262144                # 4096 slots
 
 output:
   mode: shared_memory           # shared_memory | disk
   shared_memory:
-    name: pf_te_output
+    name: /tmp/pf_te_output.shm
     size: 1073741824            # 1 GB
   disk:
     directory: /tmp/pf_te_output

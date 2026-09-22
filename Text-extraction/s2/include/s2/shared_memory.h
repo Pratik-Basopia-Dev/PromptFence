@@ -1,26 +1,20 @@
 /// @file shared_memory.h
-/// @brief Cross-process shared-memory region — file-backed or POSIX shm.
+/// @brief Cross-process shared-memory region — file-backed (mmap).
 ///
-/// When the name is a bare identifier (no `/`), the region is a POSIX shared
-/// memory object mapped into `/dev/shm` on Linux.  When the name is a file
-/// path (contains `/`), the region is a regular file mmapped with MAP_SHARED.
-/// Both cases produce the same `base()`/`size()` interface; the caller does not
-/// need to know which backing is in use.
-///
-/// The Go side (pfdata) always creates a file-backed region, so S2 uses the
-/// file path form for pf_data.  The status ring may use either form.
+/// All regions are regular files mmapped with MAP_SHARED via
+/// Boost.Interprocess file_mapping.  The file can live on tmpfs for
+/// RAM-speed, or on real disk for low-memory systems.  One code path,
+/// cross-platform.
 
 #ifndef S2_SHARED_MEMORY_H
 #define S2_SHARED_MEMORY_H
 
 #include <boost/interprocess/file_mapping.hpp>
 #include <boost/interprocess/mapped_region.hpp>
-#include <boost/interprocess/shared_memory_object.hpp>
 
 #include <cstddef>
 #include <cstdint>
 #include <string>
-#include <variant>
 
 namespace s2 {
 
@@ -31,10 +25,10 @@ public:
         open_or_create,
     };
 
-    /// @param name  A bare name for POSIX shm, or a file path for file-backed.
-    /// @param size  Size in bytes; used only when this call creates the region.
+    /// @param path  File path for the backing file (e.g. /tmp/pf_te_input.shm).
+    /// @param size  Size in bytes; used only when this call creates the file.
     /// @param mode  Whether creation is permitted.
-    shared_memory_region(const std::string& name,
+    shared_memory_region(const std::string& path,
                          std::size_t size,
                          open_mode mode);
 
@@ -62,24 +56,14 @@ public:
         return offset <= sz && len <= sz - offset;
     }
 
-    static void remove(const std::string& name) noexcept;
+    static void remove(const std::string& path) noexcept;
 
-    /// True if @p name contains a path separator, meaning it refers to a file
-    /// rather than a POSIX shm object.
-    static bool is_file_path(const std::string& name) noexcept;
-
-    /// For bare names (POSIX shm): reject separators and traversal components.
-    /// For file paths: only reject empty and ".." components.
-    static void validate_name(const std::string& name);
+    /// Reject empty paths and ".." components.
+    static void validate_path(const std::string& path);
 
 private:
     std::string name_;
-    bool        created_   = false;
-    bool        file_mode_ = false;
-
-    // Exactly one of these is active, selected by is_file_path(name).
-    std::variant<boost::interprocess::shared_memory_object,
-                 boost::interprocess::file_mapping> backing_;
+    bool        created_ = false;
     boost::interprocess::mapped_region region_;
 };
 

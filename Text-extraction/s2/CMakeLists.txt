@@ -181,7 +181,7 @@ find_package(Threads REQUIRED)
 target_link_libraries(pfextractd_lib PUBLIC Threads::Threads)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_libraries(pfextractd_lib PUBLIC rt)  # shm_open
+    # rt not needed — file-backed mmap only
 endif()
 
 add_executable(pfextractd src/main.cpp)

@@ -32,7 +32,7 @@ constexpr const char* kTestXbergJson =
 /// so tests can run concurrently.
 std::string uniq(const char* stem) {
     static std::atomic<int> counter{0};
-    return std::string("s2t_") + stem + "_" +
+    return std::string("/tmp/s2t_") + stem + "_" +
            std::to_string(static_cast<unsigned>(::getpid())) + "_" +
            std::to_string(counter.fetch_add(1));
 }
@@ -443,19 +443,17 @@ TEST(SharedMemory, MoveTransfersOwnershipExactlyOnce) {
 TEST(SharedMemory, ValidatesNames) {
     using R = s2::shared_memory_region;
     // Empty is always rejected.
-    EXPECT_THROW(R::validate_name(""), std::invalid_argument);
-    // ".." traversal is rejected in both bare names and file paths.
-    EXPECT_THROW(R::validate_name(".."), std::invalid_argument);
-    EXPECT_THROW(R::validate_name("../escape"), std::invalid_argument);
-    // Bare POSIX shm names reject special characters.
-    EXPECT_THROW(R::validate_name("has space"), std::invalid_argument);
-    // Bare names accept [A-Za-z0-9_.-].
-    EXPECT_NO_THROW(R::validate_name("pf_te_input-1.0"));
-    // File paths (containing /) are accepted if no ".." component.
-    EXPECT_NO_THROW(R::validate_name("/tmp/pf-data"));
-    EXPECT_NO_THROW(R::validate_name("/run/promptfence/pf-data"));
+    EXPECT_THROW(R::validate_path(""), std::invalid_argument);
+    // ".." traversal is rejected.
+    EXPECT_THROW(R::validate_path(".."), std::invalid_argument);
+    EXPECT_THROW(R::validate_path("../escape"), std::invalid_argument);
+    // Spaces in paths are fine.
+    EXPECT_NO_THROW(R::validate_path("/tmp/has space"));
+    // Paths are accepted if no ".." component.
+    EXPECT_NO_THROW(R::validate_path("/tmp/pf-data"));
+    EXPECT_NO_THROW(R::validate_path("/run/promptfence/pf-data"));
     // Backslash paths are treated as file paths too (Windows).
-    EXPECT_NO_THROW(R::validate_name("C:\\temp\\pf-data"));
+    EXPECT_NO_THROW(R::validate_path("C:\\temp\\pf-data"));
 }
 
 // ==========================================================================
@@ -616,7 +614,7 @@ TEST(OutputWriter, DiskModeWritesOnePublishedFilePerRequest) {
     cfg.disk_dir = dir.string();
     s2::output_writer w(cfg);
 
-    auto r = w.write(123, "hello world");
+    auto r = w.write(123, "hello world", "{}");
     ASSERT_TRUE(r.ok());
     EXPECT_EQ(r.size, 11u);
 
@@ -638,12 +636,12 @@ TEST(OutputWriter, DiskModeHandlesEmptyAndBinaryContent) {
     cfg.disk_dir = dir.string();
     s2::output_writer w(cfg);
 
-    EXPECT_TRUE(w.write(1, "").ok());
+    EXPECT_TRUE(w.write(1, "", "{}").ok());
     EXPECT_TRUE(std::filesystem::exists(dir / "1.txt"));
     EXPECT_EQ(std::filesystem::file_size(dir / "1.txt"), 0u);
 
     const std::string bin("a\0b\nc", 5);
-    ASSERT_TRUE(w.write(2, bin).ok());
+    ASSERT_TRUE(w.write(2, bin, "{}").ok());
     std::ifstream in(dir / "2.txt", std::ios::binary);
     std::string got((std::istreambuf_iterator<char>(in)), {});
     EXPECT_EQ(got, bin);
@@ -666,8 +664,8 @@ TEST(OutputWriter, ShmModeAllocatesDisjointSpans) {
     cfg.shm = {name, 4096};
     s2::output_writer w(cfg);
 
-    auto a = w.write(1, "hello");
-    auto b = w.write(2, "world");
+    auto a = w.write(1, "hello", "{}");
+    auto b = w.write(2, "world", "{}");
     ASSERT_TRUE(a.ok());
     ASSERT_TRUE(b.ok());
     EXPECT_EQ(a.offset, 0u);
@@ -684,19 +682,19 @@ TEST(OutputWriter, ShmExhaustionDoesNotConsumeSpaceOrWriteOutOfBounds) {
     s2::output_writer w(cfg);
 
     const std::string big(3000, 'x');
-    ASSERT_TRUE(w.write(1, big).ok());
+    ASSERT_TRUE(w.write(1, big, "{}").ok());
     const auto used_before = w.used();
 
     // A write that cannot fit must fail without advancing the allocator: the old
     // fetch_add-then-check consumed the space anyway, and enough such failures
     // pushed the offset far enough to make `offset + size` wrap and pass.
-    auto fail = w.write(2, std::string(3000, 'y'));
+    auto fail = w.write(2, std::string(3000, 'y'), "{}");
     EXPECT_FALSE(fail.ok());
     EXPECT_EQ(fail.status, s2::te_status::output_failed);
     EXPECT_EQ(w.used(), used_before);
 
     // A write that still fits must succeed afterwards.
-    EXPECT_TRUE(w.write(3, std::string(500, 'z')).ok());
+    EXPECT_TRUE(w.write(3, std::string(500, 'z'), "{}").ok());
 }
 
 TEST(OutputWriter, ConcurrentShmWritesNeverOverlap) {
@@ -715,7 +713,7 @@ TEST(OutputWriter, ConcurrentShmWritesNeverOverlap) {
         ts.emplace_back([&, t] {
             for (int i = 0; i < kPer; ++i)
                 if (w.write(static_cast<uint64_t>(t * kPer + i),
-                            std::string(kLen, 'a')).ok())
+                            std::string(kLen, 'a'), "{}").ok())
                     ok.fetch_add(1);
         });
     for (auto& t : ts) t.join();

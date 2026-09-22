@@ -211,19 +211,23 @@ std::string json_unescape(std::string_view raw) {
 
 bool parse_first_result(std::string_view j,
                         std::string& content,
-                        std::string& mime_type) {
+                        std::string& mime_type,
+                        std::string& metadata_json) {
     std::size_t i = 0;
     skip_ws(j, i);
-    if (i >= j.size() || j[i] != '[') return false;  // results is always an array
+    if (i >= j.size() || j[i] != '[') return false;
     ++i;
     skip_ws(j, i);
-    if (i >= j.size() || j[i] != '{') return false;  // no results at all
+    if (i >= j.size() || j[i] != '{') return false;
     ++i;
 
     bool found_content = false;
+    // Collect all non-content key:value pairs as raw JSON fragments.
+    std::string meta_pairs;
+
     while (i < j.size()) {
         skip_ws(j, i);
-        if (i < j.size() && j[i] == '}') break;   // end of element 0
+        if (i < j.size() && j[i] == '}') break;
         if (i < j.size() && j[i] == ',') { ++i; continue; }
 
         std::size_t kb = 0, ke = 0;
@@ -235,19 +239,37 @@ bool parse_first_result(std::string_view j,
         ++i;
         skip_ws(j, i);
 
-        if (key == "content" || key == "mime_type") {
+        if (key == "content") {
+            // Extract content — goes to .txt file, not metadata.
             if (i < j.size() && j[i] == '"') {
                 std::size_t vb = 0, ve = 0;
                 if (!scan_string(j, i, vb, ve)) return false;
-                auto decoded = json_unescape(j.substr(vb, ve - vb));
-                if (key == "content") { content = std::move(decoded); found_content = true; }
-                else                  { mime_type = std::move(decoded); }
-                continue;
+                content = json_unescape(j.substr(vb, ve - vb));
+                found_content = true;
+            } else {
+                if (!skip_value(j, i)) return false;
+                found_content = true;
             }
-            // null or a non-string: treat as absent.
-            if (!skip_value(j, i)) return false;
             continue;
         }
+
+        if (key == "mime_type" && i < j.size() && j[i] == '"') {
+            std::size_t vb = 0, ve = 0;
+            if (!scan_string(j, i, vb, ve)) return false;
+            mime_type = json_unescape(j.substr(vb, ve - vb));
+            continue;
+        }
+
+        if (key == "metadata") {
+            // Capture the raw metadata object as-is — this is what goes
+            // to the .meta.json file.
+            const std::size_t val_start = i;
+            if (!skip_value(j, i)) return false;
+            metadata_json.assign(j.data() + val_start, i - val_start);
+            continue;
+        }
+
+        // All other keys (pages, uris, tables, counts, etc.) — skip.
         if (!skip_value(j, i)) return false;
     }
     return found_content;
@@ -333,7 +355,7 @@ extraction_result xberg_session::extract(std::span<const uint8_t> bytes,
     }
 
     std::string mime_out;
-    const bool parsed = detail::parse_first_result(results, r.content, mime_out);
+    const bool parsed = detail::parse_first_result(results, r.content, mime_out, r.metadata);
 
     xberg_free_string(results);
     xberg_extraction_result_free(result);

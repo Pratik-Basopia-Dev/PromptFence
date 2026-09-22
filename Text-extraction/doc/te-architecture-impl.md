@@ -51,7 +51,7 @@
 ### Key Properties
 
 - **Zero-copy input**: Workers read file bytes directly from `pf_data` (`base + offset`); S0 creates the region, S2 opens existing
-- **File-backed shm**: `shared_memory_region` detects file paths (containing `/`) and uses `file_mapping`; POSIX names use `shared_memory_object`
+- **File-backed shm**: all regions are regular files mmapped via `file_mapping` — on tmpfs for RAM speed, on real disk for low-memory systems. One code path, cross-platform.
 - **No document content in logs**: Only request IDs, MIME types, byte counts, status codes, timings
 - **No cache to disk**: `use_cache: false` enforced; rejected at startup if set to `true`
 - **Configurable everything**: Workers, queue, limits, output mode, all xberg options — via YAML

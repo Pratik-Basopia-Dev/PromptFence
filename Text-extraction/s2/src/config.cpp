@@ -176,12 +176,12 @@ void server_config::validate() const {
     if (workers == 0 || workers > 1024)
         throw std::runtime_error("server.workers must be 1..1024");
 
-    shared_memory_region::validate_name(input_shm.name);
+    shared_memory_region::validate_path(input_shm.name);
     if (input_shm.size < sizeof(ring_header) + sizeof(request_descriptor))
         throw std::runtime_error(
             "input.shared_memory.size must hold the ring header plus one descriptor");
 
-    shared_memory_region::validate_name(status_shm.name);
+    shared_memory_region::validate_path(status_shm.name);
     if (status_shm.size < sizeof(ring_header) + sizeof(completion_status))
         throw std::runtime_error(
             "status.shared_memory.size must hold the ring header plus one slot");
@@ -190,7 +190,7 @@ void server_config::validate() const {
         throw std::runtime_error("status and input shared memory must not share a name");
 
     if (output.mode == output_config::mode_t::shared_memory) {
-        shared_memory_region::validate_name(output.shm.name);
+        shared_memory_region::validate_path(output.shm.name);
         if (output.shm.size == 0)
             throw std::runtime_error("output.shared_memory.size must be > 0 in shm mode");
         if (output.shm.name == input_shm.name || output.shm.name == status_shm.name)

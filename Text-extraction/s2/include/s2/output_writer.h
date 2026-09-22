@@ -32,9 +32,17 @@ public:
         [[nodiscard]] bool ok() const noexcept { return status == te_status::passed; }
     };
 
-    /// Write the extracted text for one request.
+    /// Write extracted text and metadata for one request.
+    ///
+    /// Disk mode:  <request_id>.txt  (content) + <request_id>.meta.json (metadata)
+    /// Shm mode:   content only (metadata not written to shm — it's small
+    ///             and S1 can read the status ring for outcome; metadata goes
+    ///             to disk alongside if disk_dir is configured).
+    ///
     /// Never throws: a worker must not lose its thread to a full disk.
-    write_result write(uint64_t request_id, std::string_view content) noexcept;
+    write_result write(uint64_t request_id,
+                       std::string_view content,
+                       std::string_view metadata) noexcept;
 
     /// Bytes reserved in the output region so far (shm mode).
     [[nodiscard]] uint64_t used() const noexcept {
@@ -42,8 +50,10 @@ public:
     }
 
 private:
-    write_result write_shm(uint64_t request_id, std::string_view content) noexcept;
-    write_result write_disk(uint64_t request_id, std::string_view content) noexcept;
+    write_result write_shm(uint64_t request_id, std::string_view content,
+                           std::string_view metadata) noexcept;
+    write_result write_disk(uint64_t request_id, std::string_view content,
+                            std::string_view metadata) noexcept;
 
     output_config                         cfg_;
     std::unique_ptr<shared_memory_region> shm_;

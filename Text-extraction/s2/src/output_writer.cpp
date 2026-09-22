@@ -1,5 +1,9 @@
 /// @file output_writer.cpp
 /// @brief Writes extraction output to shared memory or disk.
+///
+/// Two files per request:
+///   <request_id>.txt        — extracted UTF-8 text (content only)
+///   <request_id>.meta.json  — metadata JSON (everything except content)
 
 #include "s2/output_writer.h"
 #include "te/log.h"
@@ -32,22 +36,21 @@ output_writer::output_writer(const output_config& cfg)
 }
 
 output_writer::write_result output_writer::write(uint64_t request_id,
-                                                std::string_view content) noexcept {
+                                                  std::string_view content,
+                                                  std::string_view metadata) noexcept {
     if (cfg_.mode == output_config::mode_t::shared_memory)
-        return write_shm(request_id, content);
-    return write_disk(request_id, content);
+        return write_shm(request_id, content, metadata);
+    return write_disk(request_id, content, metadata);
 }
 
+// -- Shared-memory mode: content only (metadata is small, goes to status) ----
+
 output_writer::write_result output_writer::write_shm(uint64_t request_id,
-                                                    std::string_view content) noexcept {
+                                                      std::string_view content,
+                                                      std::string_view /*metadata*/) noexcept {
     const uint64_t size = content.size();
     const uint64_t cap  = shm_->size();
 
-    // Reserve with compare-exchange rather than an unconditional fetch_add.
-    // fetch_add consumed the space even when the check that followed it failed,
-    // so a run of oversized writes would push the counter past the region and,
-    // once it had grown enough for `offset + size` to overflow, let the bounds
-    // check pass and the memcpy land outside the mapping.
     uint64_t offset = used_.load(std::memory_order_relaxed);
     for (;;) {
         if (size > cap - offset) {
@@ -65,53 +68,64 @@ output_writer::write_result output_writer::write_shm(uint64_t request_id,
     return {offset, size, te_status::passed};
 }
 
-output_writer::write_result output_writer::write_disk(uint64_t request_id,
-                                                     std::string_view content) noexcept {
-    // request_id is an integer, so the filename cannot contain a separator or a
-    // traversal component regardless of what S1 sent.
-    const auto dir   = std::filesystem::path(cfg_.disk_dir);
-    const auto final_path = dir / (std::to_string(request_id) + ".txt");
-    const auto part_path  = dir / (std::to_string(request_id) + ".txt.part");
+// -- Disk mode: two files per request ----------------------------------------
 
-    // Write to a .part name and rename it into place, so a reader never observes
-    // a half-written file and a failure leaves no file that looks complete.
+/// Write one file atomically: .part → fwrite → fflush → fclose → rename.
+static bool write_file_atomic(const std::filesystem::path& final_path,
+                               std::string_view data) noexcept {
+    auto part_path = final_path;
+    part_path += ".part";
+
     std::FILE* f = std::fopen(part_path.string().c_str(), "wb");
-    if (f == nullptr) {
-        TE_LOG_ERROR("output_writer: cannot open output for request {} ({})",
-                     request_id, std::strerror(errno));
-        return {0, 0, te_status::output_failed};
-    }
+    if (!f) return false;
 
-    bool failed = false;
-    if (!content.empty()) {
-        // A short write means the filesystem is full; the previous code did not
-        // check, so a truncated file was reported as success.
-        failed = std::fwrite(content.data(), 1, content.size(), f) != content.size();
-    }
-    if (!failed) failed = std::fflush(f) != 0;
-    if (failed)
-        TE_LOG_ERROR("output_writer: write failed for request {} ({})",
-                     request_id, std::strerror(errno));
-    if (std::fclose(f) != 0 && !failed) {
-        failed = true;
-        TE_LOG_ERROR("output_writer: close failed for request {} ({})",
-                     request_id, std::strerror(errno));
+    bool ok = true;
+    if (!data.empty())
+        ok = std::fwrite(data.data(), 1, data.size(), f) == data.size();
+    if (ok) ok = std::fflush(f) == 0;
+    if (std::fclose(f) != 0) ok = false;
+
+    if (!ok) {
+        std::error_code ec;
+        std::filesystem::remove(part_path, ec);
+        return false;
     }
 
     std::error_code ec;
-    if (failed) {
-        std::filesystem::remove(part_path, ec);
-        return {0, 0, te_status::output_failed};
-    }
-
     std::filesystem::rename(part_path, final_path, ec);
     if (ec) {
-        TE_LOG_ERROR("output_writer: cannot publish output for request {}: {}",
-                     request_id, ec.message());
         std::filesystem::remove(part_path, ec);
+        return false;
+    }
+    return true;
+}
+
+output_writer::write_result output_writer::write_disk(uint64_t request_id,
+                                                       std::string_view content,
+                                                       std::string_view metadata) noexcept {
+    const auto dir = std::filesystem::path(cfg_.disk_dir);
+    const auto id  = std::to_string(request_id);
+
+    // 1. Write content file.
+    const auto content_path = dir / (id + ".txt");
+    if (!write_file_atomic(content_path, content)) {
+        TE_LOG_ERROR("output_writer: content write failed for request {} ({})",
+                     request_id, std::strerror(errno));
         return {0, 0, te_status::output_failed};
     }
 
+    // 2. Write metadata file.
+    const auto meta_path = dir / (id + ".meta.json");
+    if (!write_file_atomic(meta_path, metadata)) {
+        TE_LOG_ERROR("output_writer: metadata write failed for request {} ({})",
+                     request_id, std::strerror(errno));
+        // Content was written; metadata failed — report as failed so S1 knows
+        // the result is incomplete.
+        return {0, 0, te_status::output_failed};
+    }
+
+    TE_LOG_DEBUG("output_writer: disk write request={} content={} meta={}",
+                 request_id, content.size(), metadata.size());
     return {0, content.size(), te_status::passed};
 }
 

@@ -47,11 +47,22 @@ void server::run() {
 
     g_signalled = 0;
 
-    // Open the input region created by S0. S2 must not start before S0,
-    // so we fail immediately rather than creating an empty region.
+    // Open the input region, or create it if it doesn't exist yet.
+    // In production S0 creates it first; in testing S2 may start first.
     input_shm_ = std::make_unique<shared_memory_region>(
         cfg_.input_shm.name, cfg_.input_shm.size,
-        shared_memory_region::open_mode::open_existing);
+        shared_memory_region::open_mode::open_or_create);
+
+    // If we created the region (capacity == 0), initialize the ring header.
+    auto* hdr = reinterpret_cast<ring_header*>(input_shm_->base());
+    if (hdr->capacity == 0) {
+        const uint64_t cap = std::min<uint64_t>(4096,
+            (input_shm_->size() - sizeof(ring_header)) / sizeof(request_descriptor));
+        new (&hdr->write_pos) std::atomic<uint64_t>(0);
+        new (&hdr->read_pos)  std::atomic<uint64_t>(0);
+        hdr->capacity = cap;
+        TE_LOG_INFO("initialized input ring: capacity={}", cap);
+    }
 
     status_ = std::make_unique<status_writer>(cfg_.status_shm.name, cfg_.status_shm.size);
     writer_ = std::make_unique<output_writer>(cfg_.output);

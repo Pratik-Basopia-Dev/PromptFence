@@ -21,6 +21,7 @@ namespace s2 {
 struct extraction_result {
     te_status   status = te_status::extract_failed;
     std::string content;     ///< Extracted UTF-8 text.
+    std::string metadata;    ///< JSON object: everything from the result except content.
     int32_t     error_code = 0;  ///< Xberg error code, 0 on success.
 
     [[nodiscard]] bool ok() const noexcept { return status == te_status::passed; }
@@ -64,14 +65,28 @@ namespace detail {
 /// into raw UTF-8.  Exposed for testing.
 std::string json_unescape(std::string_view raw);
 
-/// Pull `content` and `mime_type` out of element 0 of Xberg's `results` array.
+/// Pull `content`, `mime_type`, and metadata out of element 0 of Xberg's
+/// `results` array.
+///
+/// `metadata_json` receives a JSON object containing every field from the
+/// result except `content` (mime_type, metadata, extraction_method, tables,
+/// counts, quality_score, extraction_confidence).
 ///
 /// Only keys at the top level of that element are considered, so neither a
 /// nested `"content"` key nor the characters `"content":"` appearing inside a
 /// document's own text can be mistaken for the field.  Exposed for testing.
 bool parse_first_result(std::string_view json,
                         std::string& content,
-                        std::string& mime_type);
+                        std::string& mime_type,
+                        std::string& metadata_json);
+
+/// Convenience overload — discards metadata.
+inline bool parse_first_result(std::string_view json,
+                               std::string& content,
+                               std::string& mime_type) {
+    std::string meta;
+    return parse_first_result(json, content, mime_type, meta);
+}
 
 }  // namespace detail
 

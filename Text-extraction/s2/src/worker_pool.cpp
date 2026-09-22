@@ -114,7 +114,7 @@ void worker_pool::handle(const request_descriptor& desc, xberg_session& session)
                         desc.request_id, static_cast<uint32_t>(result.status),
                         result.error_code, desc.data_size);
         } else {
-            const auto wr = writer_.write(desc.request_id, result.content);
+            const auto wr = writer_.write(desc.request_id, result.content, result.metadata);
             st.status        = wr.status;
             st.output_offset = wr.offset;
             st.output_size   = wr.size;
