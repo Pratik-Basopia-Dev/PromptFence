@@ -118,9 +118,9 @@ flowchart TB
 > `X-PromptFence-Source` header and is gated per-surface. The base-URL surface
 > reuses the reverse-proxy gateway; the MITM surface decrypts only known
 > provider hosts and tunnels all other TLS opaquely. Client artifacts live under
-> [interception/surfaces/](../interception/surfaces/). See
-> [interception/docs/core-architecture.md](../interception/docs/core-architecture.md)
-> and [interception/docs/native-chat-apps-interception.md](../interception/docs/native-chat-apps-interception.md).
+> [Interception/surfaces/](../Interception/surfaces/). See
+> [Interception/docs/core-architecture.md](../Interception/docs/core-architecture.md)
+> and [Interception/docs/native-chat-apps-interception.md](../Interception/docs/native-chat-apps-interception.md).
 
 - Traffic is captured by **S0** and handed to **S1 Core**.
 - **Core routes:** plain-text prompts go straight to detection; only files/documents detour
@@ -534,7 +534,7 @@ shared-memory transport:
   across the socket.
 
 Fail-closed: any transport failure (dial, timeout, decode, oversized frame) → gateway 502.
-See [interception/docs/core-architecture.md](../interception/docs/core-architecture.md) §4.
+See [Interception/docs/core-architecture.md](../Interception/docs/core-architecture.md) §4.
 
 **S0→S2 zero-copy data path:** S0 writes raw attachment bytes directly into `pf_data` (a
 file-backed mmap region). S2 reads the same region in place — zero copies between S0 and S2.

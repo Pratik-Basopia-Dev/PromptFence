@@ -9,7 +9,7 @@ server:
 
 queue:
   # Backpressure point. Once full, the reader stops draining the input ring,
-  # which is what pushes backpressure back to S1 instead of growing memory.
+  # which is what pushes backpressure back to S0 instead of growing memory.
   capacity: 4096
 
 limits:
@@ -48,7 +48,7 @@ xberg:
     mode: auto
   security_limits:
     max_archive_size: 524288000
-    max_compression_ratio: 100
+    max_compression_ratio: 1000
     max_files_in_archive: 10000
     max_nesting_depth: 16
     max_content_size: 104857600

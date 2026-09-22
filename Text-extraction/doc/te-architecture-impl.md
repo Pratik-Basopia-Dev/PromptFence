@@ -79,8 +79,8 @@ Text-extraction/
 │   └── src/log.cpp               # spdlog async + rotating file sink
 └── s2/                           # pfextractd daemon
     ├── config/s2.yaml            # Default production config
-    ├── include/s2/               # 11 headers
-    ├── src/                      # 10 source files + main.cpp
+    ├── include/s2/               # 10 headers
+    ├── src/                      # 9 source files + main.cpp
     └── tests/                    # 59 tests + C ABI guard
 ```
 
@@ -195,7 +195,7 @@ S0₃ ──▶ pf_data  ──▶ reader ──▶ queue ──▶ worker₃ �
 - Queue is lock-free MPMC (moodycamel::BlockingConcurrentQueue)
 - Workers are independent — no shared mutable state except atomic counters
 - Output writer uses CAS (shm) or disjoint files (disk) — no locking
-- Status writer serialises slot publication via atomic CAS
+- Status writer serialises slot publication via mutex
 
 ---
 
@@ -206,7 +206,7 @@ main()
   │
   ├── load YAML config
   ├── validate config (fail fast)
-  │     ├── workers 1..256
+  │     ├── workers 1..1024
   │     ├── input shm name/size
   │     ├── output mode + params
   │     ├── xberg config JSON (parsed + validated by xberg itself)
@@ -287,7 +287,7 @@ Rust toolchain pinned at 1.95.0 (`rust-toolchain.toml` in xberg-detect-ffi).
 | No cache to disk | `use_cache: true` rejected at config validation |
 | No URL ingestion | xberg config omits URL section; input is bytes-only |
 | Shared memory 0600 | Boost.Interprocess permissions set explicitly |
-| Region name validation | `[A-Za-z0-9_.-]` only; path traversal rejected |
+| Region path validation | File paths accepted; `..` components rejected |
 | Descriptor offset validation | Must be within bounds AND above data_floor |
 | Max input size | Configurable `limits.max_input_bytes` |
 | Worker fault isolation | Exceptions caught at boundary; request fails, process continues |

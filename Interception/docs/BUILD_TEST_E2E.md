@@ -1,7 +1,7 @@
 # Build, Test & E2E Quick-Start
 
 A new-developer quick-start for the S0 interception service. Run every command
-from the `interception/` directory unless noted.
+from the `Interception/` directory unless noted.
 
 ## Prerequisites
 
@@ -47,7 +47,7 @@ go test -count=1 ./...
 
 JavaScript surface tests. `node --test` discovers `*.test.js` in the directory
 it runs from, so `cd` into each surface (the subshells below leave you back in
-`interception/`):
+`Interception/`):
 
 ```sh
 (cd surfaces/browser-ext && node --test)
@@ -58,7 +58,7 @@ it runs from, so `cd` into each surface (the subshells below leave you back in
 
 The E2E path needs two local processes running: the stub S1 engine host and the
 capture host. Both read `promptfence.yaml` (all capture surfaces are enabled by
-default, bound to loopback). Start each in its own terminal from `interception/`:
+default, bound to loopback). Start each in its own terminal from `Interception/`:
 
 ```sh
 # Terminal 1 — stub S1 engine host
@@ -82,7 +82,7 @@ Troubleshooting).
 
 ## Expected Result
 
-- **Build:** an executable `pfcapture` appears in `interception/`; `go build
+- **Build:** an executable `pfcapture` appears in `Interception/`; `go build
   ./...` prints nothing and exits 0.
 - **Unit tests:** every Go package prints `ok <package> <time>` (the `proto`
   package shows `[no test files]`, which is expected); JS tests report `pass`
