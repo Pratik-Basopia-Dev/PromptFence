@@ -47,11 +47,11 @@ void server::run() {
 
     g_signalled = 0;
 
-    // Open or create the input region. It is not truncated unless this process
-    // created it, so starting S2 cannot resize a region S1 has already mapped.
+    // Open the input region created by S0. S2 must not start before S0,
+    // so we fail immediately rather than creating an empty region.
     input_shm_ = std::make_unique<shared_memory_region>(
         cfg_.input_shm.name, cfg_.input_shm.size,
-        shared_memory_region::open_mode::open_or_create);
+        shared_memory_region::open_mode::open_existing);
 
     status_ = std::make_unique<status_writer>(cfg_.status_shm.name, cfg_.status_shm.size);
     writer_ = std::make_unique<output_writer>(cfg_.output);
