@@ -19,7 +19,7 @@ limits:
 
 input:
   shared_memory:
-    name: pf-data               # created by S0; S2 opens existing
+    name: /tmp/pf-demo/pf-data  # file path — created by S0; S2 opens existing
     size: 268435456             # 256 MB
 
 # Completion status ring: S2 writes {request_id, status, output span}, S1 reads.
