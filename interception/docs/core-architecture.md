@@ -100,7 +100,7 @@ flowchart LR
     GW --> N
     MI --> N
     N --> EV["transport.Client.Evaluate\n(ctx, ir) → model.Verdict"]
-    EV <-->|shared_memory / grpc| S1["S1 (engine.Stub today)"]
+    EV <-->|shared_memory| S1["S1 (engine.Stub today)"]
     EV --> ENF["enforce: RewriteBody /\nBlockResponse / Notice"]
     ENF -->|verdict JSON| CS
     ENF -->|inline on the wire| GW
@@ -190,8 +190,8 @@ func Notice(v model.Verdict) string
   what `max_inflight` bounds (see § Performance & resource limits). **Empty
   redaction spans on a REDACT verdict fail closed** — never forward a
   half-redacted body.
-- **The verdict is untrusted input.** In `grpc` mode S1 may be off-box, so
-  `RewriteBody` bounds what it will act on before it allocates: at most 65 536
+- **The verdict is untrusted input.** `RewriteBody` bounds what it will act on
+  before it allocates: at most 65 536
   spans (matching `normalize`'s span ceiling, so a well-behaved S1 never hits it),
   at most 4 KiB per replacement (a replacement is a marker, not a payload — an
   unbounded one would inflate the forwarded body past the `max_body_bytes` we
@@ -237,13 +237,7 @@ S1 runs in a **separate process** (in Phase 1 the throwaway stub host
   arena on shutdown, and a mapping outlives an unlink, so a recovered connection
   would otherwise round-trip against a dead inode. With no connection left and S1
   still down, `Evaluate` refuses immediately rather than waiting out the deadline.
-- **`grpc`** — protobuf over gRPC; local via `unix://` or **remote** via `tcp://`
-  with mandatory TLS + auth (`tls.enabled=true`, `insecure_skip_verify=false`,
-  and `auth_token_env` or full mTLS). Off-box traffic exists only here. A `unix://`
-  listener is `chmod 0600` after bind, and the server caps concurrent streams per
-  connection so one peer cannot open unbounded work.
-
-Both modes fail closed: any dial/handshake failure, RPC error, timeout, or decode
+The transport fails closed: any dial/handshake failure, timeout, or decode
 error collapses to `transport.ErrEvaluate`, which every in-path surface maps to a
 502 refusal and every client surface maps to a client-side BLOCK. The gateway
 never imports `transport` — it depends only on the `Verdicter` seam, keeping the
@@ -268,8 +262,8 @@ sequenceDiagram
     S0->>NORM: Normalize(id, source, target, host, path, body)
     NORM-->>S0: InterceptRequest (spans + attachment refs) | error → fail closed
     S0->>TR: Evaluate(ctx, ir)
-    TR->>S1: proto InterceptRequest (shared_memory / grpc)
-    S1-->>TR: proto Verdict (action, redactions, reason)
+    TR->>S1: submit(request_id) over UDS + raw bytes in pf_data
+    S1-->>TR: verdict(action, reason) over UDS
     TR-->>S0: model.Verdict | ErrEvaluate → fail closed (502 / client BLOCK)
     alt ALLOW
         S0->>UP: forward body unchanged
@@ -399,8 +393,8 @@ Also at `info`, once per process: **`pfcapture: effective config`** — the
 configuration actually in force, defaults included. It is not behind the debug
 flag on purpose. Every triage begins with "what was this endpoint running?", and a
 question you can only answer by restarting with a flag is one you cannot answer
-about an incident that already happened. Values only; no secrets (the gRPC auth
-token is read from an env var whose *name* is all that appears).
+about an incident that already happened. Values only; no secrets (auth tokens are
+read from env vars whose *names* are all that appear).
 
 **`warn`/`error` — a refusal happened.** Every fail-closed path logs one, and each
 carries the *cause*: the transport error behind "policy engine unavailable", the
@@ -419,7 +413,7 @@ actually locate a fault. A normal request adds **two** records at the surface pl
 | Record | Answers |
 | --- | --- |
 | `… normalized` (`prompt_spans`, `attachments`) | did the parser recognize the body at all? Zero spans on a non-empty body is the usual cause of "PromptFence ignored my data" |
-| `shm: round trip` (`took`, `pool_wait`, `dirty`) — or `grpc: round trip` | S1's true service time (`took` excludes pool contention), and whether requests are queueing on the conn pool: non-zero `pool_wait` means `slots` (8) is low against `max_inflight` (16) |
+| `shm: round trip` (`took`, `pool_wait`, `dirty`) | S1's true service time (`took` excludes pool contention), and whether requests are queueing on the conn pool: non-zero `pool_wait` means the pool is undersized against `max_inflight` |
 | `gateway: upstream responded` (`status`, `upstream_path`, `took`) | was the *provider* slow, and did it relay a 4xx/5xx? `upstream_path` is here because base-URL joining is what turns a working provider into a 404 |
 | `proxy: CONNECT tunneled uninspected` (`host`) | **why an app was not captured** — almost always a host that failed `DetectTarget` |
 | `proxy: known host not inspected` | rarer variant of the above: a host we *did* decrypt, then skipped for a bodyless method or nil body |
@@ -427,7 +421,6 @@ actually locate a fault. A normal request adds **two** records at the surface pl
 | `… redacted` (`body_bytes_before/after`) | did the rewrite actually change anything? |
 | `shm: acquire failed` (`tracked`, `slots`) | pool exhaustion, as distinct from a slow S1 — the two produce the same 502 |
 | `shm: discarded dirty conn` / `redialed` / `arena re-mapped` | the S1-restart recovery path, which is otherwise invisible: the redial-failure warning is throttled to one line per 30 s |
-| `grpc: round trip failed` (`code`) | which gRPC status is behind the 502 — `unavailable` (S1 down), `deadline exceeded` (S1 slow) and `unauthenticated` (bad token) are otherwise identical at the surface |
 
 **The JavaScript surfaces have their own switch.** Two capture surfaces are not
 Go processes and so are not covered by `-log-level`: the browser extension and the

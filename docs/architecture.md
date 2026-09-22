@@ -51,8 +51,8 @@ enforcement; C++ owns the heavy native detection work.
 | **S3** | Deterministic Engine | **C++** | Vectorscan (structured PII/PCI/PHI) + Kingfisher (secrets) + validators | **synchronous (~5 ms)** |
 | **S4** | NER Engine | **C++** | ONNX Runtime + **GLiNER2-PII** model; fuzzy PII/PHI | **async** |
 
-**Transport between services:** configurable — **shared memory / mmap** for large payloads,
-**gRPC** (over UDS / named pipe) for control + results (§9).
+**Transport between services:** **shared memory / mmap** for payloads (zero-copy),
+**UDS** for control messages (§9).
 
 ---
 
@@ -531,37 +531,28 @@ configurable transport with two carriers:
   Protocol: PFSM magic + version, connection-owns-slot pool, constant-time auth handshake,
   one-byte signals per call. Sub-millisecond latency; no payload copy across the socket.
 
-- **`grpc`** — protobuf over gRPC. Local via `unix://` UDS, or **remote** via `tcp://` with
-  mandatory TLS/mTLS + authentication. Remote requires `tls.enabled=true`,
-  `insecure_skip_verify=false`, and auth (`auth_token_env` or mTLS cert/key).
+Fail-closed: any transport failure (dial, timeout, decode, oversized frame) → gateway 502.
+See [interception/docs/core-architecture.md](../interception/docs/core-architecture.md) §4.
 
-Both modes serialize the same protobuf (`proto/s1.proto`); the difference is the carrier.
-Fail-closed: any transport failure (dial, timeout, decode, oversized frame, bad arena
-length) → gateway 502. See [interception/docs/core-architecture.md](../interception/docs/core-architecture.md) §4.
-
-**S1↔S2/S3/S4 (forward design):** the same shared-memory + gRPC pattern will carry
-document payloads into the native services and control/results back out. One asymmetry is
-already settled: **S2's extracted text is never carried back to S1.** S2 writes it as one content
-file under `/output/<request_id>/` on tmpfs and replies with `{request_id, te_status}` only — never
-content, never metadata, never the paths. This holds in gRPC mode too: there is no gRPC content
-channel and no streaming sink, only the request in and the status out. S3 reads those files itself
-([TE §3.4](../Text-extraction/doc/2026-09-14-te-architecture.md)).
+**S0→S2 zero-copy data path:** S0 writes raw attachment bytes directly into `pf_data` (a
+file-backed mmap region). S2 reads the same region in place — zero copies between S0 and S2.
+S1 is control-only: it watches the `pf_status` completion ring and returns verdicts over UDS.
+S2 writes extracted text as one content file under the output directory on tmpfs and replies
+with `{request_id, te_status}` only — never content, never metadata.
 
 ```yaml
 transport:
-  mode: shared_memory       # shared_memory | grpc
-  grpc:
-    socket: uds             # unix domain socket (named pipe on Windows)
+  mode: shared_memory
   shared_memory:
-    large_payload_threshold_bytes: 262144   # ≥256 KB uses shared mem when enabled
+    control_socket: "unix:///run/promptfence/s1-control.sock"
+    data_path: "/run/promptfence/pf-data"      # S0 writes, S2 reads
+    data_size: 268435456                        # 256 MiB
+    status_path: "/run/promptfence/pf-status"   # S2 writes, S1 reads
 ```
 
-- **Large payloads** (attachment bytes into S2, MB-scale extracted text into S3) → **shared
-  memory / mmap** to avoid copying bytes across hops (Core→S2, S2→S3). S2's outputs are always
-  files in the output location, in both transport modes; gRPC carries control and status only.
-- **Control + results/findings** → **gRPC** (typed, versioned) over UDS / named pipe.
-- `mode: grpc` sends control over gRPC (simpler; fine for prompts, pays a copy on the document
-  going in).
+- **Payload** (attachment bytes) → `pf_data` shared-memory ring (zero-copy read by S2).
+- **Control** (request_id, verdict) → UDS (< 100 bytes per request).
+- **Output** (extracted text) → files on tmpfs, read directly by S3.
 
 ---
 
@@ -679,7 +670,7 @@ live** — that is where async-UX, chunking, parallelism, and quantization go.
 4. **Vectorscan:** use the BSD-3 5.4 fork (not closed Hyperscan 5.5+); cache the compiled DB.
 5. **Source-code / IP leakage detector:** a stated product goal, approach not yet designed
    (structural/similarity vs. classifier) — needs its own mini-design.
-6. **Transport:** benchmark shared-memory vs gRPC on the document path to set the default
-   `large_payload_threshold_bytes`.
+6. **Transport:** benchmark the zero-copy shared-memory pipeline under sustained load to
+   validate latency targets.
 7. **Control plane detail:** policy authoring, dashboard, billing schemas (this doc focuses on
    the data plane + rule-pack channel).

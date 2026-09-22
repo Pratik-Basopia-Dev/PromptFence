@@ -138,11 +138,9 @@ Reading a trace, in the order the questions usually get asked:
   them is, look for a `… slow admission` record — it appears only when admission
   queued for more than 25 ms, which means `max_inflight` is the constraint.
 - **"Everything is blocked / 502."** The `warn`/`error` line names the cause — a
-  transport error, a rejected verdict ceiling, or a refused upstream dial. In gRPC
-  mode `grpc: round trip failed` adds the status code, which separates "S1 is
-  down" from "S1 is slow" from "bad auth token". Around an S1 restart, look for
-  `shm: discarded dirty conn` followed by `shm: redialed` and `shm: arena
-  re-mapped`; that sequence is a successful automatic recovery.
+  transport error, a rejected verdict ceiling, or a refused upstream dial. Around
+  an S1 restart, look for `shm: discarded dirty conn` followed by `shm: redialed`;
+  that sequence is a successful automatic recovery.
 
 Add `-log-file /path/pf.log` to capture a trace to disk (Lumberjack rotates it at
 100 MB, keeping 5 gzipped backups for 30 days). Without it, logs go to stderr and
