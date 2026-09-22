@@ -212,30 +212,25 @@ S1 runs in a **separate process** (in Phase 1 the throwaway stub host
 `gateway.Verdicter` interface. The concrete carrier is config-driven
 (`transport.mode`):
 
-- **`shared_memory`** (default, local-only) — proto `InterceptRequest`/`Verdict`
-  cross a file-backed `mmap` arena; a UDS control channel carries only tiny fixed
-  frames (`Hello→HelloAck`, then `sigRequest`/`sigOK`/`sigErr` per call).
-  Connection *i* owns slot *i*; every slot length is bounds-checked against
-  `slot_bytes` before access. Any oversized/malformed frame drops the connection.
-  Local-trust hardening on the server side: the control socket and arena parent
+- **`shared_memory`** (default, local-only) — raw attachment bytes are written by
+  S0 into `pf_data`, a file-backed mmap ring. S2 reads them in place (zero-copy).
+  A UDS control channel carries only tiny fixed frames: Hello/Ack handshake
+  (version + constant-time auth token), then per-request submit notifications
+  (request_id only, 9 bytes) and verdict responses (action + reason).
+  Any oversized/malformed frame drops the connection.
+  Local-trust hardening on the server side: the control socket and `pf_data` parent
   directories are created `0700`, the UDS itself is `chmod 0600` after bind (a
   default-umask socket is world-connectable, and connecting *is* the whole
-  handshake), the arena is opened `O_NOFOLLOW` so a planted symlink cannot redirect
-  the mapping, and the `slots × slot_bytes` geometry is overflow-checked and capped
-  at 1 GiB at config load. Because a connection owns its slot for its whole
-  lifetime, a hung evaluator would park that slot forever — so the server bounds
-  each `Evaluate` with `call_timeout_ms`.
+  handshake), and `data_size` is capped at 1 GiB at config load.
+  The server bounds each `Evaluate` with `call_timeout_ms` (which includes S2
+  extraction time).
   On the client side `call_timeout_ms` bounds the **whole** call, the wait for a
   pooled connection included: every surface hands `Evaluate` a deadline-free
   `r.Context()`, so an unbounded wait would hold one of the process-wide
   `max_inflight` slots for as long as the client kept its socket open. A round trip
-  that desyncs its connection drops it (control frames carry no request ids, so
-  reusing it would risk cross-talk) and the pool re-dials **on demand**, when a
+  that desyncs its connection drops it and the pool re-dials **on demand**, when a
   request actually needs a connection — so an S1 restart costs capacity only until
-  the next request, and never permanently. Re-dialing also re-checks the advertised
-  arena path and re-maps the arena when S1 replaced the file: `serveSHM` unlinks the
-  arena on shutdown, and a mapping outlives an unlink, so a recovered connection
-  would otherwise round-trip against a dead inode. With no connection left and S1
+  the next request, and never permanently. With no connection left and S1
   still down, `Evaluate` refuses immediately rather than waiting out the deadline.
 The transport fails closed: any dial/handshake failure, timeout, or decode
 error collapses to `transport.ErrEvaluate`, which every in-path surface maps to a
@@ -355,8 +350,8 @@ S0 sits on live traffic on low-end devices, so limits are first-class:
     `block` verdict body — refusal is still fail-closed). `0` disables the bound.
   - `gateway.max_conns` (default 1024) — accepted-connection ceiling per listener
     (`netutil.LimitListener`); it bounds fds and goroutines, not buffered bytes.
-  - `transport.slots × transport.slot_bytes` — the shared-memory arena, validated
-    at config load against a 1 GiB total.
+  - `transport.shared_memory.data_size` — the `pf_data` ring file size, validated
+    at config load against a 1 GiB ceiling.
   - `normalize` internal ceilings: 65 536 prompt spans, 1 024 attachments,
     64 levels of JSON nesting. `strictJSON` walks the token stream **once** — the
     two things a single stream walk misses (trailing content after the top-level
@@ -420,7 +415,7 @@ actually locate a fault. A normal request adds **two** records at the surface pl
 | `… slow admission` (`admit_wait`, `max_inflight`) | is `max_inflight` the bottleneck, or S1? Logged only past `inflight.SlowWait` (25 ms) — an instant admission is the norm and says nothing |
 | `… redacted` (`body_bytes_before/after`) | did the rewrite actually change anything? |
 | `shm: acquire failed` (`tracked`, `slots`) | pool exhaustion, as distinct from a slow S1 — the two produce the same 502 |
-| `shm: discarded dirty conn` / `redialed` / `arena re-mapped` | the S1-restart recovery path, which is otherwise invisible: the redial-failure warning is throttled to one line per 30 s |
+| `shm: discarded dirty conn` / `redialed control socket` | the S1-restart recovery path, which is otherwise invisible: the redial-failure warning is throttled to one line per 30 s |
 
 **The JavaScript surfaces have their own switch.** Two capture surfaces are not
 Go processes and so are not covered by `-log-level`: the browser extension and the

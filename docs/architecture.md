@@ -521,15 +521,17 @@ Two properties of the S2 hop that an earlier draft of this section got wrong:
 
 ---
 
-## 9. Transport — configurable
+## 9. Transport — shared memory + UDS
 
-**S0↔S1 (implemented):** S0 and S1 run in **separate processes**, communicating over a
-configurable transport with two carriers:
+**S0↔S1 (implemented):** S0 and S1 run in **separate processes**, communicating over
+shared-memory transport:
 
-- **`shared_memory`** (default) — local-only. Payload bytes live in a file-backed `mmap`
-  arena; a Unix-domain-socket (UDS) control channel carries only fixed control frames.
-  Protocol: PFSM magic + version, connection-owns-slot pool, constant-time auth handshake,
-  one-byte signals per call. Sub-millisecond latency; no payload copy across the socket.
+- **`shared_memory`** (default) — local-only. Raw attachment bytes live in `pf_data`, a
+  file-backed mmap ring created by S0 and read in place by S2 (zero-copy). A
+  Unix-domain-socket (UDS) control channel carries only fixed control frames:
+  version handshake (Hello/Ack), submit notifications (request_id only), and
+  verdict responses (action + reason). Sub-millisecond latency; no payload copy
+  across the socket.
 
 Fail-closed: any transport failure (dial, timeout, decode, oversized frame) → gateway 502.
 See [interception/docs/core-architecture.md](../interception/docs/core-architecture.md) §4.

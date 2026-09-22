@@ -37,8 +37,8 @@ interception/    S0 — Interception & Enforcement (Go), the implemented data-pl
 | **S3** | Deterministic Engine | C++ | Vectorscan + Kingfisher + validators (structured PII/PCI/secrets) | designed |
 | **S4** | NER Engine | C++ | ONNX Runtime + GLiNER2-PII (fuzzy PII/PHI) | designed |
 
-**S0** and a throwaway **S1** stub exist in code today; S0↔S1 communicate over a configurable
-transport (`shared_memory` default, or `grpc` local/remote). The stub engine runs in a
+**S0** and a throwaway **S1** stub exist in code today; S0↔S1 communicate over
+shared-memory transport (`pf_data` ring for zero-copy payloads, UDS for control). The stub engine runs in a
 separate process (`interception/example/dummy-content-inspection`) so the whole S0↔S1 data path can be exercised
 end-to-end. S2–S4 are described in [docs/architecture.md](docs/architecture.md).
 
