@@ -440,15 +440,22 @@ TEST(SharedMemory, MoveTransfersOwnershipExactlyOnce) {
     EXPECT_FALSE(a.owns());  // must not remove the region a second time
 }
 
-TEST(SharedMemory, RejectsNamesThatEscapeTheShmDirectory) {
+TEST(SharedMemory, ValidatesNames) {
     using R = s2::shared_memory_region;
+    // Empty is always rejected.
     EXPECT_THROW(R::validate_name(""), std::invalid_argument);
-    EXPECT_THROW(R::validate_name("../escape"), std::invalid_argument);
-    EXPECT_THROW(R::validate_name("a/b"), std::invalid_argument);
-    EXPECT_THROW(R::validate_name("a\\b"), std::invalid_argument);
+    // ".." traversal is rejected in both bare names and file paths.
     EXPECT_THROW(R::validate_name(".."), std::invalid_argument);
+    EXPECT_THROW(R::validate_name("../escape"), std::invalid_argument);
+    // Bare POSIX shm names reject special characters.
     EXPECT_THROW(R::validate_name("has space"), std::invalid_argument);
+    // Bare names accept [A-Za-z0-9_.-].
     EXPECT_NO_THROW(R::validate_name("pf_te_input-1.0"));
+    // File paths (containing /) are accepted if no ".." component.
+    EXPECT_NO_THROW(R::validate_name("/tmp/pf-data"));
+    EXPECT_NO_THROW(R::validate_name("/run/promptfence/pf-data"));
+    // Backslash paths are treated as file paths too (Windows).
+    EXPECT_NO_THROW(R::validate_name("C:\\temp\\pf-data"));
 }
 
 // ==========================================================================
