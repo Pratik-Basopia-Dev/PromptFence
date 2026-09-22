@@ -7,8 +7,6 @@ import (
 	"os"
 	"sync/atomic"
 	"unsafe"
-
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -57,20 +55,20 @@ func Open(path string) (*StatusReader, error) {
 		return nil, fmt.Errorf("pfstatus: region too small (%d bytes)", size)
 	}
 
-	buf, err := unix.Mmap(int(f.Fd()), 0, size, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	buf, closer, err := mmapFile(f, size)
 	if err != nil {
-		return nil, fmt.Errorf("pfstatus: mmap: %w", err)
+		return nil, err
 	}
 
 	cap := binary.LittleEndian.Uint64(buf[128:136])
 	if cap == 0 {
-		unix.Munmap(buf)
+		closer()
 		return nil, fmt.Errorf("pfstatus: capacity is 0")
 	}
 
 	return &StatusReader{
 		buf:      buf,
-		closer:   func() error { return unix.Munmap(buf) },
+		closer:   closer,
 		capacity: cap,
 	}, nil
 }
