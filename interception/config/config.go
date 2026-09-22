@@ -42,22 +42,19 @@ const (
 	// below this ceiling; the ceiling only rejects pathological config.
 	maxAllowedBodyBytes = 512 << 20 // 512 MiB
 
-	// Shared-memory arena ceilings. The arena is a single file-backed mmap sized
-	// slots*(4+slot_bytes)+header, created eagerly at startup and resident for the
-	// process lifetime. Without ceilings a typo (slots: 100000) either overflows
-	// the int64 size computation or asks the kernel for a mapping far larger than
-	// a low-end laptop has address space/page cache for. These bound the geometry
-	// itself; arena_bytes bounds the product.
-	maxAllowedSlots      = 256
-	maxAllowedSlotBytes  = 512 << 20 // 512 MiB, matches the body ceiling
-	maxAllowedArenaBytes = 1 << 30   // 1 GiB total mapping
+	// Shared-memory data region: pf_data is a single file-backed mmap created by
+	// S0 and read by S2. The ceiling bounds config values so a typo cannot request
+	// a mapping far larger than an endpoint device can serve.
+	maxAllowedDataSize = 1 << 30 // 1 GiB
+	// minDataSize must hold the ring header (192) + one descriptor (64) + 1 byte.
+	minDataSize = 257
 
-	defaultSlots       = 8
-	defaultSlotBytes   = 16 << 20 // 16 MiB (>= default body + envelope)
-	defaultDialMS      = 2_000
-	defaultCallMS      = 5_000
+	defaultDataPath   = "/run/promptfence/pf-data"
+	defaultDataSize   = int64(256 << 20) // 256 MiB
+	defaultStatusPath = "/run/promptfence/pf-status"
+	defaultDialMS     = 2_000
+	defaultCallMS     = 30_000 // includes S2 extraction time
 	defaultControlSock = "unix:///run/promptfence/s1-control.sock"
-	defaultArenaPath   = "/run/promptfence/s1-arena"
 
 	// Capture-surface defaults. The ingest endpoint is the cert-free entry point
 	// shared by the browser and MCP surfaces; MITM binds its own port.
@@ -152,9 +149,9 @@ type TransportConfig struct {
 
 type SharedMemoryConfig struct {
 	ControlSocket string `yaml:"control_socket"`
-	ArenaPath     string `yaml:"arena_path"`
-	Slots         int    `yaml:"slots"`
-	SlotBytes     int64  `yaml:"slot_bytes"`
+	DataPath      string `yaml:"data_path"`
+	DataSize      int64  `yaml:"data_size"`
+	StatusPath    string `yaml:"status_path"`
 	AuthTokenEnv  string `yaml:"auth_token_env"`
 	DialTimeoutMS int    `yaml:"dial_timeout_ms"`
 	CallTimeoutMS int    `yaml:"call_timeout_ms"`
@@ -206,11 +203,13 @@ func (c *Config) applyDefaults() {
 	if t.SharedMemory.ControlSocket == "" {
 		t.SharedMemory.ControlSocket = defaultControlSock
 	}
-	if t.SharedMemory.ArenaPath == "" {
-		t.SharedMemory.ArenaPath = defaultArenaPath
+	if t.SharedMemory.DataPath == "" {
+		t.SharedMemory.DataPath = defaultDataPath
 	}
-	setDefaultInt(&t.SharedMemory.Slots, defaultSlots)
-	setDefaultInt64(&t.SharedMemory.SlotBytes, defaultSlotBytes)
+	if t.SharedMemory.StatusPath == "" {
+		t.SharedMemory.StatusPath = defaultStatusPath
+	}
+	setDefaultInt64(&t.SharedMemory.DataSize, defaultDataSize)
 	setDefaultInt(&t.SharedMemory.DialTimeoutMS, defaultDialMS)
 	setDefaultInt(&t.SharedMemory.CallTimeoutMS, defaultCallMS)
 	cp := &c.Capture
@@ -353,9 +352,9 @@ func (t TransportConfig) validate(maxBody int64) error {
 	return t.SharedMemory.validate(maxBody)
 }
 
-func (s SharedMemoryConfig) validate(maxBody int64) error {
-	if s.ArenaPath == "" {
-		return fmt.Errorf("config: transport.shared_memory.arena_path is required")
+func (s SharedMemoryConfig) validate(_ int64) error {
+	if s.DataPath == "" {
+		return fmt.Errorf("config: transport.shared_memory.data_path is required")
 	}
 	network, _, err := ParseAddress(s.ControlSocket)
 	if err != nil {
@@ -364,25 +363,11 @@ func (s SharedMemoryConfig) validate(maxBody int64) error {
 	if network != "unix" {
 		return fmt.Errorf("config: transport.shared_memory.control_socket must be unix:// (got %q)", network)
 	}
-	if s.Slots <= 0 {
-		return fmt.Errorf("config: transport.shared_memory.slots must be > 0")
+	if s.DataSize < minDataSize {
+		return fmt.Errorf("config: transport.shared_memory.data_size (%d) must be >= %d", s.DataSize, minDataSize)
 	}
-	if s.SlotBytes < maxBody {
-		return fmt.Errorf("config: transport.shared_memory.slot_bytes (%d) must be >= gateway.max_body_bytes (%d), plus envelope headroom", s.SlotBytes, maxBody)
-	}
-	// Bound the geometry before anything multiplies it. slots*slot_bytes is the
-	// size of a single eagerly created mmap; unbounded it can overflow the int64
-	// size computation in transport/arena.go (yielding a negative/garbage size) or
-	// request an allocation no endpoint device can serve. Each factor is checked
-	// first so the product below cannot overflow.
-	if s.Slots > maxAllowedSlots {
-		return fmt.Errorf("config: transport.shared_memory.slots (%d) exceeds the %d ceiling", s.Slots, maxAllowedSlots)
-	}
-	if s.SlotBytes > maxAllowedSlotBytes {
-		return fmt.Errorf("config: transport.shared_memory.slot_bytes (%d) exceeds the %d-byte ceiling", s.SlotBytes, maxAllowedSlotBytes)
-	}
-	if total := int64(s.Slots) * (s.SlotBytes + 4); total > maxAllowedArenaBytes {
-		return fmt.Errorf("config: transport.shared_memory arena size (slots %d x slot_bytes %d = %d) exceeds the %d-byte ceiling", s.Slots, s.SlotBytes, total, maxAllowedArenaBytes)
+	if s.DataSize > maxAllowedDataSize {
+		return fmt.Errorf("config: transport.shared_memory.data_size (%d) exceeds the %d-byte ceiling", s.DataSize, maxAllowedDataSize)
 	}
 	return nil
 }

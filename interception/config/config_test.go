@@ -188,22 +188,14 @@ func TestLoadDefaultsSharedMemory(t *testing.T) {
 	if c.Transport.Mode != ModeSharedMemory {
 		t.Errorf("default mode = %q, want shared_memory", c.Transport.Mode)
 	}
-	if c.Transport.SharedMemory.Slots <= 0 || c.Transport.SharedMemory.SlotBytes <= 0 {
+	if c.Transport.SharedMemory.DataSize <= 0 {
 		t.Errorf("shm defaults not applied: %+v", c.Transport.SharedMemory)
-	}
-}
-
-func TestValidateShmSlotBytesMustCoverBody(t *testing.T) {
-	body := "gateway:\n  upstream: \"http://127.0.0.1:11434\"\n  max_body_bytes: 2000000\n" +
-		"transport:\n  mode: shared_memory\n  shared_memory:\n    control_socket: \"unix:///t/s.sock\"\n    arena_path: \"/t/a\"\n    slot_bytes: 1000000\n"
-	if _, err := Load(writeTemp(t, body)); err == nil {
-		t.Fatal("expected error: slot_bytes < max_body_bytes")
 	}
 }
 
 func TestValidateShmControlSocketMustBeUnix(t *testing.T) {
 	body := "gateway:\n  upstream: \"http://127.0.0.1:11434\"\n" +
-		"transport:\n  mode: shared_memory\n  shared_memory:\n    control_socket: \"tcp://127.0.0.1:9\"\n    arena_path: \"/t/a\"\n"
+		"transport:\n  mode: shared_memory\n  shared_memory:\n    control_socket: \"tcp://127.0.0.1:9\"\n    data_path: \"/t/d\"\n"
 	if _, err := Load(writeTemp(t, body)); err == nil {
 		t.Fatal("expected error: shm control_socket must be unix")
 	}
@@ -242,16 +234,13 @@ func TestParseAddress(t *testing.T) {
 	}
 }
 
-func TestValidateShmSlotsMustBePositive(t *testing.T) {
-	body := "gateway:\n  upstream: \"http://127.0.0.1:11434\"\n" +
-		"transport:\n  mode: shared_memory\n  shared_memory:\n    control_socket: \"unix:///t/s.sock\"\n    arena_path: \"/t/a\"\n    slots: 0\n    slot_bytes: 33554432\n"
-	// slots:0 is replaced by default via applyDefaults, so force via direct struct instead:
+func TestValidateShmDataSizeTooSmall(t *testing.T) {
+	// data_size below the minimum must fail validation.
 	c := Config{Gateway: GatewayConfig{Upstream: "http://x", Listen: "127.0.0.1:1", MaxBodyBytes: 1},
-		Transport: TransportConfig{Mode: ModeSharedMemory, SharedMemory: SharedMemoryConfig{ControlSocket: "unix:///t/s.sock", ArenaPath: "/t/a", Slots: 0, SlotBytes: 1}}}
+		Transport: TransportConfig{Mode: ModeSharedMemory, SharedMemory: SharedMemoryConfig{ControlSocket: "unix:///t/s.sock", DataPath: "/t/d", DataSize: 100}}}
 	if err := c.Validate(); err == nil {
-		t.Fatal("expected error: slots must be > 0")
+		t.Fatal("expected error: data_size too small")
 	}
-	_ = body
 }
 
 func TestSharedMemoryDurationAccessors(t *testing.T) {
@@ -275,28 +264,27 @@ func TestSharedMemoryDurationAccessors(t *testing.T) {
 	}
 }
 
-func TestValidateShmMissingArenaPath(t *testing.T) {
-	// arena_path is defaulted by applyDefaults, so test via direct struct
+func TestValidateShmMissingDataPath(t *testing.T) {
+	// data_path is defaulted by applyDefaults, so test via direct struct
 	c := Config{
 		Gateway: GatewayConfig{Upstream: "http://x", Listen: "127.0.0.1:1", MaxBodyBytes: 1},
 		Transport: TransportConfig{
 			Mode: ModeSharedMemory,
 			SharedMemory: SharedMemoryConfig{
 				ControlSocket: "unix:///t/s.sock",
-				ArenaPath:     "", // empty
-				Slots:         1,
-				SlotBytes:     1,
+				DataPath:      "", // empty
+				DataSize:      1 << 20,
 			},
 		},
 	}
 	if err := c.Validate(); err == nil {
-		t.Fatal("expected error: arena_path required")
+		t.Fatal("expected error: data_path required")
 	}
 }
 
 func TestValidateShmControlSocketInvalidScheme(t *testing.T) {
 	body := "gateway:\n  upstream: \"http://127.0.0.1:11434\"\n" +
-		"transport:\n  mode: shared_memory\n  shared_memory:\n    control_socket: \"tcp://127.0.0.1:9\"\n    arena_path: \"/t/a\"\n"
+		"transport:\n  mode: shared_memory\n  shared_memory:\n    control_socket: \"tcp://127.0.0.1:9\"\n    data_path: \"/t/d\"\n"
 	if _, err := Load(writeTemp(t, body)); err == nil {
 		t.Fatal("expected error: shm control_socket must be unix")
 	}
@@ -327,43 +315,28 @@ func TestMaxInflightRejectsNegative(t *testing.T) {
 	}
 }
 
-// TestValidateShmRejectsOversizedGeometry: slots x slot_bytes is mapped for the
-// whole process lifetime, so an unbounded geometry is either a huge permanent
-// mapping or (large enough) an int64 overflow in the size computation.
-func TestValidateShmRejectsOversizedGeometry(t *testing.T) {
-	cases := []struct {
-		name  string
-		slots int
-		bytes int64
-	}{
-		{"too many slots", maxAllowedSlots + 1, 1 << 20},
-		{"slot too large", 2, maxAllowedSlotBytes + 1},
-		{"arena total too large", maxAllowedSlots, maxAllowedSlotBytes},
-		{"overflowing product", 1 << 30, 1 << 40},
+// TestValidateShmRejectsOversizedDataSize: pf_data is a single file-backed
+// mmap, so an unbounded data_size can request an allocation no device can serve.
+func TestValidateShmRejectsOversizedDataSize(t *testing.T) {
+	c := Config{
+		Gateway: GatewayConfig{Upstream: "http://x", Listen: "127.0.0.1:1", MaxBodyBytes: 1},
+		Transport: TransportConfig{Mode: ModeSharedMemory, SharedMemory: SharedMemoryConfig{
+			ControlSocket: "unix:///t/s.sock", DataPath: "/t/d",
+			DataSize: maxAllowedDataSize + 1,
+		}},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			c := Config{
-				Gateway: GatewayConfig{Upstream: "http://x", Listen: "127.0.0.1:1", MaxBodyBytes: 1},
-				Transport: TransportConfig{Mode: ModeSharedMemory, SharedMemory: SharedMemoryConfig{
-					ControlSocket: "unix:///t/s.sock", ArenaPath: "/t/a",
-					Slots: tc.slots, SlotBytes: tc.bytes,
-				}},
-			}
-			if err := c.Validate(); err == nil {
-				t.Fatalf("expected rejection of slots=%d slot_bytes=%d", tc.slots, tc.bytes)
-			}
-		})
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected rejection of oversized data_size")
 	}
 }
 
-func TestValidateShmAcceptsDefaultGeometry(t *testing.T) {
+func TestValidateShmAcceptsDefaultDataSize(t *testing.T) {
 	c, err := Load(writeTemp(t, "gateway:\n  upstream: \"http://127.0.0.1:11434\"\n"))
 	if err != nil {
 		t.Fatalf("the shipped defaults must pass validation: %v", err)
 	}
 	s := c.Transport.SharedMemory
-	if int64(s.Slots)*(s.SlotBytes+4) > maxAllowedArenaBytes {
-		t.Errorf("default geometry %d x %d exceeds the arena ceiling", s.Slots, s.SlotBytes)
+	if s.DataSize > maxAllowedDataSize {
+		t.Errorf("default data_size %d exceeds the ceiling", s.DataSize)
 	}
 }

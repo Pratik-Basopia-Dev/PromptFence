@@ -12,40 +12,25 @@ import (
 
 	"github.com/promptfence/s0/config"
 	"github.com/promptfence/s0/model"
-	pb "github.com/promptfence/s0/proto"
-	"google.golang.org/protobuf/proto"
 )
 
 // handshakeTimeout bounds how long a freshly accepted connection may take to
-// send its hello and receive its ack. A peer that connects and then stalls
-// before authenticating would otherwise park a server goroutine (and hold an fd)
-// forever. The deadline is CLEARED once the handshake succeeds, so a legitimate
-// pooled connection may idle between calls without being dropped. Var (not
-// const) so tests can shrink it.
+// send its hello and receive its ack. Var (not const) so tests can shrink it.
 var handshakeTimeout = 10 * time.Second
 
-// connSlack is added on top of the slot count to bound the number of
-// concurrently tracked connections. Slack absorbs the client's dirty-conn
-// redial (close-then-dial can briefly overlap) without letting an unbounded
-// number of connections pile up goroutines/fds while parked pre-slot. Var (not
-// const) so tests can shrink it.
+// connSlack is added on top of the pool size to bound the number of
+// concurrently tracked connections. Var (not const) so tests can shrink it.
 var connSlack = 8
 
 type shmServer struct {
-	ln         net.Listener
-	arena      *arena
-	eval       Evaluator
-	token      string
-	arenaFP    string
-	nextSlot   chan int
-	wg         sync.WaitGroup
-	closing    chan struct{}
-	evalCtx    context.Context
-	evalCancel context.CancelFunc
-	// evalTimeout bounds one Evaluate call. A slot is owned by its connection
-	// for the connection's lifetime, so an evaluator that never returns parks
-	// that slot permanently; with every slot parked the transport is wedged for
-	// every capture surface. 0 disables the bound.
+	ln          net.Listener
+	eval        Evaluator
+	token       string
+	dataPath    string
+	wg          sync.WaitGroup
+	closing     chan struct{}
+	evalCtx     context.Context
+	evalCancel  context.CancelFunc
 	evalTimeout time.Duration
 	maxConns    int
 	mu          sync.Mutex
@@ -59,15 +44,8 @@ func serveSHM(cfg config.SharedMemoryConfig, e Evaluator) (Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Create the parent directories the socket and arena live in. The built-in
-	// defaults point at /run/promptfence, which does not exist on a fresh boot,
-	// so without this S1 fails to start out of the box with a bare ENOENT. 0700:
-	// the arena carries request bodies, so no other local user may reach it.
 	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
 		return nil, fmt.Errorf("shm: control socket dir: %w", err)
-	}
-	if err := os.MkdirAll(filepath.Dir(cfg.ArenaPath), 0o700); err != nil {
-		return nil, fmt.Errorf("shm: arena dir: %w", err)
 	}
 	_ = os.Remove(sockPath) // clear a stale socket
 	ln, err := net.Listen(network, sockPath)
@@ -75,43 +53,29 @@ func serveSHM(cfg config.SharedMemoryConfig, e Evaluator) (Server, error) {
 		return nil, fmt.Errorf("shm: listen: %w", err)
 	}
 	if network == "unix" {
-		// The auth token is optional, so for a UDS the file mode is the real
-		// access control: whoever can connect gets an arena slot and can submit
-		// requests. Restrict it to the owner.
 		if err := os.Chmod(sockPath, 0o600); err != nil {
 			ln.Close()
 			return nil, fmt.Errorf("shm: chmod control socket: %w", err)
 		}
 	}
-	ar, err := createArena(cfg.ArenaPath, cfg.Slots, cfg.SlotBytes)
-	if err != nil {
-		ln.Close()
-		return nil, err
-	}
 	evalCtx, evalCancel := context.WithCancel(context.Background())
 	s := &shmServer{
-		ln: ln, arena: ar, eval: e, arenaFP: cfg.ArenaPath,
+		ln: ln, eval: e, dataPath: cfg.DataPath,
 		token:       os.Getenv(cfg.AuthTokenEnv),
-		nextSlot:    make(chan int, cfg.Slots),
 		closing:     make(chan struct{}),
 		evalCtx:     evalCtx,
 		evalCancel:  evalCancel,
 		evalTimeout: cfg.CallTimeout(),
-		maxConns:    cfg.Slots + connSlack,
+		maxConns:    poolSize + connSlack,
 		conns:       make(map[net.Conn]struct{}),
-	}
-	for i := 0; i < cfg.Slots; i++ {
-		s.nextSlot <- i
 	}
 	s.wg.Add(1)
 	go s.acceptLoop()
 	return s, nil
 }
 
-// track registers conn as live. It returns false (and the caller closes conn)
-// if the server is closing OR the connection cap is already reached — the cap
-// bounds goroutines/fds so a flood of connections cannot exhaust resources
-// while parked in the handshake or waiting for a slot.
+// track registers conn as live. Returns false if the server is closing or the
+// connection cap is reached.
 func (s *shmServer) track(conn net.Conn) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -157,18 +121,12 @@ func (s *shmServer) handle(conn net.Conn) {
 	defer conn.Close()
 	defer s.untrack(conn)
 
-	// Bound the pre-auth handshake so a connection that stalls before sending
-	// its hello cannot hold a goroutine/fd forever.
 	_ = conn.SetDeadline(time.Now().Add(handshakeTimeout))
 
 	version, token, err := readHello(conn)
 	if err != nil {
 		return
 	}
-	// The hello carries a protocol version for exactly this purpose: a peer built
-	// against a different frame layout must be told so, not handed a slot and left
-	// to misparse every subsequent frame (which presents as inexplicable verdict
-	// failures rather than a clear version error).
 	if version != ctlVersion {
 		_ = writeAck(conn, ackVersionMismatch, 0, "")
 		return
@@ -177,62 +135,39 @@ func (s *shmServer) handle(conn net.Conn) {
 		_ = writeAck(conn, ackUnauthorized, 0, "")
 		return
 	}
-	var slot int
-	select {
-	case slot = <-s.nextSlot:
-	case <-s.closing:
-		return
-	}
-	defer func() { s.nextSlot <- slot }()
 
-	if err := writeAck(conn, ackOK, slot, s.arenaFP); err != nil {
+	// The ack carries the data path (so the client can verify it matches its
+	// config). Slot field is always 0 — there are no slots in the new design.
+	if err := writeAck(conn, ackOK, 0, s.dataPath); err != nil {
 		return
 	}
-	// Handshake complete. Clear the deadline: a pooled connection legitimately
-	// idles between calls, so it must not be dropped for silence here.
-	_ = conn.SetDeadline(time.Time{})
+	_ = conn.SetDeadline(time.Time{}) // clear for normal use
+
 	for {
-		sig, err := readSignal(conn)
-		if err != nil || sig != sigRequest {
+		requestID, err := readSubmit(conn)
+		if err != nil {
 			return
 		}
-		reqBytes, err := s.arena.readSlot(slot)
+
+		// Build a minimal InterceptRequest. The full body is in pf_data for S2;
+		// the evaluator receives metadata only.
+		ir := model.InterceptRequest{
+			ID: fmt.Sprintf("pf-%d", requestID),
+		}
+
+		v, err := s.evaluate(ir)
 		if err != nil {
-			_ = writeSignal(conn, sigErr)
-			return
-		}
-		var p pb.InterceptRequest
-		if err := proto.Unmarshal(reqBytes, &p); err != nil {
-			_ = writeSignal(conn, sigErr)
+			_ = writeControlVerdict(conn, string(model.ActionBlock), "evaluation failed")
 			continue
 		}
-		v, err := s.evaluate(reqFromProto(&p))
-		if err != nil {
-			_ = writeSignal(conn, sigErr)
-			continue
-		}
-		out, err := proto.Marshal(verdictToProto(v))
-		if err != nil {
-			_ = writeSignal(conn, sigErr)
-			continue
-		}
-		if err := s.arena.writeSlot(slot, out); err != nil {
-			_ = writeSignal(conn, sigErr)
-			continue
-		}
-		if err := writeSignal(conn, sigOK); err != nil {
+
+		if err := writeControlVerdict(conn, string(v.Action), v.Reason); err != nil {
 			return
 		}
 	}
 }
 
 // evaluate runs one evaluation under a per-call deadline.
-//
-// Each connection owns one arena slot for its lifetime, so an evaluator that
-// hangs does not just delay one request: it parks the slot forever, and once
-// every slot is parked the whole transport is wedged with no way back short of a
-// restart. The deadline turns "wedged forever" into "this request fails closed".
-// evalTimeout <= 0 keeps the old unbounded behavior for callers that want it.
 func (s *shmServer) evaluate(ir model.InterceptRequest) (model.Verdict, error) {
 	ctx := s.evalCtx
 	if s.evalTimeout > 0 {
@@ -247,8 +182,6 @@ func (s *shmServer) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
 		close(s.closing)
-		// Cancel in-flight evaluations so a stuck evaluator cannot wedge
-		// wg.Wait() below (only effective if the Evaluator honors ctx).
 		s.evalCancel()
 		err = s.ln.Close()
 		s.mu.Lock()
@@ -258,8 +191,6 @@ func (s *shmServer) Close() error {
 		}
 		s.mu.Unlock()
 		s.wg.Wait()
-		s.arena.Close()
-		_ = os.Remove(s.arenaFP)
 	})
 	return err
 }

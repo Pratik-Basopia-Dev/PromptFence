@@ -101,3 +101,71 @@ func readSignal(r io.Reader) (byte, error) {
 	}
 	return b[0], nil
 }
+
+// --- new control messages for the pf_data architecture -----------------------
+// The UDS now carries only metadata, never payload bytes.
+
+const (
+	msgSubmit  byte = 2
+	msgVerdict byte = 3
+)
+
+func writeByte(w io.Writer, b byte) error {
+	_, err := w.Write([]byte{b})
+	return err
+}
+
+func readByte(r io.Reader) (byte, error) {
+	var buf [1]byte
+	_, err := io.ReadFull(r, buf[:])
+	return buf[0], err
+}
+
+// writeSubmit sends: [1 byte: msgSubmit][8 bytes BE: request_id]
+func writeSubmit(w io.Writer, requestID uint64) error {
+	var buf [9]byte
+	buf[0] = msgSubmit
+	binary.BigEndian.PutUint64(buf[1:], requestID)
+	_, err := w.Write(buf[:])
+	return err
+}
+
+// readSubmit reads a submit message. Returns the request_id.
+func readSubmit(r io.Reader) (uint64, error) {
+	var buf [9]byte
+	if _, err := io.ReadFull(r, buf[:]); err != nil {
+		return 0, err
+	}
+	if buf[0] != msgSubmit {
+		return 0, fmt.Errorf("expected msgSubmit (%d), got %d", msgSubmit, buf[0])
+	}
+	return binary.BigEndian.Uint64(buf[1:]), nil
+}
+
+// writeControlVerdict sends: [1 byte: msgVerdict][2+N: action][2+N: reason]
+func writeControlVerdict(w io.Writer, action, reason string) error {
+	if err := writeByte(w, msgVerdict); err != nil {
+		return err
+	}
+	if err := writeStr(w, action); err != nil {
+		return err
+	}
+	return writeStr(w, reason)
+}
+
+// readControlVerdict reads a verdict message.
+func readControlVerdict(r io.Reader) (action, reason string, err error) {
+	b, err := readByte(r)
+	if err != nil {
+		return "", "", err
+	}
+	if b != msgVerdict {
+		return "", "", fmt.Errorf("expected msgVerdict (%d), got %d", msgVerdict, b)
+	}
+	action, err = readStr(r)
+	if err != nil {
+		return "", "", err
+	}
+	reason, err = readStr(r)
+	return action, reason, err
+}

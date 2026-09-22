@@ -4,7 +4,6 @@ import (
 	"context"
 	"net"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -13,28 +12,24 @@ import (
 	"github.com/promptfence/s0/model"
 )
 
-// fakeEval returns a canned verdict keyed off the body, with no real detection.
+// fakeEval returns a canned verdict. In the new transport the evaluator
+// receives only metadata (the body is in pf_data for S2), so verdicts are
+// not body-dependent.
 type fakeEval struct{}
 
-func (fakeEval) Evaluate(_ context.Context, ir model.InterceptRequest) (model.Verdict, error) {
-	switch {
-	case strings.Contains(string(ir.Body), "BLOCK"):
-		return model.Verdict{Action: model.ActionBlock, Reason: "blocked"}, nil
-	case strings.Contains(string(ir.Body), "secret"):
-		return model.Verdict{Action: model.ActionRedact, Reason: "redact",
-			Redactions: []model.Redaction{{Span: model.Span{Offset: 0, Len: 6}, Replacement: []byte("X")}}}, nil
-	default:
-		return model.Verdict{Action: model.ActionAllow}, nil
-	}
+func (fakeEval) Evaluate(_ context.Context, _ model.InterceptRequest) (model.Verdict, error) {
+	return model.Verdict{Action: model.ActionAllow}, nil
 }
 
 func shmTestConfig(t *testing.T) config.SharedMemoryConfig {
 	dir := t.TempDir()
 	return config.SharedMemoryConfig{
 		ControlSocket: "unix://" + filepath.Join(dir, "ctl.sock"),
-		ArenaPath:     filepath.Join(dir, "arena"),
-		Slots:         4, SlotBytes: 1 << 20,
-		DialTimeoutMS: 1000, CallTimeoutMS: 2000,
+		DataPath:      filepath.Join(dir, "pf-data"),
+		DataSize:      8 << 20, // 8 MiB — enough ring capacity (~127) for concurrent tests
+		StatusPath:    filepath.Join(dir, "pf-status"),
+		DialTimeoutMS: 1000,
+		CallTimeoutMS: 2000,
 	}
 }
 
@@ -52,17 +47,15 @@ func TestSHMEndToEnd(t *testing.T) {
 	}
 	defer cli.Close()
 
-	allow, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("hello")})
-	if err != nil || allow.Action != model.ActionAllow {
-		t.Fatalf("allow: %+v err=%v", allow, err)
+	v, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("hello")})
+	if err != nil || v.Action != model.ActionAllow {
+		t.Fatalf("allow: %+v err=%v", v, err)
 	}
-	red, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("secret data")})
-	if err != nil || red.Action != model.ActionRedact || len(red.Redactions) != 1 {
-		t.Fatalf("redact: %+v err=%v", red, err)
-	}
-	blk, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("BLOCK me")})
-	if err != nil || blk.Action != model.ActionBlock {
-		t.Fatalf("block: %+v err=%v", blk, err)
+
+	// Verify that a second call also succeeds (connection reuse).
+	v2, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("world")})
+	if err != nil || v2.Action != model.ActionAllow {
+		t.Fatalf("second call: %+v err=%v", v2, err)
 	}
 }
 
@@ -116,18 +109,13 @@ func (g *gateEval) Evaluate(_ context.Context, _ model.InterceptRequest) (model.
 }
 
 // TestSHMDirtyConnNotRecycled is the Critical-1 regression: a conn that hits the
-// call timeout must be discarded, not returned to the pool, so the next request
-// cannot read the timed-out request's stale sigOK / half-written verdict.
+// call timeout must be discarded, not returned to the pool.
 func TestSHMDirtyConnNotRecycled(t *testing.T) {
 	cfg := shmTestConfig(t)
-	// Slots=1 is deliberate: with a single pooled connection the second request
-	// MUST re-borrow whatever the first (timed-out) call left behind. If the
-	// dirty conn were recycled (the original fail-open bug), the second call
-	// would read the first call's stale sigOK/verdict. With the fix, the dirty
-	// conn is discarded and replaced, so the second call gets its own verdict.
-	// (With Slots>=2 the second call would trivially use an untouched conn and
-	// the test would pass even against the buggy code.)
-	cfg.Slots = 1
+	old := poolSize
+	poolSize = 1
+	defer func() { poolSize = old }()
+
 	cfg.CallTimeoutMS = 200
 	cfg.DialTimeoutMS = 5000
 	ev := &gateEval{gate: make(chan struct{})}
@@ -142,15 +130,13 @@ func TestSHMDirtyConnNotRecycled(t *testing.T) {
 	}
 	defer cli.Close()
 
-	// (1) First request blocks server-side past call_timeout → client times out.
+	// (1) First request blocks server-side past call_timeout.
 	done := make(chan error, 1)
 	go func() {
 		_, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("first")})
 		done <- err
 	}()
 
-	// Let the first call exceed call_timeout, then release the blocked handler so
-	// its now-orphaned conn can drain and the replacement dial can complete.
 	time.Sleep(500 * time.Millisecond)
 	close(ev.gate)
 
@@ -163,8 +149,7 @@ func TestSHMDirtyConnNotRecycled(t *testing.T) {
 		t.Fatal("first Evaluate did not return")
 	}
 
-	// (2) Second request must get ITS OWN (redact) verdict, never the first
-	// call's stale (block) verdict — proving no cross-talk / frame desync.
+	// (2) Second request must get ITS OWN (redact) verdict.
 	v, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("second")})
 	if err != nil {
 		t.Fatalf("second Evaluate: %v", err)
@@ -174,9 +159,8 @@ func TestSHMDirtyConnNotRecycled(t *testing.T) {
 	}
 }
 
-// TestSHMHandshakeStallTimesOut is the Important-3 regression: a listener that
-// accepts and never replies must not hang newSHMClient forever; the bounded
-// handshake deadline turns it into a dial-timeout error.
+// TestSHMHandshakeStallTimesOut proves a listener that accepts and never
+// replies does not hang newSHMClient forever.
 func TestSHMHandshakeStallTimesOut(t *testing.T) {
 	dir := t.TempDir()
 	sock := filepath.Join(dir, "stall.sock")
@@ -185,7 +169,6 @@ func TestSHMHandshakeStallTimesOut(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	// Accept connections but never send the ack.
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -198,8 +181,8 @@ func TestSHMHandshakeStallTimesOut(t *testing.T) {
 
 	cfg := config.SharedMemoryConfig{
 		ControlSocket: "unix://" + sock,
-		ArenaPath:     filepath.Join(dir, "arena"),
-		Slots:         1, SlotBytes: 1 << 20,
+		DataPath:      filepath.Join(dir, "pf-data"),
+		DataSize:      1 << 20,
 		DialTimeoutMS: 300, CallTimeoutMS: 2000,
 	}
 	start := time.Now()
@@ -221,16 +204,14 @@ func TestSHMHandshakeStallTimesOut(t *testing.T) {
 	}
 }
 
-// TestSHMPoolRecoversAfterS1Restart is the P1 regression: every dirty round trip
-// drops a conn, and nothing used to put one back except a dirty round trip itself.
-// One S1 restart therefore drained the pool permanently and every later request
-// parked forever on a channel that would never receive again. The pool must refill
-// on demand, and — because serveSHM unlinks and re-creates the arena — the client
-// must re-map it, or the recovered conn would round-trip against a dead inode and
-// read a plausible verdict out of stale bytes.
+// TestSHMPoolRecoversAfterS1Restart verifies that the pool refills after S1
+// goes down and comes back.
 func TestSHMPoolRecoversAfterS1Restart(t *testing.T) {
 	cfg := shmTestConfig(t)
-	cfg.Slots = 2
+	old := poolSize
+	poolSize = 2
+	defer func() { poolSize = old }()
+
 	cfg.CallTimeoutMS = 1000
 
 	srv, err := serveSHM(cfg, fakeEval{})
@@ -243,35 +224,29 @@ func TestSHMPoolRecoversAfterS1Restart(t *testing.T) {
 	}
 	defer cli.Close()
 
-	if v, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("secret data")}); err != nil || v.Action != model.ActionRedact {
+	if v, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("hello")}); err != nil || v.Action != model.ActionAllow {
 		t.Fatalf("before restart: %+v err=%v", v, err)
 	}
 
-	// S1 goes away: pooled conns die, the control socket and arena are unlinked.
 	if err := srv.Close(); err != nil {
 		t.Fatalf("srv.Close: %v", err)
 	}
-	if _, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("secret data")}); err == nil {
+	if _, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("hello")}); err == nil {
 		t.Fatal("expected a failure while S1 is down (fail closed)")
 	}
 
-	// S1 comes back with a fresh arena file.
 	srv2, err := serveSHM(cfg, fakeEval{})
 	if err != nil {
 		t.Fatalf("restart serveSHM: %v", err)
 	}
 	defer srv2.Close()
 
-	// Every remaining pooled conn is dead, so the first few attempts consume them;
-	// recovery must happen without restarting the process.
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		v, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("secret data")})
+		v, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("hello")})
 		if err == nil {
-			// Redact (not Allow) proves the request reached the NEW arena: against
-			// the stale mapping the server would have read a zero-length body.
-			if v.Action != model.ActionRedact {
-				t.Fatalf("recovered with %v (want Redact); stale arena mapping?", v.Action)
+			if v.Action != model.ActionAllow {
+				t.Fatalf("recovered with %v (want Allow)", v.Action)
 			}
 			return
 		}
@@ -281,14 +256,14 @@ func TestSHMPoolRecoversAfterS1Restart(t *testing.T) {
 	}
 }
 
-// TestSHMFailsClosedWhenPoolCannotRefill is the other half of the P1: with no conn
-// left and S1 still down, Evaluate must refuse promptly. Every surface passes a
-// deadline-free r.Context(), so a request that waits on the pool holds one of the
-// process-wide max_inflight slots for as long as the client keeps its socket open —
-// max_inflight such requests and every surface refuses everything.
+// TestSHMFailsClosedWhenPoolCannotRefill: with no conn left and S1 still down,
+// Evaluate must refuse promptly.
 func TestSHMFailsClosedWhenPoolCannotRefill(t *testing.T) {
 	cfg := shmTestConfig(t)
-	cfg.Slots = 1
+	old := poolSize
+	poolSize = 1
+	defer func() { poolSize = old }()
+
 	cfg.CallTimeoutMS = 5000
 	cfg.DialTimeoutMS = 200
 
@@ -305,12 +280,10 @@ func TestSHMFailsClosedWhenPoolCannotRefill(t *testing.T) {
 		t.Fatalf("srv.Close: %v", err)
 	}
 
-	// Drains the one pooled (now dead) conn.
 	if _, err := cli.Evaluate(context.Background(), model.InterceptRequest{Body: []byte("hi")}); err == nil {
 		t.Fatal("expected the first post-shutdown Evaluate to fail")
 	}
 
-	// Pool empty, redial impossible: refuse now, not at the call deadline.
 	start := time.Now()
 	done := make(chan error, 1)
 	go func() {
@@ -343,7 +316,7 @@ func TestSHMServerCloseWithLiveClient(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cli, err := newSHMClient(cfg) // persistent conn pool: handlers block in readSignal
+	cli, err := newSHMClient(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

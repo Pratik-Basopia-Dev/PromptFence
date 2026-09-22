@@ -41,12 +41,12 @@ transport:
   mode: shared_memory
   shared_memory:
     control_socket: "unix:///tmp/pf-demo/s1-control.sock"
-    arena_path:     "/tmp/pf-demo/s1-arena"
-    slots: 8
-    slot_bytes: 16777216              # must be >= gateway.max_body_bytes + envelope
+    data_path: "/tmp/pf-demo/pf-data"
+    data_size: 268435456              # 256 MiB
+    status_path: "/tmp/pf-demo/pf-status"
     auth_token_env: ""
     dial_timeout_ms: 2000
-    call_timeout_ms: 5000
+    call_timeout_ms: 30000            # includes S2 extraction time
 
 # Capture surfaces — which entry points S0 runs (cmd/pfcapture).
 #

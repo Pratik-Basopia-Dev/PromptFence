@@ -51,8 +51,8 @@ func writeConfig(t *testing.T, dir, gatewayListen, captureBlock string) string {
 		"  upstream: \"http://127.0.0.1:11434\"\n" +
 		"transport:\n  mode: shared_memory\n  shared_memory:\n" +
 		"    control_socket: \"unix://" + filepath.Join(dir, "ctl.sock") + "\"\n" +
-		"    arena_path: \"" + filepath.Join(dir, "arena") + "\"\n" +
-		"    slots: 2\n    slot_bytes: 10485760\n" +
+		"    data_path: \"" + filepath.Join(dir, "pf-data") + "\"\n" +
+		"    data_size: 1048576\n    status_path: \"" + filepath.Join(dir, "pf-status") + "\"\n" +
 		captureBlock
 	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
