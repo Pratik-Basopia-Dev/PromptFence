@@ -214,22 +214,26 @@ jobs:
       - name: Build & test libte-detect
         run: |
           cd Text-extraction\libte-detect
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 ^
+          cmake -S . -B build -G Ninja ^
+                -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl ^
+                -DCMAKE_BUILD_TYPE=Release ^
                 -DCMAKE_TOOLCHAIN_FILE=cmake\toolchain-windows-msvc.cmake ^
                 -DPF_3P_DIR=${{ github.workspace }}\3p
-          cmake --build build --config Release -j %NUMBER_OF_PROCESSORS%
-          build\Release\te_detect_tests.exe
+          cmake --build build -j %NUMBER_OF_PROCESSORS%
+          build\te_detect_tests.exe
         shell: cmd
 
       - name: Build & test S2 daemon
         run: |
           cd Text-extraction\s2
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 ^
+          cmake -S . -B build -G Ninja ^
+                -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl ^
+                -DCMAKE_BUILD_TYPE=Release ^
                 -DPF_3P_DIR=${{ github.workspace }}\3p ^
                 -DTE_BUILD_TESTS=OFF -DS2_BUILD_TOOLS=OFF
-          cmake --build build --config Release -j %NUMBER_OF_PROCESSORS%
+          cmake --build build -j %NUMBER_OF_PROCESSORS%
           set PATH=%cd%\..\..\3p\xberg\xberg-ffi-windows-x86_64\lib;%PATH%
-          build\Release\s2_tests.exe
+          build\s2_tests.exe
         shell: cmd
         env:
           TMPDIR: ${{ runner.temp }}
@@ -239,5 +243,5 @@ jobs:
         with:
           name: te-windows-x64
           path: |
-            Text-extraction/s2/build/Release/pfextractd.exe
-            Text-extraction/libte-detect/build/Release/te-detect.lib
+            Text-extraction/s2/build/pfextractd.exe
+            Text-extraction/libte-detect/build/te-detect.lib
