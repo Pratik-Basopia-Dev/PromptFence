@@ -346,6 +346,7 @@ func TestReadStrLengthExceedsMax(t *testing.T) {
 
 func rawServer(t *testing.T, handler func(net.Conn)) string {
 	t.Helper()
+	skipIfNoUnixSocket(t)
 	sock := filepath.Join(shortTempDir(t), "raw.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {

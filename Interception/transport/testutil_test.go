@@ -18,7 +18,7 @@ var testSeq atomic.Uint64
 func shortTempDir(t *testing.T) string {
 	t.Helper()
 	if runtime.GOOS != "darwin" {
-		return t.TempDir() // Linux/Windows paths are short enough.
+		return t.TempDir()
 	}
 	seq := testSeq.Add(1)
 	dir := filepath.Join("/tmp", "s0t_"+strconv.Itoa(os.Getpid())+"_"+strconv.FormatUint(seq, 10))
@@ -27,4 +27,14 @@ func shortTempDir(t *testing.T) string {
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
 	return dir
+}
+
+// skipIfNoUnixSocket skips the test on platforms without Unix domain socket
+// support.  Windows uses named pipes, not Unix sockets — the "unix://" URL
+// scheme produces invalid paths (C:\ is parsed as a port).
+func skipIfNoUnixSocket(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix domain sockets not supported on Windows")
+	}
 }

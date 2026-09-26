@@ -22,6 +22,7 @@ func (fakeEval) Evaluate(_ context.Context, _ model.InterceptRequest) (model.Ver
 }
 
 func shmTestConfig(t *testing.T) config.SharedMemoryConfig {
+	skipIfNoUnixSocket(t)
 	dir := shortTempDir(t)
 	return config.SharedMemoryConfig{
 		ControlSocket: "unix://" + filepath.Join(dir, "ctl.sock"),
