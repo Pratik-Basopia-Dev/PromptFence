@@ -1,0 +1,127 @@
+name: Interception Build & Test
+
+on:
+  push:
+    branches: [develop, main]
+    paths: ['Interception/**']
+  pull_request:
+    branches: [develop, main]
+    paths: ['Interception/**']
+
+env:
+  GO_VERSION: "1.26.0"
+
+jobs:
+  # ===========================================================================
+  # Linux x86_64
+  # ===========================================================================
+  linux-x64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: Interception/go.sum
+
+      - name: Build
+        run: |
+          cd Interception
+          go build ./...
+
+      - name: Test
+        run: |
+          cd Interception
+          go test -v -race -count=1 ./...
+
+      - name: Test coverage
+        run: |
+          cd Interception
+          go test -coverprofile=coverage.out ./...
+          go tool cover -func=coverage.out | tail -1
+
+      - name: Build pfcapture binary
+        run: |
+          cd Interception
+          go build -o pfcapture ./cmd/pfcapture
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: interception-linux-x64
+          path: Interception/pfcapture
+
+  # ===========================================================================
+  # macOS ARM64 (Apple Silicon)
+  # ===========================================================================
+  macos-arm64:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: Interception/go.sum
+
+      - name: Build
+        run: |
+          cd Interception
+          go build ./...
+
+      - name: Test
+        run: |
+          cd Interception
+          go test -v -race -count=1 ./...
+
+      - name: Build pfcapture binary
+        run: |
+          cd Interception
+          go build -o pfcapture ./cmd/pfcapture
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: interception-macos-arm64
+          path: Interception/pfcapture
+
+  # ===========================================================================
+  # Windows x86_64
+  # ===========================================================================
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: Interception/go.sum
+
+      - name: Build
+        run: |
+          cd Interception
+          go build ./...
+        shell: cmd
+
+      - name: Test
+        run: |
+          cd Interception
+          go test -v -count=1 ./...
+        shell: cmd
+
+      - name: Build pfcapture binary
+        run: |
+          cd Interception
+          go build -o pfcapture.exe ./cmd/pfcapture
+        shell: cmd
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: interception-windows-x64
+          path: Interception/pfcapture.exe

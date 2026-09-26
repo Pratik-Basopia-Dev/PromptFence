@@ -3,8 +3,10 @@ name: TE Build & Test
 on:
   push:
     branches: [develop, main]
+    paths: ['Text-extraction/**']
   pull_request:
     branches: [develop, main]
+    paths: ['Text-extraction/**']
 
 env:
   TOOLING_REPO: Pratik-Basopia-Dev/PromptFence-Tooling
@@ -87,7 +89,6 @@ jobs:
           name: te-linux-x64
           path: |
             Text-extraction/s2/build/pfextractd
-            Text-extraction/s2/build/inject_request
             Text-extraction/libte-detect/build/libte-detect.a
             Text-extraction/libte-extract/build/libte-extract.a
 
