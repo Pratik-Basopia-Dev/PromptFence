@@ -161,10 +161,17 @@ endif()
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../libte-log"
                  "${CMAKE_BINARY_DIR}/libte-log" EXCLUDE_FROM_ALL)
 
+# ---- libte-detect (MIME detection — used by workers) ----
+if(NOT TARGET libte_detect)
+    add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../libte-detect"
+                     "${CMAKE_BINARY_DIR}/libte-detect" EXCLUDE_FROM_ALL)
+endif()
+
 # ---- pfextractd library ----
 add_library(pfextractd_lib STATIC
     src/config.cpp
     src/shared_memory.cpp
+    src/tmpfs.cpp
     src/request_queue.cpp
     src/status_writer.cpp
     src/shm_reader.cpp
@@ -175,7 +182,7 @@ add_library(pfextractd_lib STATIC
 )
 target_include_directories(pfextractd_lib PUBLIC include)
 target_link_libraries(pfextractd_lib PUBLIC
-    libte_log boost_headers moodycamel yaml-cpp xberg_ffi)
+    libte_log libte_detect boost_headers moodycamel yaml-cpp xberg_ffi)
 
 find_package(Threads REQUIRED)
 target_link_libraries(pfextractd_lib PUBLIC Threads::Threads)
@@ -217,4 +224,11 @@ if(S2_BUILD_TESTS)
         set_tests_properties(s2_tests s2_xberg_abi PROPERTIES
             ENVIRONMENT "LD_LIBRARY_PATH=${XBERG_DIR}/lib;DYLD_LIBRARY_PATH=${XBERG_DIR}/lib")
     endif()
+endif()
+
+# ---- Test tools ----
+option(S2_BUILD_TOOLS "Build S2 test tools" ON)
+if(S2_BUILD_TOOLS)
+    add_executable(inject_request tools/inject_request.cpp)
+    target_link_libraries(inject_request PRIVATE pfextractd_lib)
 endif()

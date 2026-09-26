@@ -3,6 +3,7 @@
 
 #include "s2/worker_pool.h"
 #include "s2/xberg_processor.h"
+#include "te/detect.h"
 #include "te/log.h"
 
 #include <exception>
@@ -89,43 +90,53 @@ void worker_pool::handle(const request_descriptor& desc, xberg_session& session)
     st.request_id = desc.request_id;
 
     try {
-        // Offsets were range-checked by the reader before this descriptor was
-        // enqueued; re-derive the spans from the same region object it validated
-        // against so there is one source of truth for the mapping's extent.
         const uint8_t* base = shm_.base();
-
-        const std::string_view mime(
-            reinterpret_cast<const char*>(base + desc.mime_offset), desc.mime_len);
-        std::string_view filename;
-        if (desc.filename_len != 0)
-            filename = std::string_view(
-                reinterpret_cast<const char*>(base + desc.filename_offset),
-                desc.filename_len);
         const std::span<const uint8_t> bytes(base + desc.data_offset, desc.data_size);
 
-        const auto result = session.extract(bytes, mime, filename);
-
-        if (!result.ok()) {
-            st.status     = result.status;
-            st.error_code = result.error_code;
+        // Step 1: Detect MIME from the raw bytes using libte-detect.
+        // S2 is the MIME authority — the descriptor carries no MIME.
+        std::array<uint8_t, te::max_mime_len> mime_buf;
+        const auto detect_r = te::detect(bytes, mime_buf);
+        if (detect_r.st != te::status::ok) {
+            st.status = te_status::unsupported_format;
             failed_.fetch_add(1, std::memory_order_relaxed);
-            // Byte counts and codes only: never a fragment of the document.
-            TE_LOG_WARN("request {}: extraction failed status={} code={} bytes={}",
-                        desc.request_id, static_cast<uint32_t>(result.status),
-                        result.error_code, desc.data_size);
+            TE_LOG_WARN("request {}: MIME detection failed code={} bytes={}",
+                        desc.request_id, static_cast<int>(detect_r.st), desc.data_size);
         } else {
-            const auto wr = writer_.write(desc.request_id, result.content, result.metadata);
-            st.status        = wr.status;
-            st.output_offset = wr.offset;
-            st.output_size   = wr.size;
-            if (!wr.ok()) {
+            const std::string_view mime = detect_r.mime;
+            TE_LOG_INFO("request {}: detected mime={} bytes={}",
+                        desc.request_id, mime, desc.data_size);
+
+            // Resolve optional filename from the descriptor.
+            std::string_view filename;
+            if (desc.filename_len != 0)
+                filename = std::string_view(
+                    reinterpret_cast<const char*>(base + desc.filename_offset),
+                    desc.filename_len);
+
+            // Step 2: Extract text via xberg.
+            const auto result = session.extract(bytes, mime, filename);
+
+            if (!result.ok()) {
+                st.status     = result.status;
+                st.error_code = result.error_code;
                 failed_.fetch_add(1, std::memory_order_relaxed);
-                TE_LOG_ERROR("request {}: output write failed", desc.request_id);
+                TE_LOG_WARN("request {}: extraction failed status={} code={} bytes={}",
+                            desc.request_id, static_cast<uint32_t>(result.status),
+                            result.error_code, desc.data_size);
+            } else {
+                // Step 3: Write output (content + metadata).
+                const auto wr = writer_.write(desc.request_id, result.content, result.metadata);
+                st.status        = wr.status;
+                st.output_offset = wr.offset;
+                st.output_size   = wr.size;
+                if (!wr.ok()) {
+                    failed_.fetch_add(1, std::memory_order_relaxed);
+                    TE_LOG_ERROR("request {}: output write failed", desc.request_id);
+                }
             }
         }
     } catch (const std::exception& e) {
-        // An exception escaping a thread function terminates the process, so the
-        // boundary is closed here and the request is reported as failed.
         st.status = te_status::internal_error;
         failed_.fetch_add(1, std::memory_order_relaxed);
         TE_LOG_ERROR("request {}: worker exception: {}", desc.request_id, e.what());
