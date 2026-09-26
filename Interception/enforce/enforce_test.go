@@ -239,3 +239,4 @@ func TestRewriteBody_WriterError_DuringRedaction(t *testing.T) {
 		t.Fatalf("got error %v, want ErrTooLarge", err)
 	}
 }
+
