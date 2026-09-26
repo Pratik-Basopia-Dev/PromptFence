@@ -398,14 +398,24 @@ func ParseAddress(addr string) (network, address string, err error) {
 		return "tcp", u.Host, nil
 	case "pipe":
 		// Windows named pipe: pipe://./pipe/pf_ctl → \\.\pipe\pf_ctl
+		// URL uses forward slashes; convert to backslashes for Windows API.
 		p := u.Path
 		if u.Host != "" {
-			p = `\\` + u.Host + u.Path
+			p = `\\` + u.Host + p
 		}
 		if p == "" {
 			return "", "", fmt.Errorf("pipe address has empty path")
 		}
-		return "pipe", p, nil
+		// Convert forward slashes to backslashes for the Windows named pipe path.
+		result := make([]byte, len(p))
+		for i := range p {
+			if p[i] == '/' {
+				result[i] = '\\'
+			} else {
+				result[i] = p[i]
+			}
+		}
+		return "pipe", string(result), nil
 	default:
 		return "", "", fmt.Errorf("address scheme %q must be unix, tcp, or pipe", u.Scheme)
 	}

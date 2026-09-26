@@ -38,8 +38,8 @@ func testControlSocket(t *testing.T, dir string) string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		seq := testSeq.Add(1)
-		name := fmt.Sprintf(`\\.\pipe\s0t_%d_%d`, os.Getpid(), seq)
-		return "pipe://" + name[2:] // pipe://./pipe/s0t_...
+		// Use forward slashes in the URL — ParseAddress converts to backslashes.
+		return fmt.Sprintf("pipe://./pipe/s0t_%d_%d", os.Getpid(), seq)
 	}
 	return "unix://" + filepath.Join(dir, "ctl.sock")
 }
