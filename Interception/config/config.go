@@ -396,8 +396,18 @@ func ParseAddress(addr string) (network, address string, err error) {
 			return "", "", fmt.Errorf("tcp address %q is not host:port: %w", u.Host, err)
 		}
 		return "tcp", u.Host, nil
+	case "pipe":
+		// Windows named pipe: pipe://./pipe/pf_ctl → \\.\pipe\pf_ctl
+		p := u.Path
+		if u.Host != "" {
+			p = `\\` + u.Host + u.Path
+		}
+		if p == "" {
+			return "", "", fmt.Errorf("pipe address has empty path")
+		}
+		return "pipe", p, nil
 	default:
-		return "", "", fmt.Errorf("address scheme %q must be unix or tcp", u.Scheme)
+		return "", "", fmt.Errorf("address scheme %q must be unix, tcp, or pipe", u.Scheme)
 	}
 }
 

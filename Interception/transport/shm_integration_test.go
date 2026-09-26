@@ -22,10 +22,9 @@ func (fakeEval) Evaluate(_ context.Context, _ model.InterceptRequest) (model.Ver
 }
 
 func shmTestConfig(t *testing.T) config.SharedMemoryConfig {
-	skipIfNoUnixSocket(t)
 	dir := shortTempDir(t)
 	return config.SharedMemoryConfig{
-		ControlSocket: "unix://" + filepath.Join(dir, "ctl.sock"),
+		ControlSocket: testControlSocket(t, dir),
 		DataPath:      filepath.Join(dir, "pf-data"),
 		DataSize:      8 << 20, // 8 MiB — enough ring capacity (~127) for concurrent tests
 		StatusPath:    filepath.Join(dir, "pf-status"),

@@ -47,8 +47,10 @@ func serveSHM(cfg config.SharedMemoryConfig, e Evaluator) (Server, error) {
 	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
 		return nil, fmt.Errorf("shm: control socket dir: %w", err)
 	}
-	_ = os.Remove(sockPath) // clear a stale socket
-	ln, err := net.Listen(network, sockPath)
+	if network == "unix" {
+		_ = os.Remove(sockPath) // clear a stale socket
+	}
+	ln, err := listenControl(network, sockPath)
 	if err != nil {
 		return nil, fmt.Errorf("shm: listen: %w", err)
 	}

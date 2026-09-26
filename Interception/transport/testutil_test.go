@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -29,12 +30,16 @@ func shortTempDir(t *testing.T) string {
 	return dir
 }
 
-// skipIfNoUnixSocket skips the test on platforms without Unix domain socket
-// support.  Windows uses named pipes, not Unix sockets — the "unix://" URL
-// scheme produces invalid paths (C:\ is parsed as a port).
-func skipIfNoUnixSocket(t *testing.T) {
+// testControlSocket returns a control socket address suitable for the current
+// platform:
+//   - Linux/macOS: unix://<shortTempDir>/ctl.sock
+//   - Windows:     pipe://./pipe/s0t_<pid>_<seq>
+func testControlSocket(t *testing.T, dir string) string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
-		t.Skip("Unix domain sockets not supported on Windows")
+		seq := testSeq.Add(1)
+		name := fmt.Sprintf(`\\.\pipe\s0t_%d_%d`, os.Getpid(), seq)
+		return "pipe://" + name[2:] // pipe://./pipe/s0t_...
 	}
+	return "unix://" + filepath.Join(dir, "ctl.sock")
 }

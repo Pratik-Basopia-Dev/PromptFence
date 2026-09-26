@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/promptfence/s0/config"
 	"github.com/promptfence/s0/model"
@@ -346,9 +347,13 @@ func TestReadStrLengthExceedsMax(t *testing.T) {
 
 func rawServer(t *testing.T, handler func(net.Conn)) string {
 	t.Helper()
-	skipIfNoUnixSocket(t)
-	sock := filepath.Join(shortTempDir(t), "raw.sock")
-	ln, err := net.Listen("unix", sock)
+	dir := shortTempDir(t)
+	addr := testControlSocket(t, dir)
+	network, sockPath, err := config.ParseAddress(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := listenControl(network, sockPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,7 +367,7 @@ func rawServer(t *testing.T, handler func(net.Conn)) string {
 			go handler(c)
 		}
 	}()
-	return "unix://" + sock
+	return addr
 }
 
 func TestSHMClientReadAckEOF(t *testing.T) {
@@ -478,7 +483,7 @@ func TestSHMServerHandleWriteAckError(t *testing.T) {
 	defer srv.Close()
 
 	network, sockPath, _ := config.ParseAddress(cfg.ControlSocket)
-	conn, err := net.Dial(network, sockPath)
+	conn, err := dialControl(network, sockPath, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -499,7 +504,7 @@ func TestSHMServerHandleEvalErrorRaw(t *testing.T) {
 	defer srv.Close()
 
 	network, sockPath, _ := config.ParseAddress(cfg.ControlSocket)
-	conn, err := net.Dial(network, sockPath)
+	conn, err := dialControl(network, sockPath, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -536,7 +541,7 @@ func TestServeSHMBadControlSocket(t *testing.T) {
 func TestServeSHMCreatesMissingParentDirs(t *testing.T) {
 	cfg := shmTestConfig(t)
 	base := shortTempDir(t)
-	cfg.ControlSocket = "unix://" + filepath.Join(base, "sock", "s1.sock")
+	cfg.ControlSocket = testControlSocket(t, filepath.Join(base, "sock"))
 	srv, err := serveSHM(cfg, fakeEval{})
 	if err != nil {
 		t.Fatalf("serveSHM with missing parent dirs: %v", err)

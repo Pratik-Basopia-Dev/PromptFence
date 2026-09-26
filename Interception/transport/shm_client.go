@@ -94,8 +94,7 @@ func newSHMClient(cfg config.SharedMemoryConfig) (Client, error) {
 
 // dialConn dials the control socket and completes the hello/ack handshake.
 func (c *shmClient) dialConn() (net.Conn, error) {
-	dialer := net.Dialer{Timeout: c.dialTimeout}
-	conn, err := dialer.Dial(c.network, c.sockPath)
+	conn, err := dialControl(c.network, c.sockPath, c.dialTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("shm: dial: %w", err)
 	}

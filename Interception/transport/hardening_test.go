@@ -89,7 +89,7 @@ func TestSHMServerHandshakeDeadlineDropsSilentConn(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse address: %v", err)
 	}
-	conn, err := net.Dial(network, sockPath)
+	conn, err := dialControl(network, sockPath, time.Second)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
@@ -129,7 +129,7 @@ func TestSHMServerConnectionCapRejectsFlood(t *testing.T) {
 
 	held := make([]net.Conn, 0, poolSize)
 	for i := 0; i < poolSize; i++ {
-		c, err := net.Dial(network, sockPath)
+		c, err := dialControl(network, sockPath, time.Second)
 		if err != nil {
 			t.Fatalf("dial held %d: %v", i, err)
 		}
@@ -138,7 +138,7 @@ func TestSHMServerConnectionCapRejectsFlood(t *testing.T) {
 	}
 	time.Sleep(300 * time.Millisecond)
 
-	extra, err := net.Dial(network, sockPath)
+	extra, err := dialControl(network, sockPath, time.Second)
 	if err != nil {
 		t.Fatalf("dial extra: %v", err)
 	}
