@@ -68,14 +68,18 @@ target_include_directories(moodycamel SYSTEM INTERFACE "${TP}/moodycamel")
 
 set(YAML_CPP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(YAML_CPP_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
-# yaml-cpp is 3p code — don't treat its warnings as errors.
-if(MSVC)
-    set(CMAKE_CXX_FLAGS_SAVED "${CMAKE_CXX_FLAGS}")
-    string(REPLACE "/WX" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
-endif()
 add_subdirectory("${TP}/yaml-cpp" "${CMAKE_BINARY_DIR}/yaml-cpp" EXCLUDE_FROM_ALL)
-if(MSVC)
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS_SAVED}")
+# yaml-cpp is 3p code — strip /WX so its warnings don't fail our build.
+if(TARGET yaml-cpp)
+    get_target_property(_opts yaml-cpp COMPILE_OPTIONS)
+    if(_opts)
+        list(REMOVE_ITEM _opts "/WX" "-Werror")
+        set_target_properties(yaml-cpp PROPERTIES COMPILE_OPTIONS "${_opts}")
+    endif()
+    # Also disable specific warnings that yaml-cpp triggers on MSVC.
+    if(MSVC)
+        target_compile_options(yaml-cpp PRIVATE /WX- /wd4267)
+    endif()
 endif()
 
 # ---- 3p: xberg FFI (prebuilt) ----
