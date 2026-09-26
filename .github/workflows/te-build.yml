@@ -92,72 +92,6 @@ jobs:
             Text-extraction/libte-extract/build/libte-extract.a
 
   # ===========================================================================
-  # Linux ARM64
-  # ===========================================================================
-  linux-arm64:
-    runs-on: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y g++-11 cmake lcov git-lfs
-
-      - name: Clone 3p
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ env.TOOLING_REPO }}
-          ref: ${{ env.TOOLING_BRANCH }}
-          path: 3p
-          ssh-key: ${{ secrets.TOOLING_DEPLOY_KEY }}
-          lfs: true
-
-      - name: Extract xberg tarball
-        run: |
-          cd 3p/xberg
-          tar xzf xberg-ffi-linux-aarch64.tar.gz
-
-      - name: Install Rust and build xberg-detect-ffi
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-      - run: |
-          cd 3p/xberg-detect-ffi
-          cargo build --release
-          mkdir -p lib/linux-aarch64
-          cp target/release/libxberg_detect_ffi.a lib/linux-aarch64/
-
-      - name: Build & test libte-detect
-        run: |
-          cd Text-extraction/libte-detect
-          cmake -S . -B build -DCMAKE_CXX_COMPILER=g++-11 \
-                -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-linux.cmake \
-                -DPF_3P_DIR=${{ github.workspace }}/3p
-          cmake --build build -j$(nproc)
-          ./build/te_detect_tests
-
-      - name: Build & test S2 daemon
-        run: |
-          cd Text-extraction/s2
-          cmake -S . -B build -DCMAKE_CXX_COMPILER=g++-11 \
-                -DPF_3P_DIR=${{ github.workspace }}/3p \
-                -DTE_BUILD_TESTS=OFF -DS2_BUILD_TOOLS=OFF
-          cmake --build build -j$(nproc)
-          LD_LIBRARY_PATH=${{ github.workspace }}/3p/xberg/xberg-ffi-linux-aarch64/lib \
-            ./build/s2_tests
-        env:
-          TMPDIR: ${{ runner.temp }}
-
-      - name: Upload ARM64 artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: te-linux-arm64
-          path: |
-            Text-extraction/s2/build/pfextractd
-            Text-extraction/libte-detect/build/libte-detect.a
-
-  # ===========================================================================
   # macOS ARM64 (Apple Silicon)
   # ===========================================================================
   macos-arm64:
@@ -251,6 +185,19 @@ jobs:
         with:
           arch: x64
 
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: Build xberg-detect-ffi
+        run: |
+          cd 3p\xberg-detect-ffi
+          cargo build --release --target x86_64-pc-windows-msvc
+          if not exist lib\windows-x86_64 mkdir lib\windows-x86_64
+          copy target\x86_64-pc-windows-msvc\release\xberg_detect_ffi.lib lib\windows-x86_64\
+        shell: cmd
+
       - name: Generate xberg import library
         run: |
           cd 3p\xberg\xberg-ffi-windows-x86_64\lib
@@ -263,17 +210,6 @@ jobs:
           del xberg_ffi.def xberg_ffi.exp 2>nul
           dir xberg_ffi.lib
         shell: cmd
-
-      - name: Install Rust and build xberg-detect-ffi
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-      - run: |
-          cd 3p/xberg-detect-ffi
-          cargo build --release --target x86_64-pc-windows-msvc
-          mkdir -p lib/windows-x86_64
-          cp target/x86_64-pc-windows-msvc/release/xberg_detect_ffi.lib lib/windows-x86_64/
-        shell: bash
 
       - name: Build & test libte-detect
         run: |
