@@ -22,7 +22,7 @@ func (fakeEval) Evaluate(_ context.Context, _ model.InterceptRequest) (model.Ver
 }
 
 func shmTestConfig(t *testing.T) config.SharedMemoryConfig {
-	dir := t.TempDir()
+	dir := shortTempDir(t)
 	return config.SharedMemoryConfig{
 		ControlSocket: "unix://" + filepath.Join(dir, "ctl.sock"),
 		DataPath:      filepath.Join(dir, "pf-data"),
@@ -162,7 +162,7 @@ func TestSHMDirtyConnNotRecycled(t *testing.T) {
 // TestSHMHandshakeStallTimesOut proves a listener that accepts and never
 // replies does not hang newSHMClient forever.
 func TestSHMHandshakeStallTimesOut(t *testing.T) {
-	dir := t.TempDir()
+	dir := shortTempDir(t)
 	sock := filepath.Join(dir, "stall.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {

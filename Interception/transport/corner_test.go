@@ -346,7 +346,7 @@ func TestReadStrLengthExceedsMax(t *testing.T) {
 
 func rawServer(t *testing.T, handler func(net.Conn)) string {
 	t.Helper()
-	sock := filepath.Join(t.TempDir(), "raw.sock")
+	sock := filepath.Join(shortTempDir(t), "raw.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)
@@ -371,7 +371,7 @@ func TestSHMClientReadAckEOF(t *testing.T) {
 	})
 	cfg := config.SharedMemoryConfig{
 		ControlSocket: url,
-		DataPath:      filepath.Join(t.TempDir(), "pf-data"),
+		DataPath:      filepath.Join(shortTempDir(t), "pf-data"),
 		DataSize:      1 << 20,
 	}
 	if _, err := newSHMClient(cfg); err == nil {
@@ -386,7 +386,7 @@ func TestSHMClientHandshakeRejectedVersionMismatch(t *testing.T) {
 	})
 	cfg := config.SharedMemoryConfig{
 		ControlSocket: url,
-		DataPath:      filepath.Join(t.TempDir(), "pf-data"),
+		DataPath:      filepath.Join(shortTempDir(t), "pf-data"),
 		DataSize:      1 << 20,
 	}
 	if _, err := newSHMClient(cfg); err == nil {
@@ -400,7 +400,7 @@ func TestSHMClientWriteHelloError(t *testing.T) {
 	})
 	cfg := config.SharedMemoryConfig{
 		ControlSocket: url,
-		DataPath:      filepath.Join(t.TempDir(), "pf-data"),
+		DataPath:      filepath.Join(shortTempDir(t), "pf-data"),
 		DataSize:      1 << 20,
 		DialTimeoutMS: 100,
 	}
@@ -410,7 +410,7 @@ func TestSHMClientWriteHelloError(t *testing.T) {
 }
 
 func TestSHMClientEvaluateWriteSubmitError(t *testing.T) {
-	dataPath := filepath.Join(t.TempDir(), "pf-data")
+	dataPath := filepath.Join(shortTempDir(t), "pf-data")
 	connChan := make(chan net.Conn, 1)
 	url := rawServer(t, func(c net.Conn) {
 		readHello(c)
@@ -441,7 +441,7 @@ func TestSHMClientEvaluateWriteSubmitError(t *testing.T) {
 }
 
 func TestSHMClientEvaluateReadVerdictEOF(t *testing.T) {
-	dataPath := filepath.Join(t.TempDir(), "pf-data")
+	dataPath := filepath.Join(shortTempDir(t), "pf-data")
 	url := rawServer(t, func(c net.Conn) {
 		readHello(c)
 		writeAck(c, ackOK, 0, dataPath)
@@ -534,7 +534,7 @@ func TestServeSHMBadControlSocket(t *testing.T) {
 
 func TestServeSHMCreatesMissingParentDirs(t *testing.T) {
 	cfg := shmTestConfig(t)
-	base := t.TempDir()
+	base := shortTempDir(t)
 	cfg.ControlSocket = "unix://" + filepath.Join(base, "sock", "s1.sock")
 	srv, err := serveSHM(cfg, fakeEval{})
 	if err != nil {
