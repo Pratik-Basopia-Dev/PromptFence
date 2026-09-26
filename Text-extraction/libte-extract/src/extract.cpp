@@ -106,7 +106,7 @@ extracted_document::~extracted_document() noexcept {
     if (content_) xberg_free_string(content_);
     // mime_ points into content_ (the full JSON), not a separate alloc.
     // doc_ is the ExtractionResult handle.
-    if (doc_) xberg_extraction_result_free(reinterpret_cast<void*>(doc_));
+    if (doc_) xberg_extraction_result_free(doc_);
 }
 
 extracted_document::extracted_document(extracted_document&& o) noexcept
@@ -121,7 +121,7 @@ extracted_document::extracted_document(extracted_document&& o) noexcept
 extracted_document& extracted_document::operator=(extracted_document&& o) noexcept {
     if (this != &o) {
         if (content_) xberg_free_string(content_);
-        if (doc_) xberg_extraction_result_free(reinterpret_cast<void*>(doc_));
+        if (doc_) xberg_extraction_result_free(doc_);
         doc_          = o.doc_;
         content_      = o.content_;
         content_view_ = o.content_view_;
