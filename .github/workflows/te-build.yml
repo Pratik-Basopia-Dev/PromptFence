@@ -246,16 +246,19 @@ jobs:
           tar xzf xberg-ffi-windows-x86_64.tar.gz
         shell: cmd
 
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
       - name: Generate xberg import library
         run: |
           cd 3p\xberg\xberg-ffi-windows-x86_64\lib
-          :: Extract export names from DLL
           dumpbin /exports xberg_ffi.dll | findstr /r "^ *[0-9]" > exports.tmp
           echo LIBRARY xberg_ffi > xberg_ffi.def
           echo EXPORTS >> xberg_ffi.def
           for /f "tokens=4" %%a in (exports.tmp) do echo   %%a >> xberg_ffi.def
           del exports.tmp
-          :: Generate .lib
           lib /def:xberg_ffi.def /out:xberg_ffi.lib /machine:x64
           del xberg_ffi.def xberg_ffi.exp 2>nul
           dir xberg_ffi.lib
