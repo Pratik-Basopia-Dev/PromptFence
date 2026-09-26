@@ -12,7 +12,8 @@ namespace s2 {
 
 struct shm_config {
     std::string name;
-    std::size_t size = 0;  ///< Bytes; used when S2 creates the region.
+    std::size_t size = 0;   ///< Bytes; used when S2 creates the region.
+    bool        tmpfs = false; ///< If true, verify/mount tmpfs at parent dir on startup.
 };
 
 struct output_config {

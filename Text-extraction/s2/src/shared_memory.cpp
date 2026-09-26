@@ -98,8 +98,11 @@ shared_memory_region::shared_memory_region(shared_memory_region&& o) noexcept
 shared_memory_region&
 shared_memory_region::operator=(shared_memory_region&& o) noexcept {
     if (this != &o) {
-        if (created_)
+        // Unmap before removing — Windows holds the file open while mapped.
+        if (created_) {
+            region_ = bi::mapped_region();  // unmap first
             std::remove(name_.c_str());
+        }
         name_    = std::move(o.name_);
         created_ = o.created_;
         region_  = std::move(o.region_);
@@ -110,6 +113,9 @@ shared_memory_region::operator=(shared_memory_region&& o) noexcept {
 
 shared_memory_region::~shared_memory_region() {
     if (created_) {
+        // Unmap before removing — on Windows, DeleteFile fails while a
+        // handle is open (ERROR_SHARING_VIOLATION).
+        region_ = bi::mapped_region();  // unmap first
         std::remove(name_.c_str());
         TE_LOG_INFO("shm '{}' removed", name_);
     }

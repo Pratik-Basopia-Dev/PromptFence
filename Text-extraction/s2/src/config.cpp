@@ -107,14 +107,16 @@ server_config server_config::load(const std::string& path) {
 
     if (const auto in = root["input"])
         if (const auto shm = in["shared_memory"]) {
-            cfg.input_shm.name = shm["name"].as<std::string>("");
-            cfg.input_shm.size = shm["size"].as<std::size_t>(0);
+            cfg.input_shm.name  = shm["name"].as<std::string>("");
+            cfg.input_shm.size  = shm["size"].as<std::size_t>(0);
+            cfg.input_shm.tmpfs = shm["tmpfs"].as<bool>(false);
         }
 
     if (const auto st = root["status"])
         if (const auto shm = st["shared_memory"]) {
-            cfg.status_shm.name = shm["name"].as<std::string>("");
-            cfg.status_shm.size = shm["size"].as<std::size_t>(0);
+            cfg.status_shm.name  = shm["name"].as<std::string>("");
+            cfg.status_shm.size  = shm["size"].as<std::size_t>(0);
+            cfg.status_shm.tmpfs = shm["tmpfs"].as<bool>(false);
         }
 
     if (const auto out = root["output"]) {
@@ -128,8 +130,9 @@ server_config server_config::load(const std::string& path) {
                 "output.mode must be 'shared_memory' or 'disk', got '" + mode + "'");
         }
         if (const auto shm = out["shared_memory"]) {
-            cfg.output.shm.name = shm["name"].as<std::string>("");
-            cfg.output.shm.size = shm["size"].as<std::size_t>(0);
+            cfg.output.shm.name  = shm["name"].as<std::string>("");
+            cfg.output.shm.size  = shm["size"].as<std::size_t>(0);
+            cfg.output.shm.tmpfs = shm["tmpfs"].as<bool>(false);
         }
         if (const auto disk = out["disk"])
             cfg.output.disk_dir = disk["directory"].as<std::string>("");

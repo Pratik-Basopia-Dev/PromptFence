@@ -2,11 +2,13 @@
 /// @brief Top-level S2 server — wires components and manages lifecycle.
 
 #include "s2/server.h"
+#include "s2/tmpfs.h"
 #include "te/log.h"
 
 #include <chrono>
 #include <csignal>
 #include <exception>
+#include <filesystem>
 #include <thread>
 
 namespace s2 {
@@ -47,11 +49,28 @@ void server::run() {
 
     g_signalled = 0;
 
+    // Ensure tmpfs backing for shm regions if configured.
+    auto ensure_shm_tmpfs = [](const shm_config& cfg) {
+        if (cfg.tmpfs) {
+            auto parent = std::filesystem::path(cfg.name).parent_path().string();
+            if (!parent.empty())
+                ensure_tmpfs(parent, cfg.size * 2);  // 2× shm size headroom
+        }
+    };
+    ensure_shm_tmpfs(cfg_.input_shm);
+    ensure_shm_tmpfs(cfg_.status_shm);
+    if (cfg_.output.mode == output_config::mode_t::shared_memory)
+        ensure_shm_tmpfs(cfg_.output.shm);
+
     // Open the input region, or create it if it doesn't exist yet.
     // In production S0 creates it first; in testing S2 may start first.
     input_shm_ = std::make_unique<shared_memory_region>(
         cfg_.input_shm.name, cfg_.input_shm.size,
         shared_memory_region::open_mode::open_or_create);
+
+    // Guard: region must be large enough to hold the ring header.
+    if (input_shm_->size() < sizeof(ring_header))
+        throw std::runtime_error("input region too small for ring header");
 
     // If we created the region (capacity == 0), initialize the ring header.
     auto* hdr = reinterpret_cast<ring_header*>(input_shm_->base());

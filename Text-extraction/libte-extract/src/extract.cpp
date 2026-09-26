@@ -20,7 +20,7 @@
 
 // Forward-declare only the xberg C FFI functions we use.
 // Follows the official example at crates/xberg-ffi/README.md.
-using XBERGAlefHandle = void*;
+using XBERGAlefHandle = uint64_t;
 extern "C" {
 XBERGAlefHandle xberg_extract_input_from_bytes(const uint8_t* bytes,
                                                uintptr_t bytes_len,
@@ -208,6 +208,14 @@ extract_result extract(std::span<const uint8_t> bytes,
     std::string_view json_sv(json);
     auto content_sv = json_content_field(json_sv);
     auto mime_sv    = json_mime_field(json_sv);
+
+    // If content field was not found or empty, treat as extraction failure.
+    if (content_sv.empty() && mime_sv.empty()) {
+        TE_LOG_WARN("extract: JSON parsing found no content or mime");
+        xberg_free_string(json);
+        xberg_extraction_result_free(result_handle);
+        return {extract_status::extract_failed, {}, 0};
+    }
 
     TE_LOG_DEBUG("extract ok mime={} content_len={}", mime_sv, content_sv.size());
 

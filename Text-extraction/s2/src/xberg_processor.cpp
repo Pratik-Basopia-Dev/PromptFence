@@ -223,7 +223,6 @@ bool parse_first_result(std::string_view j,
 
     bool found_content = false;
     // Collect all non-content key:value pairs as raw JSON fragments.
-    std::string meta_pairs;
 
     while (i < j.size()) {
         skip_ws(j, i);
@@ -300,7 +299,7 @@ xberg_session::~xberg_session() {
 
 extraction_result xberg_session::extract(std::span<const uint8_t> bytes,
                                          std::string_view mime,
-                                         std::string_view filename) noexcept {
+                                         std::string_view filename) {
     extraction_result r;
 
     if (bytes.empty() || mime.empty()) {

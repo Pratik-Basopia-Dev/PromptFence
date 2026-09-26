@@ -50,7 +50,7 @@ struct alignas(64) request_descriptor {
     uint32_t mime_len;       ///< Length of the MIME string (no NUL required).
     uint32_t filename_offset;///< Offset to the filename (0 with len 0 = none).
     uint32_t filename_len;   ///< Length of the filename (no NUL required).
-    uint32_t _pad;           ///< Pad to 64 bytes.
+    uint32_t _pad = 0;       ///< Pad to 64 bytes — zero-init to avoid info leak.
 };
 
 static_assert(sizeof(request_descriptor) == 64,
@@ -84,7 +84,7 @@ struct alignas(64) completion_status {
     int32_t   error_code;    ///< Xberg error code on failure, 0 otherwise.
     uint64_t  output_offset; ///< Offset in the output region (0 in disk mode).
     uint64_t  output_size;   ///< Bytes of extracted UTF-8 text.
-    uint32_t  _pad[8];       ///< Pad to 64 bytes.
+    uint32_t  _pad[8] = {};  ///< Pad to 64 bytes — zero-init to avoid info leak.
 };
 
 static_assert(sizeof(completion_status) == 64,

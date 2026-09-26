@@ -53,7 +53,7 @@ public:
     /// @param filename Optional filename hint, or an empty view.
     [[nodiscard]] extraction_result extract(std::span<const uint8_t> bytes,
                                             std::string_view mime,
-                                            std::string_view filename) noexcept;
+                                            std::string_view filename);
 
 private:
     uint64_t config_ = 0;  ///< XBERGAlefHandle; 0 is Xberg's null sentinel.
@@ -68,9 +68,9 @@ std::string json_unescape(std::string_view raw);
 /// Pull `content`, `mime_type`, and metadata out of element 0 of Xberg's
 /// `results` array.
 ///
-/// `metadata_json` receives a JSON object containing every field from the
-/// result except `content` (mime_type, metadata, extraction_method, tables,
-/// counts, quality_score, extraction_confidence).
+/// `metadata_json` receives the raw `metadata` JSON object from the result
+/// (format info, OCR status, page count, etc.).  Other top-level fields
+/// (tables, counts, quality_score) are not included — only the `metadata` key.
 ///
 /// Only keys at the top level of that element are considered, so neither a
 /// nested `"content"` key nor the characters `"content":"` appearing inside a

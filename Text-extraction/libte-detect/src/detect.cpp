@@ -33,6 +33,13 @@ result detect(std::span<const uint8_t> bytes,
         return {status::ok, mime};
     }
 
+    // n == 0 means 0 bytes written — xberg returned success but empty MIME.
+    // Treat as unknown_format, not ok-with-empty-string.
+    if (n == 0) {
+        TE_LOG_WARN("detect returned 0 bytes (empty MIME) bytes={}", bytes.size());
+        return {status::unknown_format, {}};
+    }
+
     TE_LOG_WARN("detect failed bytes={} code={}", bytes.size(), n);
     return {static_cast<status>(n), {}};
 }

@@ -1,0 +1,45 @@
+## S2 pfextractd — TEST configuration
+
+server:
+  workers: 2                                 # parallel extraction threads
+
+queue:
+  capacity: 256                              # internal buffer before backpressure
+
+limits:
+  max_input_bytes: 67108864                  # 64 MB — reject files larger than this
+
+input:
+  shared_memory:
+    name: /promptfence-tmp/test_input.shm    # mmap'd file — S0 writes, S2 reads
+    size: 67108864                           # 64 MB
+    tmpfs: true                              # verify/mount tmpfs at /promptfence-tmp
+
+status:
+  shared_memory:
+    name: /promptfence-tmp/test_status.shm   # mmap'd file — S2 writes pass/fail, S1 reads
+    size: 262144                             # 256 KB (~4096 records)
+    tmpfs: true
+
+output:
+  mode: disk
+  disk:
+    directory: /promptfence-tmp/output       # extracted .txt + .meta.json files
+
+xberg:
+  use_cache: false                           # MUST be false — never persist decrypted text to disk
+  extraction_timeout_secs: 30                # max seconds per file
+  disable_ocr: false                         # OCR available when needed
+  ocr_strategy:
+    mode: auto                               # xberg decides per-page
+  concurrency:
+    max_threads: 2                           # threads inside one extraction
+  output_format: plain                       # UTF-8 text
+  result_format: unified                     # one result per input
+
+logging:
+  level: debug                               # trace|debug|info|warn|error|critical
+  directory: ""                              # empty = stderr only
+  filename: ""
+  max_file_size: 10485760                    # 10 MB
+  max_backup_files: 3

@@ -7,9 +7,19 @@
 
 set(_ffi_root "${PF_3P_DIR}/xberg-detect-ffi")
 
+# --- Detect architecture ---
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _arch)
+if(_arch MATCHES "^(x86_64|amd64)$")
+    set(_arch_tag "x86_64")
+elseif(_arch MATCHES "^(aarch64|arm64)$")
+    set(_arch_tag "aarch64")
+else()
+    message(FATAL_ERROR "Unsupported architecture for xberg-detect-ffi: ${CMAKE_SYSTEM_PROCESSOR}")
+endif()
+
 # --- Platform archive path ---
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    set(_ffi_lib "${_ffi_root}/lib/linux-x86_64/libxberg_detect_ffi.a")
+    set(_ffi_lib "${_ffi_root}/lib/linux-${_arch_tag}/libxberg_detect_ffi.a")
     set(_ffi_deps pthread dl m)
 
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin")

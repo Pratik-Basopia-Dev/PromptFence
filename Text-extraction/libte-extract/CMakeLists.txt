@@ -29,11 +29,15 @@ endif()
 set(PF_3P_DIR "/opt/PromptFence-3p" CACHE PATH "Third-party dependencies root")
 
 # ---- xberg FFI (prebuilt shared library) ----
-include(cmake/xberg-ffi.cmake)
+if(NOT TARGET xberg_ffi)
+    include(cmake/xberg-ffi.cmake)
+endif()
 
 # ---- libte-log (shared logging) ----
-add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../libte-log"
-                 "${CMAKE_BINARY_DIR}/libte-log" EXCLUDE_FROM_ALL)
+if(NOT TARGET libte_log)
+    add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../libte-log"
+                     "${CMAKE_BINARY_DIR}/libte-log-from-extract" EXCLUDE_FROM_ALL)
+endif()
 
 # ---- libte-extract ----
 add_library(libte_extract STATIC src/extract.cpp)
@@ -55,8 +59,10 @@ if(TE_BUILD_TESTS)
     endif()
 
     set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
-    add_subdirectory("${TE_GTEST_DIR}" "${CMAKE_BINARY_DIR}/googletest"
-                     EXCLUDE_FROM_ALL)
+    if(NOT TARGET gtest)
+        add_subdirectory("${TE_GTEST_DIR}" "${CMAKE_BINARY_DIR}/googletest"
+                         EXCLUDE_FROM_ALL)
+    endif()
 
     add_executable(te_extract_tests test/test_extract.cpp)
     target_link_libraries(te_extract_tests PRIVATE libte_extract xberg_ffi gtest_main)

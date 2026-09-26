@@ -1,67 +1,55 @@
-## S2 pfextractd configuration
-##
-## Every key under `xberg:` is passed through to Xberg's own ExtractionConfig
-## parser, which rejects unknown fields. A typo therefore fails at startup with
-## Xberg naming the offending key, and S2 keeps no duplicate schema of its own.
+## S2 pfextractd — PRODUCTION configuration
 
 server:
-  workers: 4
+  workers: 4                                   # parallel extraction threads
 
 queue:
-  # Backpressure point. Once full, the reader stops draining the input ring,
-  # which is what pushes backpressure back to S0 instead of growing memory.
-  capacity: 4096
+  capacity: 4096                               # internal buffer before backpressure
 
 limits:
-  # Largest input S2 will accept from a descriptor. Must not exceed the input
-  # region size.
-  max_input_bytes: 67108864     # 64 MiB
+  max_input_bytes: 67108864                    # 64 MB — reject files larger than this
 
 input:
   shared_memory:
-    name: /tmp/pf-demo/pf-data  # file path — created by S0; S2 opens existing
-    size: 268435456             # 256 MB
+    name: /promptfence-tmp/pf_input.shm        # mmap'd file — S0 writes, S2 reads
+    size: 268435456                            # 256 MB
+    tmpfs: true                                # verify/mount tmpfs at /promptfence-tmp
 
-# Completion status ring: S2 writes {request_id, status, output span}, S1 reads.
-# Fixed 64-byte records only — extracted text never crosses this channel.
 status:
   shared_memory:
-    name: /tmp/pf_te_status.shm
-    size: 262144                # 4096 slots
+    name: /promptfence-tmp/pf_status.shm       # mmap'd file — S2 writes pass/fail, S1 reads
+    size: 262144                               # 256 KB (~4096 records)
+    tmpfs: true
 
 output:
-  mode: shared_memory           # shared_memory | disk
+  mode: shared_memory
   shared_memory:
-    name: /tmp/pf_te_output.shm
-    size: 1073741824            # 1 GB
+    name: /promptfence-tmp/pf_output.shm       # S3 reads extracted text from here
+    size: 1073741824                           # 1 GB
+    tmpfs: true
   disk:
-    directory: /tmp/pf_te_output
+    directory: /promptfence-tmp/output         # used only when mode=disk
 
 xberg:
-  # use_cache must stay false: Xberg's cache would write decrypted document text
-  # to disk. Omitting it is also safe — S2 forces it off — but an explicit `true`
-  # is rejected at startup.
-  use_cache: false
-  extraction_timeout_secs: 30
-  disable_ocr: false
+  use_cache: false                             # MUST be false — never persist decrypted text to disk
+  extraction_timeout_secs: 30                  # max seconds per file
+  disable_ocr: false                           # OCR available when needed
   ocr_strategy:
-    mode: auto
+    mode: auto                                 # xberg decides per-page
   security_limits:
-    max_archive_size: 524288000
-    max_compression_ratio: 1000
+    max_archive_size: 524288000                # 500 MB
+    max_compression_ratio: 100
     max_files_in_archive: 10000
     max_nesting_depth: 16
-    max_content_size: 104857600
+    max_content_size: 104857600                # 100 MB
   concurrency:
-    # Threads inside one extraction. Left unset, Xberg uses
-    # min(cores, 8) per extraction, which multiplies against `workers`.
-    max_threads: 2
-  output_format: plain
-  result_format: unified
+    max_threads: 2                             # threads inside one extraction (× workers)
+  output_format: plain                         # UTF-8 text
+  result_format: unified                       # one result per input
 
 logging:
-  level: info
-  directory: /var/log/pfextractd   # empty = stderr only
+  level: info                                  # trace|debug|info|warn|error|critical
+  directory: /var/log/pfextractd               # empty = stderr only
   filename: pfextractd.log
-  max_file_size: 10485760          # 10 MB
-  max_backup_files: 5
+  max_file_size: 10485760                      # 10 MB per file
+  max_backup_files: 5                          # rotated files to keep

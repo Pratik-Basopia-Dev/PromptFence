@@ -37,7 +37,7 @@ output_writer::output_writer(const output_config& cfg)
 
 output_writer::write_result output_writer::write(uint64_t request_id,
                                                   std::string_view content,
-                                                  std::string_view metadata) noexcept {
+                                                  std::string_view metadata) {
     if (cfg_.mode == output_config::mode_t::shared_memory)
         return write_shm(request_id, content, metadata);
     return write_disk(request_id, content, metadata);
@@ -47,7 +47,7 @@ output_writer::write_result output_writer::write(uint64_t request_id,
 
 output_writer::write_result output_writer::write_shm(uint64_t request_id,
                                                       std::string_view content,
-                                                      std::string_view /*metadata*/) noexcept {
+                                                      std::string_view /*metadata*/) {
     const uint64_t size = content.size();
     const uint64_t cap  = shm_->size();
 
@@ -72,7 +72,7 @@ output_writer::write_result output_writer::write_shm(uint64_t request_id,
 
 /// Write one file atomically: .part → fwrite → fflush → fclose → rename.
 static bool write_file_atomic(const std::filesystem::path& final_path,
-                               std::string_view data) noexcept {
+                               std::string_view data) {
     auto part_path = final_path;
     part_path += ".part";
 
@@ -102,7 +102,7 @@ static bool write_file_atomic(const std::filesystem::path& final_path,
 
 output_writer::write_result output_writer::write_disk(uint64_t request_id,
                                                        std::string_view content,
-                                                       std::string_view metadata) noexcept {
+                                                       std::string_view metadata) {
     const auto dir = std::filesystem::path(cfg_.disk_dir);
     const auto id  = std::to_string(request_id);
 

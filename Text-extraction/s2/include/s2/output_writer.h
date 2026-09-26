@@ -42,7 +42,7 @@ public:
     /// Never throws: a worker must not lose its thread to a full disk.
     write_result write(uint64_t request_id,
                        std::string_view content,
-                       std::string_view metadata) noexcept;
+                       std::string_view metadata);
 
     /// Bytes reserved in the output region so far (shm mode).
     [[nodiscard]] uint64_t used() const noexcept {
@@ -51,9 +51,9 @@ public:
 
 private:
     write_result write_shm(uint64_t request_id, std::string_view content,
-                           std::string_view metadata) noexcept;
+                           std::string_view metadata);
     write_result write_disk(uint64_t request_id, std::string_view content,
-                            std::string_view metadata) noexcept;
+                            std::string_view metadata);
 
     output_config                         cfg_;
     std::unique_ptr<shared_memory_region> shm_;

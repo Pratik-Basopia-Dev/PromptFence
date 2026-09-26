@@ -79,7 +79,9 @@ void shm_reader::reject(uint64_t request_id, te_status why) noexcept {
     completion_status st{};
     st.request_id = request_id;
     st.status     = why;
-    status_.post(st);
+    if (!status_.post(st))
+        TE_LOG_ERROR("shm_reader: status ring full, rejection for request {} dropped",
+                     request_id);
 }
 
 void shm_reader::run() noexcept {
@@ -99,7 +101,7 @@ void shm_reader::run() noexcept {
             hdr_->read_pos.store(wp, std::memory_order_release);
             continue;
         }
-        if (wp - rp > capacity_) {
+        if (wp - rp >= capacity_) {
             // S1 outran us and wrapped past unread slots; those descriptors are
             // gone. Skip to the oldest slot still present instead of reading
             // entries that have already been overwritten.
@@ -136,9 +138,11 @@ void shm_reader::run() noexcept {
             continue;
         }
 
-        if (desc.mime_len == 0 ||
-            !shm_.in_bounds(desc.mime_offset, desc.mime_len) ||
-            desc.mime_offset < data_floor_) {
+        // MIME fields are optional — S2 detects MIME from the raw bytes.
+        // If present, validate bounds; if absent (0/0), skip validation.
+        if (desc.mime_len != 0 &&
+            (!shm_.in_bounds(desc.mime_offset, desc.mime_len) ||
+             desc.mime_offset < data_floor_)) {
             TE_LOG_WARN("shm_reader: request {} mime out of bounds offset={} len={}",
                         desc.request_id, desc.mime_offset, desc.mime_len);
             reject(desc.request_id, te_status::invalid_descriptor);
