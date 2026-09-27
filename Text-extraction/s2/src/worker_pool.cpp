@@ -6,6 +6,7 @@
 #include "te/detect.h"
 #include "te/log.h"
 
+#include <array>
 #include <exception>
 #include <memory>
 #include <span>

@@ -50,17 +50,27 @@ void server::run() {
     g_signalled = 0;
 
     // Ensure tmpfs backing for shm regions if configured.
-    auto ensure_shm_tmpfs = [](const shm_config& cfg) {
-        if (cfg.tmpfs) {
+    // X3 fix: calculate total size across all regions that share the same parent.
+    {
+        std::size_t total_tmpfs_size = 0;
+        std::string tmpfs_parent;
+        auto collect = [&](const shm_config& cfg) {
+            if (!cfg.tmpfs) return;
             auto parent = std::filesystem::path(cfg.name).parent_path().string();
-            if (!parent.empty())
-                ensure_tmpfs(parent, cfg.size * 2);  // 2× shm size headroom
+            if (parent.empty()) return;
+            if (tmpfs_parent.empty()) tmpfs_parent = parent;
+            total_tmpfs_size += cfg.size;
+        };
+        collect(cfg_.input_shm);
+        collect(cfg_.status_shm);
+        if (cfg_.output.mode == output_config::mode_t::shared_memory)
+            collect(cfg_.output.shm);
+
+        if (!tmpfs_parent.empty() && total_tmpfs_size > 0) {
+            // Add 10% headroom for filesystem metadata.
+            ensure_tmpfs(tmpfs_parent, total_tmpfs_size + total_tmpfs_size / 10);
         }
-    };
-    ensure_shm_tmpfs(cfg_.input_shm);
-    ensure_shm_tmpfs(cfg_.status_shm);
-    if (cfg_.output.mode == output_config::mode_t::shared_memory)
-        ensure_shm_tmpfs(cfg_.output.shm);
+    }
 
     // Open the input region, or create it if it doesn't exist yet.
     // In production S0 creates it first; in testing S2 may start first.

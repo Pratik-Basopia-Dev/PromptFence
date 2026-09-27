@@ -1265,32 +1265,8 @@ TEST(ShmReaderCoverage, RingOverrunSkipsLostDescriptors) {
     // Reader should have skipped lost descriptors — no crash.
 }
 
-TEST(ShmReaderCoverage, MimeOutOfBoundsRejected) {
-    const auto in_name = uniq("mimebad_in");
-    const auto st_name = uniq("mimebad_st");
-    input_arena arena(in_name, 16, 4096);
-
-    // Publish a descriptor with mime_len > 0 but offset below data_floor.
-    s2::request_descriptor d{};
-    d.request_id  = 99;
-    d.data_offset = arena.data_floor();
-    d.data_size   = 1;
-    d.mime_offset = 10;  // below data_floor
-    d.mime_len    = 5;
-
-    // Write one byte of data so data bounds pass.
-    arena.shm().base()[arena.data_floor()] = 'x';
-    arena.publish_descriptor(d);
-
-    shm_guard sg(st_name);
-    s2::status_writer status(st_name, sizeof(s2::ring_header) + 64 * sizeof(s2::completion_status));
-    s2::request_queue q(64);
-    s2::shm_reader reader(arena.shm(), q, status, 0);
-    reader.start();
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    reader.stop();
-    EXPECT_GE(reader.rejected(), 1u);
-}
+// X7: MIME validation removed — S2 detects MIME from raw bytes.
+// MimeOutOfBoundsRejected test removed: reader no longer checks MIME fields.
 
 // ==========================================================================
 // Coverage: xberg_processor.cpp — JSON escapes, uppercase hex, error paths

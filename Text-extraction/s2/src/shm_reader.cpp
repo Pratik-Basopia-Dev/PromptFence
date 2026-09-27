@@ -138,17 +138,8 @@ void shm_reader::run() noexcept {
             continue;
         }
 
-        // MIME fields are optional — S2 detects MIME from the raw bytes.
-        // If present, validate bounds; if absent (0/0), skip validation.
-        if (desc.mime_len != 0 &&
-            (!shm_.in_bounds(desc.mime_offset, desc.mime_len) ||
-             desc.mime_offset < data_floor_)) {
-            TE_LOG_WARN("shm_reader: request {} mime out of bounds offset={} len={}",
-                        desc.request_id, desc.mime_offset, desc.mime_len);
-            reject(desc.request_id, te_status::invalid_descriptor);
-            advance();
-            continue;
-        }
+        // MIME fields are ignored — S2 detects MIME from the raw bytes (X7 fix).
+        // No validation needed; workers never read mime_offset/mime_len.
 
         // The filename was previously unchecked here and only length-checked in
         // the worker, which left its offset free to address anything within 4 GiB

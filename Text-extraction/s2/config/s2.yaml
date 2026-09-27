@@ -18,7 +18,7 @@ input:
 status:
   shared_memory:
     name: /promptfence-tmp/pf_status.shm       # mmap'd file — S2 writes pass/fail, S1 reads
-    size: 262144                               # 256 KB (~4096 records)
+    size: 262656                               # 256 KB + 512B — holds 4101 slots (>= queue + workers)
     tmpfs: true
 
 output:
@@ -38,7 +38,7 @@ xberg:
     mode: auto                                 # xberg decides per-page
   security_limits:
     max_archive_size: 524288000                # 500 MB
-    max_compression_ratio: 100
+    max_compression_ratio: 1000                 # DOCX archives routinely exceed 396:1
     max_files_in_archive: 10000
     max_nesting_depth: 16
     max_content_size: 104857600                # 100 MB
