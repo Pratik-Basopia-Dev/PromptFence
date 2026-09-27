@@ -13,13 +13,13 @@ input:
   shared_memory:
     name: /promptfence-tmp/test_input.shm    # mmap'd file — S0 writes, S2 reads
     size: 67108864                           # 64 MB
-    tmpfs: true                              # verify/mount tmpfs at /promptfence-tmp
+    tmpfs: false                              # verify/mount tmpfs at /promptfence-tmp
 
 status:
   shared_memory:
     name: /promptfence-tmp/test_status.shm   # mmap'd file — S2 writes pass/fail, S1 reads
     size: 262144                             # 256 KB (~4096 records)
-    tmpfs: true
+    tmpfs: false
 
 output:
   mode: disk

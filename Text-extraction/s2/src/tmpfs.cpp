@@ -1,20 +1,17 @@
 /// @file tmpfs.cpp
-/// @brief Cross-platform tmpfs verification and mounting.
+/// @brief Cross-platform tmpfs verification.
 ///
-/// X1 fix: uses mount() syscall directly, not std::system().
-/// X2 fix: no remove_all() on user paths.
-/// X4 fix: macOS checks statfs f_fstypename, not device name.
+/// When tmpfs: true, the daemon VERIFIES the path is RAM-backed at startup.
+/// It does NOT mount — that's the sysadmin's job. If not tmpfs, it logs a
+/// warning and continues (no throw, no block).
 
 #include "s2/tmpfs.h"
 #include "te/log.h"
 
 #include <filesystem>
-#include <stdexcept>
 #include <string>
 
 #if defined(__linux__)
-#include <sys/mount.h>
-#include <sys/stat.h>
 #include <sys/statfs.h>
 #define TMPFS_MAGIC 0x01021994
 #elif defined(__APPLE__)
@@ -34,18 +31,11 @@ bool is_tmpfs(const std::string& path) noexcept {
     return buf.f_type == TMPFS_MAGIC;
 
 #elif defined(__APPLE__)
-    struct statfs buf{};
-    if (::statfs(path.c_str(), &buf) != 0) return false;
-    // Check filesystem type name — RAM disks show as "hfs" or "apfs"
-    // on a devfs device. Also accept "tmpfs" if macOS ever adds it.
-    std::string fstype(buf.f_fstypename);
-    // A RAM disk's f_mntfromname is /dev/diskN (no "ram" substring).
-    // The reliable check: is it mounted from a /dev/disk device AND
-    // is the device a character device (not a real block device)?
-    // Simpler: just check if the mount point matches what we created.
-    // For now, accept any mounted filesystem at the path as "good enough"
-    // if it was created by us (the caller verifies after mount).
-    return false;  // Conservative — always re-verify after mount attempt.
+    // macOS has no tmpfs. A RAM disk shows as HFS+/APFS on /dev/diskN.
+    // No reliable way to distinguish RAM disk from real disk via statfs.
+    // Return false — the warning tells the user to set up a RAM disk.
+    (void)path;
+    return false;
 
 #elif defined(_WIN32)
     if (path.size() >= 2 && path[1] == ':') {
@@ -67,56 +57,28 @@ void ensure_tmpfs(const std::string& path, std::size_t size) {
     std::filesystem::create_directories(path, ec);
 
     if (is_tmpfs(path)) {
-        TE_LOG_INFO("tmpfs: '{}' already on tmpfs", path);
+        TE_LOG_INFO("tmpfs: '{}' verified as RAM-backed", path);
         return;
     }
 
-    TE_LOG_INFO("tmpfs: '{}' not on tmpfs, attempting mount (size={})", path, size);
+    // Not tmpfs — warn but continue. Never throw, never block startup.
+    // Mounting is the sysadmin's responsibility, not the daemon's.
+    (void)size;
 
 #if defined(__linux__)
-    // Use mount() syscall directly — no shell, no command injection (X1 fix).
-    std::filesystem::create_directories(path, ec);
-    if (ec) {
-        throw std::runtime_error(
-            "tmpfs: cannot create directory '" + path + "': " + ec.message() +
-            ". Run as root or: sudo mkdir -p " + path);
-    }
-
-    const std::string opts = "size=" + std::to_string(size) + ",mode=0700";
-    if (::mount("tmpfs", path.c_str(), "tmpfs", 0, opts.c_str()) != 0) {
-        throw std::runtime_error(
-            "tmpfs: mount() failed at '" + path + "': " + std::string(strerror(errno)) +
-            ". Run as root or pre-mount: sudo mount -t tmpfs -o " + opts + " tmpfs " + path);
-    }
-
-    if (!is_tmpfs(path)) {
-        throw std::runtime_error("tmpfs: mounted at '" + path + "' but statfs does not report tmpfs");
-    }
-    TE_LOG_INFO("tmpfs: mounted at '{}' size={}", path, size);
-
+    TE_LOG_WARN("tmpfs: '{}' is NOT on tmpfs. Performance will be degraded. "
+                "To fix: sudo mount -t tmpfs -o size={},mode=0700 tmpfs {}",
+                path, size, path);
 #elif defined(__APPLE__)
-    // Create a RAM disk using direct system calls where possible.
-    // macOS has no mount() for tmpfs — must use hdiutil/diskutil.
-    // This is inherently less safe than Linux's direct mount() syscall.
-    TE_LOG_WARN("tmpfs: macOS RAM disk auto-mount is not supported. "
-                "Pre-create a RAM disk and mount at '{}'. Example:\n"
-                "  SIZE_SECTORS=$(({} / 512))\n"
-                "  DEVICE=$(hdiutil attach -nomount ram://$SIZE_SECTORS)\n"
-                "  diskutil erasevolume HFS+ PFData $DEVICE\n"
-                "  mkdir -p {}\n"
-                "  mount -t hfs $DEVICE {}",
-                path, size, path, path);
-    throw std::runtime_error(
-        "tmpfs: '" + path + "' is not on a RAM disk. See log for mount instructions.");
-
+    TE_LOG_WARN("tmpfs: '{}' is NOT on a RAM disk. Performance will be degraded. "
+                "To fix: hdiutil attach -nomount ram://$(({}/512)) | xargs -I{{}} "
+                "diskutil erasevolume HFS+ PFData {{}} && mount -t hfs /dev/diskN {}",
+                path, size, path);
 #elif defined(_WIN32)
-    TE_LOG_WARN("tmpfs: Windows RAM disk not available natively. "
-                "'{}' will use regular disk. For RAM-speed, install imdisk-toolkit "
-                "and create a RAM disk at the drive letter.", path);
-    // Don't throw — continue on regular disk with a warning.
-
+    TE_LOG_WARN("tmpfs: '{}' is NOT on a RAM disk. Performance will be degraded. "
+                "To fix: install imdisk-toolkit and create a RAM disk.", path);
 #else
-    throw std::runtime_error("tmpfs: unsupported platform");
+    TE_LOG_WARN("tmpfs: '{}' is not verified as RAM-backed", path);
 #endif
 }
 
