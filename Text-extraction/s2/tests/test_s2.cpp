@@ -856,6 +856,10 @@ TEST(OutputWriter, CommitContentAtomicNoPartFileRemains) {
 }
 
 TEST(OutputWriter, OpenContentFailsOnReadOnlyDir) {
+#if defined(__linux__)
+    if (::geteuid() == 0)
+        GTEST_SKIP() << "Root ignores file permissions — skip";
+#endif
     auto dir = std::filesystem::path(test_root()) / uniq("ro_open");
     std::filesystem::create_directories(dir);
     std::filesystem::permissions(dir, std::filesystem::perms::owner_read |
@@ -865,7 +869,6 @@ TEST(OutputWriter, OpenContentFailsOnReadOnlyDir) {
     std::FILE* f = w.open_content(111);
     EXPECT_EQ(f, nullptr);
 
-    // Restore permissions for cleanup.
     std::filesystem::permissions(dir, std::filesystem::perms::all);
     std::filesystem::remove_all(dir);
 }
@@ -1840,15 +1843,17 @@ TEST(XbergCoverage, SessionBuildsSuccessfully) {
 // ==========================================================================
 
 TEST(OutputCoverage, DiskWriteToReadOnlyDirFails) {
+#if defined(__linux__)
+    if (::geteuid() == 0)
+        GTEST_SKIP() << "Root ignores file permissions — skip";
+#endif
     auto dir = std::filesystem::path(test_root()) / uniq("ro_out");
     std::filesystem::create_directories(dir);
-    // Make dir read-only so writes fail.
     std::filesystem::permissions(dir, std::filesystem::perms::owner_read |
                                       std::filesystem::perms::owner_exec);
     s2::output_writer w(s2::output_config{dir.string()});
     auto r = w.write(1, "hello", "{}");
     EXPECT_FALSE(r.ok());
-    // Restore permissions for cleanup.
     std::filesystem::permissions(dir, std::filesystem::perms::all);
     std::filesystem::remove_all(dir);
 }
@@ -3345,7 +3350,8 @@ TEST(Tmpfs, MountTmpfsConcurrentCallsAreSafe) {
     // At least one should succeed; the rest should see is_tmpfs=true and return.
     EXPECT_GE(successes.load(), 1);
     s2::unmount_tmpfs(p);
-    std::filesystem::remove_all(p);
+    std::error_code ec;
+    std::filesystem::remove_all(p, ec);  // may fail if still busy; ignore
 }
 
 TEST(Tmpfs, MountTmpfsWriteReadVerify) {
