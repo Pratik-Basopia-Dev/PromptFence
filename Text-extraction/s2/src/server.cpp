@@ -7,9 +7,15 @@
 
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <thread>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 namespace s2 {
 namespace {
@@ -45,31 +51,33 @@ server::~server() {
 void server::run() {
     TE_LOG_INFO("S2 server starting: workers={} input={} status={} output={}",
                 cfg_.workers, cfg_.input_shm.name, cfg_.status_shm.name,
-                cfg_.output.mode == output_config::mode_t::shared_memory ? "shm" : "disk");
+                cfg_.output.disk_dir);
 
     g_signalled = 0;
 
-    // Ensure tmpfs backing for shm regions if configured.
-    // X3 fix: calculate total size across all regions that share the same parent.
-    {
-        std::size_t total_tmpfs_size = 0;
-        std::string tmpfs_parent;
-        auto collect = [&](const shm_config& cfg) {
-            if (!cfg.tmpfs) return;
-            auto parent = std::filesystem::path(cfg.name).parent_path().string();
-            if (parent.empty()) return;
-            if (tmpfs_parent.empty()) tmpfs_parent = parent;
-            total_tmpfs_size += cfg.size;
-        };
-        collect(cfg_.input_shm);
-        collect(cfg_.status_shm);
-        if (cfg_.output.mode == output_config::mode_t::shared_memory)
-            collect(cfg_.output.shm);
-
-        if (!tmpfs_parent.empty() && total_tmpfs_size > 0) {
-            // Add 10% headroom for filesystem metadata.
-            ensure_tmpfs(tmpfs_parent, total_tmpfs_size + total_tmpfs_size / 10);
+    // ---- tmpfs: RAM-backed storage for shm regions + xberg temp I/O ----
+    // Both path and size are required when enabled (validated in config.cpp).
+    if (cfg_.tmpfs.enabled) {
+        if (cfg_.tmpfs.auto_mount) {
+            tmpfs_path_ = mount_tmpfs(cfg_.tmpfs.path, cfg_.tmpfs.size);
+            TE_LOG_INFO("tmpfs: mounted at '{}' size={}", tmpfs_path_, cfg_.tmpfs.size);
+        } else {
+            ensure_tmpfs(cfg_.tmpfs.path, cfg_.tmpfs.size);
         }
+    }
+
+    // Redirect xberg's internal temp I/O (OCR scratch, disk spill for docs
+    // > 50 MB) to the tmpfs mount.  Xberg reads TMPDIR (Unix) / TEMP (Windows).
+    if (!cfg_.tmpfs.xberg_temp_dir.empty()) {
+        std::error_code tec;
+        std::filesystem::create_directories(cfg_.tmpfs.xberg_temp_dir, tec);
+#ifdef _WIN32
+        SetEnvironmentVariableA("TEMP", cfg_.tmpfs.xberg_temp_dir.c_str());
+        SetEnvironmentVariableA("TMP",  cfg_.tmpfs.xberg_temp_dir.c_str());
+#else
+        ::setenv("TMPDIR", cfg_.tmpfs.xberg_temp_dir.c_str(), 1);
+#endif
+        TE_LOG_INFO("xberg temp dir overridden to '{}'", cfg_.tmpfs.xberg_temp_dir);
     }
 
     // Open the input region, or create it if it doesn't exist yet.
@@ -141,6 +149,12 @@ void server::shutdown() noexcept {
     writer_.reset();
     status_.reset();
     input_shm_.reset();
+
+    // Unmount RAM-backed storage last — after all mappings are released.
+    if (!tmpfs_path_.empty()) {
+        unmount_tmpfs(tmpfs_path_);
+        tmpfs_path_.clear();
+    }
 }
 
 }  // namespace s2

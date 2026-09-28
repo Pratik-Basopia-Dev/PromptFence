@@ -1,9 +1,9 @@
 /// @file output_writer.cpp
-/// @brief Writes extraction output to shared memory or disk.
+/// @brief Writes extraction output to disk (tmpfs for RAM speed).
 ///
 /// Two files per request:
 ///   <request_id>.txt        — extracted UTF-8 text (content only)
-///   <request_id>.meta.json  — metadata JSON (everything except content)
+///   <request_id>.meta.json  — metadata JSON
 
 #include "s2/output_writer.h"
 #include "te/log.h"
@@ -18,59 +18,31 @@
 namespace s2 {
 
 output_writer::output_writer(const output_config& cfg)
-    : cfg_(cfg) {
-    if (cfg_.mode == output_config::mode_t::shared_memory) {
-        shm_ = std::make_unique<shared_memory_region>(
-            cfg_.shm.name, cfg_.shm.size,
-            shared_memory_region::open_mode::open_or_create);
-        TE_LOG_INFO("output_writer: shm mode name={} size={}",
-                    cfg_.shm.name, shm_->size());
-    } else {
-        std::error_code ec;
-        std::filesystem::create_directories(cfg_.disk_dir, ec);
-        if (ec && !std::filesystem::is_directory(cfg_.disk_dir))
-            throw std::runtime_error("cannot create output directory '" +
-                                     cfg_.disk_dir + "': " + ec.message());
-        TE_LOG_INFO("output_writer: disk mode dir={}", cfg_.disk_dir);
-    }
+    : dir_(cfg.disk_dir) {
+    if (dir_.empty())
+        throw std::runtime_error("output.directory is required");
+    std::error_code ec;
+    std::filesystem::create_directories(dir_, ec);
+    if (ec && !std::filesystem::is_directory(dir_))
+        throw std::runtime_error("cannot create output directory '" +
+                                 dir_ + "': " + ec.message());
+    TE_LOG_INFO("output_writer: dir={}", dir_);
 }
 
-output_writer::write_result output_writer::write(uint64_t request_id,
-                                                  std::string_view content,
-                                                  std::string_view metadata) {
-    if (cfg_.mode == output_config::mode_t::shared_memory)
-        return write_shm(request_id, content, metadata);
-    return write_disk(request_id, content, metadata);
+std::filesystem::path output_writer::content_path(uint64_t id) const {
+    return std::filesystem::path(dir_) / (std::to_string(id) + ".txt");
 }
 
-// -- Shared-memory mode: content only (metadata is small, goes to status) ----
-
-output_writer::write_result output_writer::write_shm(uint64_t request_id,
-                                                      std::string_view content,
-                                                      std::string_view /*metadata*/) {
-    const uint64_t size = content.size();
-    const uint64_t cap  = shm_->size();
-
-    uint64_t offset = used_.load(std::memory_order_relaxed);
-    for (;;) {
-        if (size > cap - offset) {
-            TE_LOG_ERROR("output_writer: region full, request {} needs {} of {} free",
-                         request_id, size, cap - offset);
-            return {0, 0, te_status::output_failed};
-        }
-        if (used_.compare_exchange_weak(offset, offset + size,
-                                        std::memory_order_relaxed,
-                                        std::memory_order_relaxed))
-            break;
-    }
-
-    std::memcpy(shm_->base() + offset, content.data(), size);
-    return {offset, size, te_status::passed};
+std::filesystem::path output_writer::content_part_path(uint64_t id) const {
+    return std::filesystem::path(dir_) / (std::to_string(id) + ".txt.part");
 }
 
-// -- Disk mode: two files per request ----------------------------------------
+std::filesystem::path output_writer::meta_path(uint64_t id) const {
+    return std::filesystem::path(dir_) / (std::to_string(id) + ".meta.json");
+}
 
-/// Write one file atomically: .part → fwrite → fflush → fclose → rename.
+// -- Atomic file write: .part → fwrite → fflush → fclose → rename -----------
+
 static bool write_file_atomic(const std::filesystem::path& final_path,
                                std::string_view data) {
     auto part_path = final_path;
@@ -100,33 +72,70 @@ static bool write_file_atomic(const std::filesystem::path& final_path,
     return true;
 }
 
-output_writer::write_result output_writer::write_disk(uint64_t request_id,
-                                                       std::string_view content,
-                                                       std::string_view metadata) {
-    const auto dir = std::filesystem::path(cfg_.disk_dir);
-    const auto id  = std::to_string(request_id);
+// -- write(): pre-unescaped content (non-streaming path) ---------------------
 
-    // 1. Write content file.
-    const auto content_path = dir / (id + ".txt");
-    if (!write_file_atomic(content_path, content)) {
-        TE_LOG_ERROR("output_writer: content write failed for request {} ({})",
-                     request_id, std::strerror(errno));
-        return {0, 0, te_status::output_failed};
+output_writer::write_result output_writer::write(uint64_t request_id,
+                                                  std::string_view content,
+                                                  std::string_view metadata) {
+    if (!write_file_atomic(content_path(request_id), content)) {
+        TE_LOG_ERROR("output_writer: content write failed for request {}",
+                     request_id);
+        return {0, te_status::output_failed};
     }
 
-    // 2. Write metadata file.
-    const auto meta_path = dir / (id + ".meta.json");
-    if (!write_file_atomic(meta_path, metadata)) {
-        TE_LOG_ERROR("output_writer: metadata write failed for request {} ({})",
-                     request_id, std::strerror(errno));
-        // Content was written; metadata failed — report as failed so S1 knows
-        // the result is incomplete.
-        return {0, 0, te_status::output_failed};
+    if (!write_file_atomic(meta_path(request_id), metadata)) {
+        TE_LOG_ERROR("output_writer: metadata write failed for request {}",
+                     request_id);
+        return {0, te_status::output_failed};
     }
 
-    TE_LOG_DEBUG("output_writer: disk write request={} content={} meta={}",
-                 request_id, content.size(), metadata.size());
-    return {0, content.size(), te_status::passed};
+    return {content.size(), te_status::passed};
+}
+
+// -- Streaming path: open → caller writes via FILE* → commit -----------------
+
+std::FILE* output_writer::open_content(uint64_t request_id) {
+    return std::fopen(content_part_path(request_id).string().c_str(), "wb");
+}
+
+output_writer::write_result output_writer::commit_content(
+    uint64_t request_id,
+    std::FILE* content_file,
+    uint64_t content_size,
+    std::string_view metadata) {
+
+    bool ok = std::fflush(content_file) == 0;
+    if (std::fclose(content_file) != 0) ok = false;
+
+    if (!ok) {
+        std::error_code ec;
+        std::filesystem::remove(content_part_path(request_id), ec);
+        TE_LOG_ERROR("output_writer: content flush/close failed for request {}",
+                     request_id);
+        return {0, te_status::output_failed};
+    }
+
+    // Atomic publish: .part → final
+    std::error_code ec;
+    std::filesystem::rename(content_part_path(request_id),
+                            content_path(request_id), ec);
+    if (ec) {
+        std::filesystem::remove(content_part_path(request_id), ec);
+        TE_LOG_ERROR("output_writer: content rename failed for request {}",
+                     request_id);
+        return {0, te_status::output_failed};
+    }
+
+    // Write metadata.
+    if (!write_file_atomic(meta_path(request_id), metadata)) {
+        TE_LOG_ERROR("output_writer: metadata write failed for request {}",
+                     request_id);
+        return {0, te_status::output_failed};
+    }
+
+    TE_LOG_DEBUG("output_writer: request={} content={} meta={}",
+                 request_id, content_size, metadata.size());
+    return {content_size, te_status::passed};
 }
 
 }  // namespace s2

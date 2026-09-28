@@ -9,27 +9,51 @@ queue:
 limits:
   max_input_bytes: 67108864                    # 64 MB — reject files larger than this
 
+## ---- RAM-backed storage (tmpfs) ----
+## One block controls all RAM-backed I/O for both S2's shared memory regions
+## and xberg's internal temp files (OCR scratch images, disk spill > 50 MB).
+##
+## Platform mechanisms (all zero third-party deps):
+##   Linux:   mount(2) tmpfs                  — needs CAP_SYS_ADMIN
+##   macOS:   hdiutil RAM disk + HFS+ format  — no root needed
+##   Windows: page-file-backed VHD            — no admin needed
+##
+## All three are RAM-resident, swappable under memory pressure — identical
+## performance semantics.
+tmpfs:
+  enabled: true                                # verify path is RAM-backed at startup (warn if not)
+  auto_mount: true                             # mount RAM-backed filesystem if not already tmpfs
+  path: /promptfence-tmp                       # mount point — all shm files go under here
+  size: 419430400                               # 400 MB — must fit shm regions + output files + xberg temp
+                                               # = input(256M) + status(256K) + output_files + xberg(64M) + 10%
+  xberg_temp_dir: /promptfence-tmp/xberg-tmp   # redirect xberg's TMPDIR/TEMP to tmpfs
+                                               # covers: OCR scratch, disk spill for docs > 50 MB
+                                               # empty = use system default (/tmp or %TEMP%)
+
+## ---- Shared memory regions ----
+## All region files live under tmpfs.path when tmpfs is enabled.
+
 input:
   shared_memory:
     name: /promptfence-tmp/pf_input.shm        # mmap'd file — S0 writes, S2 reads
     size: 268435456                            # 256 MB
-    tmpfs: true                                # verify/mount tmpfs at /promptfence-tmp
 
 status:
   shared_memory:
     name: /promptfence-tmp/pf_status.shm       # mmap'd file — S2 writes pass/fail, S1 reads
     size: 262656                               # 256 KB + 512B — holds 4101 slots (>= queue + workers)
-    tmpfs: true
 
+## ---- Output directory ----
+## Extracted text files land here: <request_id>.txt + <request_id>.meta.json.
+## On tmpfs this is RAM-speed — no shm output mode needed.
+## Content is streamed directly from xberg's JSON buffer to the file
+## (zero intermediate std::string copy).
 output:
-  mode: shared_memory
-  shared_memory:
-    name: /promptfence-tmp/pf_output.shm       # S3 reads extracted text from here
-    size: 1073741824                           # 1 GB
-    tmpfs: true
-  disk:
-    directory: /promptfence-tmp/output         # used only when mode=disk
+  directory: /promptfence-tmp/output           # on tmpfs = RAM-speed writes
 
+## ---- Xberg extraction config ----
+## Passed verbatim as JSON to xberg_extraction_config_from_json.
+## Xberg rejects unknown fields — a typo here fails at startup.
 xberg:
   use_cache: false                             # MUST be false — never persist decrypted text to disk
   extraction_timeout_secs: 30                  # max seconds per file
@@ -38,10 +62,13 @@ xberg:
     mode: auto                                 # xberg decides per-page
   security_limits:
     max_archive_size: 524288000                # 500 MB
-    max_compression_ratio: 1000                 # DOCX archives routinely exceed 396:1
+    max_compression_ratio: 1000                # DOCX archives routinely exceed 396:1
     max_files_in_archive: 10000
     max_nesting_depth: 16
     max_content_size: 104857600                # 100 MB
+  ## NOTE: disk_processing_threshold_bytes (default 50 MB) is in xberg's
+  ## HeuristicsConfig, not ExtractionConfig — cannot be set here.
+  ## On tmpfs this doesn't matter: both paths (heap vs temp file) are RAM-speed.
   concurrency:
     max_threads: 2                             # threads inside one extraction (× workers)
   output_format: plain                         # UTF-8 text

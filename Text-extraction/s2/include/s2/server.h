@@ -36,6 +36,7 @@ private:
 
     server_config cfg_;
     request_queue queue_;
+    std::string   tmpfs_path_;  ///< Non-empty if we mounted tmpfs (for cleanup).
 
     // Declared in dependency order: the members below hold references to the
     // ones above, and destruction runs in reverse, so the threads are joined

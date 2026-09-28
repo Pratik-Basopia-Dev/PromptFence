@@ -1,45 +1,63 @@
 ## S2 pfextractd — TEST configuration
+##
+## Production-like config with smaller region sizes for local dev and CI.
+## tmpfs enabled so tests exercise the same code paths as production.
 
 server:
-  workers: 2                                 # parallel extraction threads
+  workers: 4                                 # fewer threads — enough for test concurrency
 
 queue:
-  capacity: 256                              # internal buffer before backpressure
+  capacity: 256                              # smaller than production (4096)
 
 limits:
-  max_input_bytes: 67108864                  # 64 MB — reject files larger than this
+  max_input_bytes: 67108864                  # 64 MB — same as production
 
+## ---- RAM-backed storage (tmpfs) ----
+## Enabled so tests exercise the same mount/verify/env-var code paths
+## that run in production.  Sizes are smaller to fit CI runners.
+tmpfs:
+  enabled: true                              # verify path is RAM-backed at startup
+  auto_mount: true                           # mount RAM-backed fs if not already tmpfs
+  path: /promptfence-test-tmp                # mount point — separate from production
+  size: 314572800                             # 300 MB (>= input 64 + status 0.25 + output 128 + xberg 64 + 10%)
+  xberg_temp_dir: /promptfence-test-tmp/xberg-tmp  # redirect xberg temp I/O to tmpfs
+
+## ---- Shared memory regions ----
+## All region files live under tmpfs.path.
 input:
   shared_memory:
-    name: /promptfence-tmp/test_input.shm    # mmap'd file — S0 writes, S2 reads
-    size: 67108864                           # 64 MB
-    tmpfs: false                              # verify/mount tmpfs at /promptfence-tmp
+    name: /promptfence-test-tmp/pf_input.shm   # mmap'd file — S0 writes, S2 reads
+    size: 67108864                              # 64 MB
 
 status:
   shared_memory:
-    name: /promptfence-tmp/test_status.shm   # mmap'd file — S2 writes pass/fail, S1 reads
-    size: 262144                             # 256 KB (~4096 records)
-    tmpfs: false
+    name: /promptfence-test-tmp/pf_status.shm  # mmap'd file — S2 writes pass/fail, S1 reads
+    size: 262656                                # 256 KB + 512B — holds 4101 slots
 
 output:
-  mode: disk
-  disk:
-    directory: /promptfence-tmp/output       # extracted .txt + .meta.json files
+  directory: /promptfence-test-tmp/output        # extracted .txt + .meta.json files
 
+## ---- Xberg extraction config ----
 xberg:
-  use_cache: false                           # MUST be false — never persist decrypted text to disk
+  use_cache: false                           # MUST be false — never persist decrypted text
   extraction_timeout_secs: 30                # max seconds per file
   disable_ocr: false                         # OCR available when needed
   ocr_strategy:
     mode: auto                               # xberg decides per-page
+  security_limits:
+    max_archive_size: 524288000              # 500 MB
+    max_compression_ratio: 1000              # DOCX archives routinely exceed 396:1
+    max_files_in_archive: 10000
+    max_nesting_depth: 16
+    max_content_size: 104857600              # 100 MB
   concurrency:
-    max_threads: 2                           # threads inside one extraction
+    max_threads: 4                           # threads inside one extraction
   output_format: plain                       # UTF-8 text
   result_format: unified                     # one result per input
 
 logging:
-  level: debug                               # trace|debug|info|warn|error|critical
+  level: debug                               # verbose for test debugging
   directory: ""                              # empty = stderr only
   filename: ""
-  max_file_size: 10485760                    # 10 MB
+  max_file_size: 124857600                    # 128 MB
   max_backup_files: 3

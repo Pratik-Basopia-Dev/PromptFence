@@ -12,15 +12,40 @@ namespace s2 {
 
 struct shm_config {
     std::string name;
-    std::size_t size = 0;   ///< Bytes; used when S2 creates the region.
-    bool        tmpfs = false; ///< If true, verify/mount tmpfs at parent dir on startup.
+    std::size_t size = 0;     ///< Bytes; used when S2 creates the region.
+};
+
+/// Central tmpfs configuration — one block controls all RAM-backed storage.
+///
+/// When enabled, S2 mounts a single RAM-backed filesystem that hosts both
+/// the shared-memory region files AND xberg's internal temp I/O (OCR
+/// scratch images, disk spill for documents > 50 MB).
+///
+/// Platform mechanisms:
+///   Linux:   mount(2) tmpfs      — needs CAP_SYS_ADMIN
+///   macOS:   hdiutil RAM disk    — no root needed
+///   Windows: page-file VHD       — no admin needed
+struct tmpfs_config {
+    bool enabled = false;      ///< Verify + warn if path is not on tmpfs.
+    bool auto_mount = false;   ///< Mount a RAM-backed filesystem if not already tmpfs.
+
+    /// Mount point for the RAM-backed filesystem.  Required when enabled.
+    /// All shm region files should have their parent directory under this path.
+    std::string path;
+
+    /// Total size of the tmpfs mount in bytes.  Must be > 0 when enabled.
+    /// Must be large enough to hold all shm region files + xberg temp headroom.
+    std::size_t size = 0;
+
+    /// Subdirectory under the tmpfs mount for xberg's internal temp I/O.
+    /// S2 sets TMPDIR (Unix) / TEMP (Windows) to this path before starting
+    /// workers.  Empty = no override (xberg uses system default /tmp or %TEMP%).
+    std::string xberg_temp_dir;
 };
 
 struct output_config {
-    enum class mode_t { shared_memory, disk };
-    mode_t       mode = mode_t::shared_memory;
-    shm_config   shm;
-    std::string  disk_dir;
+    /// Output directory for extracted text files.  On tmpfs this is RAM-speed.
+    std::string disk_dir;
 };
 
 struct queue_config {
@@ -58,6 +83,7 @@ struct server_config {
     output_config output;
     queue_config  queue;
     limits_config limits;
+    tmpfs_config  tmpfs;       ///< Central RAM-backed storage configuration.
     xberg_config  xberg;
     log_config    logging;
 

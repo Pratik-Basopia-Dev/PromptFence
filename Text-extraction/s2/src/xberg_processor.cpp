@@ -274,6 +274,148 @@ bool parse_first_result(std::string_view j,
     return found_content;
 }
 
+unescape_file_result json_unescape_to_file(std::string_view raw, std::FILE* out) {
+    constexpr std::size_t kBufSize = 4096;
+    char buf[kBufSize];
+    std::size_t buf_pos = 0;
+    std::size_t total = 0;
+    bool error = false;
+
+    auto flush = [&] {
+        if (buf_pos > 0 && !error) {
+            if (std::fwrite(buf, 1, buf_pos, out) != buf_pos)
+                error = true;
+            total += buf_pos;
+            buf_pos = 0;
+        }
+    };
+    auto emit = [&](char c) {
+        if (error) return;
+        buf[buf_pos++] = c;
+        if (buf_pos == kBufSize) flush();
+    };
+    auto emit_utf8 = [&](uint32_t cp) {
+        if (cp <= 0x7F) {
+            emit(static_cast<char>(cp));
+        } else if (cp <= 0x7FF) {
+            emit(static_cast<char>(0xC0 | (cp >> 6)));
+            emit(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp <= 0xFFFF) {
+            emit(static_cast<char>(0xE0 | (cp >> 12)));
+            emit(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            emit(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            emit(static_cast<char>(0xF0 | (cp >> 18)));
+            emit(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            emit(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            emit(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    };
+
+    for (std::size_t i = 0; i < raw.size();) {
+        const char c = raw[i];
+        if (c != '\\') { emit(c); ++i; continue; }
+        if (i + 1 >= raw.size()) break;
+        const char e = raw[i + 1];
+        i += 2;
+        switch (e) {
+            case '"':  emit('"');  break;
+            case '\\': emit('\\'); break;
+            case '/':  emit('/');  break;
+            case 'b':  emit('\b'); break;
+            case 'f':  emit('\f'); break;
+            case 'n':  emit('\n'); break;
+            case 'r':  emit('\r'); break;
+            case 't':  emit('\t'); break;
+            case 'u': {
+                uint32_t cp = 0;
+                if (!hex4(raw, i, cp)) break;
+                i += 4;
+                if (cp >= 0xD800 && cp <= 0xDBFF &&
+                    i + 6 <= raw.size() && raw[i] == '\\' && raw[i + 1] == 'u') {
+                    uint32_t lo = 0;
+                    if (hex4(raw, i + 2, lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        i += 6;
+                    }
+                }
+                if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
+                emit_utf8(cp);
+                break;
+            }
+            default: emit(e); break;
+        }
+    }
+    flush();
+    return {total, error};
+}
+
+bool parse_first_result_to_file(std::string_view j,
+                                std::FILE* content_out,
+                                std::size_t& content_size,
+                                bool& partial,
+                                std::string& mime_type,
+                                std::string& metadata_json) {
+    std::size_t i = 0;
+    partial = false;
+    skip_ws(j, i);
+    if (i >= j.size() || j[i] != '[') return false;
+    ++i;
+    skip_ws(j, i);
+    if (i >= j.size() || j[i] != '{') return false;
+    ++i;
+
+    bool found_content = false;
+    content_size = 0;
+
+    while (i < j.size()) {
+        skip_ws(j, i);
+        if (i < j.size() && j[i] == '}') break;
+        if (i < j.size() && j[i] == ',') { ++i; continue; }
+
+        std::size_t kb = 0, ke = 0;
+        if (!scan_string(j, i, kb, ke)) return false;
+        const std::string_view key = j.substr(kb, ke - kb);
+
+        skip_ws(j, i);
+        if (i >= j.size() || j[i] != ':') return false;
+        ++i;
+        skip_ws(j, i);
+
+        if (key == "content") {
+            if (i < j.size() && j[i] == '"') {
+                std::size_t vb = 0, ve = 0;
+                if (!scan_string(j, i, vb, ve)) return false;
+                const auto uf = json_unescape_to_file(j.substr(vb, ve - vb), content_out);
+                content_size = uf.bytes_written;
+                partial = uf.partial;
+                found_content = true;
+            } else {
+                if (!skip_value(j, i)) return false;
+                found_content = true;
+            }
+            continue;
+        }
+
+        if (key == "mime_type" && i < j.size() && j[i] == '"') {
+            std::size_t vb = 0, ve = 0;
+            if (!scan_string(j, i, vb, ve)) return false;
+            mime_type = json_unescape(j.substr(vb, ve - vb));
+            continue;
+        }
+
+        if (key == "metadata") {
+            const std::size_t val_start = i;
+            if (!skip_value(j, i)) return false;
+            metadata_json.assign(j.data() + val_start, i - val_start);
+            continue;
+        }
+
+        if (!skip_value(j, i)) return false;
+    }
+    return found_content;
+}
+
 }  // namespace detail
 
 xberg_session::xberg_session(const std::string& config_json) {
@@ -363,6 +505,79 @@ extraction_result xberg_session::extract(std::span<const uint8_t> bytes,
         r.status = te_status::extract_failed;
         return r;
     }
+    r.content_size = r.content.size();
+    r.status = te_status::passed;
+    return r;
+}
+
+extraction_result xberg_session::extract_to_file(std::span<const uint8_t> bytes,
+                                                  std::string_view mime,
+                                                  std::string_view filename,
+                                                  std::FILE* content_out) {
+    extraction_result r;
+
+    if (bytes.empty() || mime.empty() || content_out == nullptr) {
+        r.status = te_status::invalid_descriptor;
+        return r;
+    }
+
+    char mime_buf[256];
+    if (mime.size() >= sizeof mime_buf) {
+        r.status = te_status::invalid_descriptor;
+        return r;
+    }
+    std::memcpy(mime_buf, mime.data(), mime.size());
+    mime_buf[mime.size()] = '\0';
+
+    char name_buf[1024];
+    const char* name_ptr = nullptr;
+    if (!filename.empty() && filename.size() < sizeof name_buf) {
+        std::memcpy(name_buf, filename.data(), filename.size());
+        name_buf[filename.size()] = '\0';
+        name_ptr = name_buf;
+    }
+
+    const XBERGAlefHandle input = xberg_extract_input_from_bytes(
+        bytes.data(), bytes.size(), mime_buf, name_ptr);
+    if (input == 0) {
+        r.error_code = last_error();
+        r.status     = status_for(r.error_code);
+        return r;
+    }
+
+    const XBERGAlefHandle result = xberg_extract(input, config_);
+    if (result == 0) {
+        r.error_code = last_error();
+        xberg_extract_input_free(input);
+        r.status = status_for(r.error_code);
+        return r;
+    }
+    xberg_extract_input_free(input);
+
+    char* results = xberg_extraction_result_results(result);
+    if (results == nullptr) {
+        r.error_code = last_error();
+        xberg_extraction_result_free(result);
+        r.status = status_for(r.error_code);
+        return r;
+    }
+
+    // Stream content directly to the file — no intermediate std::string.
+    std::string mime_out;
+    std::size_t content_size = 0;
+    bool write_partial = false;
+    const bool parsed = detail::parse_first_result_to_file(
+        results, content_out, content_size, write_partial, mime_out, r.metadata);
+
+    xberg_free_string(results);
+    xberg_extraction_result_free(result);
+
+    if (!parsed) {
+        r.status = te_status::extract_failed;
+        return r;
+    }
+    r.partial = write_partial;
+    r.content_size = content_size;
     r.status = te_status::passed;
     return r;
 }

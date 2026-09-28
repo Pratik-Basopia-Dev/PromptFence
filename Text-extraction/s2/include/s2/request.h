@@ -26,6 +26,10 @@ static_assert(std::atomic<uint64_t>::is_always_lock_free,
 /// the slot is `pos % capacity`, and the difference between the two counters is
 /// the queue depth.  Each counter sits on its own cache line so the producer
 /// and the consumer never contend on the same line.
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
 struct alignas(64) ring_header {
     std::atomic<uint64_t> write_pos;  ///< Next slot the producer will write.
     uint8_t _pad1[56];
@@ -36,11 +40,18 @@ struct alignas(64) ring_header {
 };
 
 static_assert(sizeof(ring_header) == 192, "ring_header must be three cache lines");
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 /// Descriptor written by S1 into the input ring.
 ///
 /// Every offset and length in here is attacker-influenced as far as S2 is
 /// concerned and must be range-checked against the mapped region before use.
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)  // structure was padded due to alignment specifier
+#endif
 struct alignas(64) request_descriptor {
     uint64_t request_id;     ///< Unique monotonic ID assigned by S1.
     uint64_t data_offset;    ///< Offset from shm base to file bytes.
@@ -55,6 +66,9 @@ struct alignas(64) request_descriptor {
 
 static_assert(sizeof(request_descriptor) == 64,
               "request_descriptor must be exactly 64 bytes (one cache line)");
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 /// Why a request did not produce usable text.
 ///
@@ -78,17 +92,29 @@ enum class te_status : uint32_t {
 ///
 /// Carries no document content — only the id, the outcome, and where to find
 /// the output.  Bulk text never crosses this channel.
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
 struct alignas(64) completion_status {
     uint64_t  request_id;
     te_status status;
     int32_t   error_code;    ///< Xberg error code on failure, 0 otherwise.
-    uint64_t  output_offset; ///< Offset in the output region (0 in disk mode).
-    uint64_t  output_size;   ///< Bytes of extracted UTF-8 text.
-    uint32_t  _pad[8] = {};  ///< Pad to 64 bytes — zero-init to avoid info leak.
+    uint64_t  output_size;   ///< Bytes of extracted UTF-8 text written to file.
+    uint32_t  flags = 0;     ///< Bit 0: stop_te (content was truncated / partial data).
+    uint32_t  _pad[9] = {};  ///< Pad to 64 bytes — zero-init to avoid info leak.
+
+    static constexpr uint32_t kFlagStopTe = 1u << 0;
+
+    void set_stop_te() noexcept { flags |= kFlagStopTe; }
+    [[nodiscard]] bool stop_te() const noexcept { return (flags & kFlagStopTe) != 0; }
 };
 
 static_assert(sizeof(completion_status) == 64,
               "completion_status must be exactly 64 bytes");
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 }  // namespace s2
 

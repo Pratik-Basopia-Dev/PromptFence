@@ -115,25 +115,43 @@ void worker_pool::handle(const request_descriptor& desc, xberg_session& session)
                     reinterpret_cast<const char*>(base + desc.filename_offset),
                     desc.filename_len);
 
-            // Step 2: Extract text via xberg.
-            const auto result = session.extract(bytes, mime, filename);
-
-            if (!result.ok()) {
-                st.status     = result.status;
-                st.error_code = result.error_code;
+            // Step 2: Extract text via xberg — stream content directly to file.
+            // This eliminates the intermediate std::string copy: xberg's JSON
+            // buffer is parsed and unescaped directly into the output file.
+            std::FILE* content_file = writer_.open_content(desc.request_id);
+            if (!content_file) {
+                st.status = te_status::output_failed;
                 failed_.fetch_add(1, std::memory_order_relaxed);
-                TE_LOG_WARN("request {}: extraction failed status={} code={} bytes={}",
-                            desc.request_id, static_cast<uint32_t>(result.status),
-                            result.error_code, desc.data_size);
+                TE_LOG_ERROR("request {}: cannot open output file", desc.request_id);
             } else {
-                // Step 3: Write output (content + metadata).
-                const auto wr = writer_.write(desc.request_id, result.content, result.metadata);
-                st.status        = wr.status;
-                st.output_offset = wr.offset;
-                st.output_size   = wr.size;
-                if (!wr.ok()) {
+                const auto result = session.extract_to_file(
+                    bytes, mime, filename, content_file);
+
+                if (!result.ok()) {
+                    std::fclose(content_file);
+                    st.status     = result.status;
+                    st.error_code = result.error_code;
                     failed_.fetch_add(1, std::memory_order_relaxed);
-                    TE_LOG_ERROR("request {}: output write failed", desc.request_id);
+                    TE_LOG_WARN("request {}: extraction failed status={} code={} bytes={}",
+                                desc.request_id, static_cast<uint32_t>(result.status),
+                                result.error_code, desc.data_size);
+                } else {
+                    // Step 3: Commit the content file (.part → final) + write metadata.
+                    const auto wr = writer_.commit_content(
+                        desc.request_id, content_file,
+                        result.content_size, result.metadata);
+                    st.status      = wr.status;
+                    st.output_size = wr.size;
+                    if (result.partial) {
+                        st.set_stop_te();
+                        TE_LOG_WARN("request {}: content truncated (partial write), "
+                                    "bytes_written={} stop_te=true",
+                                    desc.request_id, result.content_size);
+                    }
+                    if (!wr.ok()) {
+                        failed_.fetch_add(1, std::memory_order_relaxed);
+                        TE_LOG_ERROR("request {}: output write failed", desc.request_id);
+                    }
                 }
             }
         }

@@ -107,36 +107,18 @@ server_config server_config::load(const std::string& path) {
 
     if (const auto in = root["input"])
         if (const auto shm = in["shared_memory"]) {
-            cfg.input_shm.name  = shm["name"].as<std::string>("");
-            cfg.input_shm.size  = shm["size"].as<std::size_t>(0);
-            cfg.input_shm.tmpfs = shm["tmpfs"].as<bool>(false);
+            cfg.input_shm.name = shm["name"].as<std::string>("");
+            cfg.input_shm.size = shm["size"].as<std::size_t>(0);
         }
 
     if (const auto st = root["status"])
         if (const auto shm = st["shared_memory"]) {
-            cfg.status_shm.name  = shm["name"].as<std::string>("");
-            cfg.status_shm.size  = shm["size"].as<std::size_t>(0);
-            cfg.status_shm.tmpfs = shm["tmpfs"].as<bool>(false);
+            cfg.status_shm.name = shm["name"].as<std::string>("");
+            cfg.status_shm.size = shm["size"].as<std::size_t>(0);
         }
 
-    if (const auto out = root["output"]) {
-        const auto mode = out["mode"].as<std::string>("shared_memory");
-        if (mode == "disk") {
-            cfg.output.mode = output_config::mode_t::disk;
-        } else if (mode == "shared_memory") {
-            cfg.output.mode = output_config::mode_t::shared_memory;
-        } else {
-            throw std::runtime_error(
-                "output.mode must be 'shared_memory' or 'disk', got '" + mode + "'");
-        }
-        if (const auto shm = out["shared_memory"]) {
-            cfg.output.shm.name  = shm["name"].as<std::string>("");
-            cfg.output.shm.size  = shm["size"].as<std::size_t>(0);
-            cfg.output.shm.tmpfs = shm["tmpfs"].as<bool>(false);
-        }
-        if (const auto disk = out["disk"])
-            cfg.output.disk_dir = disk["directory"].as<std::string>("");
-    }
+    if (const auto out = root["output"])
+        cfg.output.disk_dir = out["directory"].as<std::string>("");
 
     if (const auto q = root["queue"])
         cfg.queue.capacity = q["capacity"].as<std::size_t>(cfg.queue.capacity);
@@ -145,16 +127,23 @@ server_config server_config::load(const std::string& path) {
         cfg.limits.max_input_bytes =
             lim["max_input_bytes"].as<uint64_t>(cfg.limits.max_input_bytes);
 
+    // ---- tmpfs: central RAM-backed storage config ----
+    if (const auto tf = root["tmpfs"]) {
+        cfg.tmpfs.enabled      = tf["enabled"].as<bool>(false);
+        cfg.tmpfs.auto_mount   = tf["auto_mount"].as<bool>(false);
+        cfg.tmpfs.path         = tf["path"].as<std::string>("");
+        cfg.tmpfs.size         = tf["size"].as<std::size_t>(0);
+        cfg.tmpfs.xberg_temp_dir = tf["xberg_temp_dir"].as<std::string>("");
+    }
+
     if (const auto xb = root["xberg"]) {
         if (!xb.IsMap())
             throw std::runtime_error("xberg must be a mapping");
-        // Xberg's own default for use_cache is true, so leaving it unset would
-        // silently enable the extraction cache and write decrypted document text
-        // to disk. Refuse it outright and default it off when unspecified.
         if (const auto uc = xb["use_cache"]; uc && uc.as<bool>(false))
             throw std::runtime_error(
                 "xberg.use_cache must be false: the extraction cache would write "
                 "decrypted document text to disk");
+
         YAML::Node effective = YAML::Clone(xb);
         if (!xb["use_cache"]) effective["use_cache"] = false;
         std::ostringstream ss;
@@ -192,16 +181,8 @@ void server_config::validate() const {
     if (status_shm.name == input_shm.name)
         throw std::runtime_error("status and input shared memory must not share a name");
 
-    if (output.mode == output_config::mode_t::shared_memory) {
-        shared_memory_region::validate_path(output.shm.name);
-        if (output.shm.size == 0)
-            throw std::runtime_error("output.shared_memory.size must be > 0 in shm mode");
-        if (output.shm.name == input_shm.name || output.shm.name == status_shm.name)
-            throw std::runtime_error(
-                "output shared memory must not share a name with the input or status region");
-    } else if (output.disk_dir.empty()) {
-        throw std::runtime_error("output.disk.directory is required in disk mode");
-    }
+    if (output.disk_dir.empty())
+        throw std::runtime_error("output.directory is required");
 
     if (queue.capacity == 0)
         throw std::runtime_error("queue.capacity must be > 0");
@@ -214,6 +195,26 @@ void server_config::validate() const {
         throw std::runtime_error("logging.max_backup_files must be > 0");
     if (logging.max_size < 4096)
         throw std::runtime_error("logging.max_file_size must be at least 4096");
+
+    // ---- tmpfs validation ----
+    if (tmpfs.auto_mount && !tmpfs.enabled)
+        throw std::runtime_error(
+            "tmpfs.auto_mount requires tmpfs.enabled to be true");
+
+    if (tmpfs.enabled) {
+        if (tmpfs.path.empty())
+            throw std::runtime_error(
+                "tmpfs.path is required when tmpfs.enabled is true");
+        if (tmpfs.size == 0)
+            throw std::runtime_error(
+                "tmpfs.size must be > 0 when tmpfs.enabled is true");
+    }
+
+    if (!tmpfs.path.empty())
+        shared_memory_region::validate_path(tmpfs.path);
+
+    if (!tmpfs.xberg_temp_dir.empty())
+        shared_memory_region::validate_path(tmpfs.xberg_temp_dir);
 
     // Hand the Xberg block to Xberg. It rejects unknown fields, so this is what
     // guarantees every option we expose is a real, currently supported one —
@@ -233,8 +234,7 @@ void server_config::validate() const {
                     workers, hw);
 
     TE_LOG_INFO("config validated: workers={} queue={} max_input={} output={}",
-                workers, queue.capacity, limits.max_input_bytes,
-                output.mode == output_config::mode_t::shared_memory ? "shm" : "disk");
+                workers, queue.capacity, limits.max_input_bytes, output.disk_dir);
 }
 
 }  // namespace s2

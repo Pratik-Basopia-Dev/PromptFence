@@ -12,6 +12,7 @@
 #include "s2/request.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <span>
 #include <string>
 #include <string_view>
@@ -20,9 +21,11 @@ namespace s2 {
 
 struct extraction_result {
     te_status   status = te_status::extract_failed;
-    std::string content;     ///< Extracted UTF-8 text.
+    std::string content;     ///< Extracted UTF-8 text (empty when streaming to file).
     std::string metadata;    ///< JSON object: everything from the result except content.
-    int32_t     error_code = 0;  ///< Xberg error code, 0 on success.
+    uint64_t    content_size = 0; ///< Bytes of content written (set in both modes).
+    int32_t     error_code = 0;   ///< Xberg error code, 0 on success.
+    bool        partial = false;  ///< True if content was truncated (fwrite failure during stream).
 
     [[nodiscard]] bool ok() const noexcept { return status == te_status::passed; }
 };
@@ -47,13 +50,26 @@ public:
     xberg_session& operator=(xberg_session&&) = delete;
 
     /// Extract text from bytes read in place out of shared memory.
+    /// Content is stored in result.content (std::string).
     ///
     /// @param bytes    File content.  Xberg copies it into its own buffer.
-    /// @param mime     MIME type resolved by S1; authoritative, not sniffed here.
+    /// @param mime     MIME type detected by te::detect().
     /// @param filename Optional filename hint, or an empty view.
     [[nodiscard]] extraction_result extract(std::span<const uint8_t> bytes,
                                             std::string_view mime,
                                             std::string_view filename);
+
+    /// Extract text and stream content directly to a file.
+    /// Eliminates the intermediate std::string copy — the unescaped content
+    /// is written directly from xberg's JSON buffer to the FILE*.
+    /// result.content stays empty; result.content_size has bytes written.
+    ///
+    /// @param content_out  Open FILE* to write unescaped content to.
+    ///                     Caller owns the handle (open before, close after).
+    [[nodiscard]] extraction_result extract_to_file(std::span<const uint8_t> bytes,
+                                                     std::string_view mime,
+                                                     std::string_view filename,
+                                                     std::FILE* content_out);
 
 private:
     uint64_t config_ = 0;  ///< XBERGAlefHandle; 0 is Xberg's null sentinel.
@@ -65,12 +81,20 @@ namespace detail {
 /// into raw UTF-8.  Exposed for testing.
 std::string json_unescape(std::string_view raw);
 
+struct unescape_file_result {
+    std::size_t bytes_written = 0;
+    bool        partial = false;  ///< True if fwrite failed mid-stream (data truncated).
+};
+
+/// Streaming variant: unescape JSON string body directly to a FILE*.
+/// Uses a 4 KB stack buffer — never allocates.  If fwrite fails, sets
+/// partial=true and stops writing.  Exposed for testing.
+unescape_file_result json_unescape_to_file(std::string_view raw, std::FILE* out);
+
 /// Pull `content`, `mime_type`, and metadata out of element 0 of Xberg's
 /// `results` array.
 ///
-/// `metadata_json` receives the raw `metadata` JSON object from the result
-/// (format info, OCR status, page count, etc.).  Other top-level fields
-/// (tables, counts, quality_score) are not included — only the `metadata` key.
+/// `metadata_json` receives the raw `metadata` JSON object from the result.
 ///
 /// Only keys at the top level of that element are considered, so neither a
 /// nested `"content"` key nor the characters `"content":"` appearing inside a
@@ -79,6 +103,16 @@ bool parse_first_result(std::string_view json,
                         std::string& content,
                         std::string& mime_type,
                         std::string& metadata_json);
+
+/// Streaming variant: content is written directly to `content_out` via
+/// json_unescape_to_file().  `content_size` receives bytes written.
+/// `partial` is set to true if the write was truncated.
+bool parse_first_result_to_file(std::string_view json,
+                                std::FILE* content_out,
+                                std::size_t& content_size,
+                                bool& partial,
+                                std::string& mime_type,
+                                std::string& metadata_json);
 
 /// Convenience overload — discards metadata.
 inline bool parse_first_result(std::string_view json,

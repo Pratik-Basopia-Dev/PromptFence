@@ -1,323 +1,220 @@
-# Text-Extraction (TE) — Implementation Architecture
+# Text-Extraction (TE) — Architecture
 
-> Single source of truth for the TE pipeline as built.  
-> Last updated: 2026-09-21
+> Single source of truth. Last updated: 2026-09-28
 
 ---
 
 ## 1. System Overview
 
-```
-┌──────┐         ┌───────────────────────────────────────────────────────┐
-│  S0  │         │                  S2  (pfextractd)                    │
-│(Int- │ pf_data │  ┌──────────┐   ┌───────┐   ┌──────────────────┐    │
-│cept) │────────▶│  │shm_reader│──▶│request│──▶│  worker_pool     │    │
-│      │         │  │          │   │_queue │   │  ┌─────────────┐ │    │
-│      │         │  └──────────┘   │(MPMC) │   │  │  Worker 0   │ │    │
-│      │         │                 └───────┘   │  │  Worker 1   │ │    │
-│      │         │                             │  │  Worker ..N │ │    │
-│      │         │                             │  └──────┬──────┘ │    │
-│      │         │                             └─────────┼────────┘    │
-│      │         │                                       │             │
-│      │         │                      ┌────────────────┼──────┐      │
-│      │         │                      │                ▼      │      │
-│      │         │                      │  xberg_processor      │      │
-│      │         │                      │  (detect + extract)   │      │
-│      │         │                      └───────┬───────────────┘      │
-│      │         │                              │                      │
-│      │pf_status│  ┌──────────────┐            │                      │
-│      │◀────────│  │status_writer │◀───────────┤                      │
-│      │   shm   │  └──────────────┘            │                      │
-│      │         │                              ▼                      │
-│      │  output │  ┌──────────────┐   ┌──────────────┐                │
-│      │◀────────│  │output_writer │◀──│ shm or disk  │                │
-│      │   shm   │  └──────────────┘   └──────────────┘                │
-└──────┘         └───────────────────────────────────────────────────────┘
-     │
-     ▼
-    S3 (content inspection)
+```text
+┌──────┐         ┌─────────────────────────────────────────────────────────┐
+│  S0  │         │                    S2  (pfextractd)                    │
+│(Int- │ pf_data │  ┌──────────┐  ┌───────┐  ┌────────────────────────┐  │
+│cept) │────────▶│  │shm_reader│─▶│request│─▶│     worker_pool        │  │
+│      │  (shm)  │  │          │  │_queue │  │  ┌──────────────────┐  │  │
+│      │         │  └──────────┘  │(MPMC) │  │  │ te::detect(MIME) │  │  │
+│      │         │                └───────┘  │  │ xberg::extract() │  │  │
+│      │         │                           │  │ stream → .txt    │  │  │
+│      │         │                           │  └──────────────────┘  │  │
+│      │         │                           └───────────┬────────────┘  │
+│      │         │                                       │               │
+│      │pf_status│  ┌──────────────┐                     │               │
+│      │◀────────│  │status_writer │◀────────────────────┤               │
+│      │  (shm)  │  └──────────────┘                     │               │
+│      │         │                                       ▼               │
+│      │  output │  ┌──────────────┐          ┌─────────────────┐        │
+│      │◀────────│  │output_writer │◀─────────│ disk (on tmpfs) │        │
+│      │ (.txt)  │  └──────────────┘          └─────────────────┘        │
+└──────┘         └─────────────────────────────────────────────────────────┘
+     │                                                    │
+     ▼                                                    ▼
+    S1 (verdicts)                                     S3 (content inspection)
 ```
 
-### Stages
-
-| Stage | Process | Responsibility |
+| Stage | Process | Role |
 |---|---|---|
-| **S0** | Interception/enforcement | Captures file, writes descriptors + data into `pf_data` ring |
-| **S1** | Main Core (Go) | Control-only: watches `pf_status` completion ring, returns verdicts over UDS |
-| **S2** | `pfextractd` (C++ daemon) | MIME detection + text extraction via xberg |
-| **S3** | Content inspection | Reads extracted text from output shm/disk |
-| **S4** | NER | Named-entity recognition (future) |
-
-### Key Properties
-
-- **Zero-copy input**: Workers read file bytes directly from `pf_data` (`base + offset`); S0 creates the region, S2 opens existing
-- **File-backed shm**: all regions are regular files mmapped via `file_mapping` — on tmpfs for RAM speed, on real disk for low-memory systems. One code path, cross-platform.
-- **No document content in logs**: Only request IDs, MIME types, byte counts, status codes, timings
-- **No cache to disk**: `use_cache: false` enforced; rejected at startup if set to `true`
-- **Configurable everything**: Workers, queue, limits, output mode, all xberg options — via YAML
-- **Graceful shutdown**: SIGINT/SIGTERM → stop reader → drain workers → flush → exit
+| **S0** | Interception (Go) | Writes file bytes + descriptors into `pf_data` ring |
+| **S1** | Core (Go) | Polls `pf_status` ring, returns verdicts over UDS |
+| **S2** | `pfextractd` (C++) | MIME detect → xberg extract → stream text to file |
+| **S3** | Inspection | Reads extracted `.txt` files |
 
 ---
 
-## 2. Component Map
+## 2. Data Flow — Zero-Copy + Streaming
 
-```
-Text-extraction/
-├── doc/                          # This document + design specs (untracked)
-├── libte-detect/                 # MIME detection library
-│   ├── include/te/detect.h       # Public API: te::detect()
-│   ├── src/detect.cpp            # FFI bridge to xberg-detect-ffi
-│   ├── test/test_detect.cpp      # 52 tests
-│   └── cmake/                    # Platform toolchains + xberg-detect.cmake
-├── libte-extract/                # Text extraction library
-│   ├── include/te/extract.h      # Public API: te::extract()
-│   ├── src/extract.cpp           # FFI bridge to xberg prebuilt
-│   ├── test/test_extract.cpp     # 31 tests
-│   └── cmake/                    # Platform toolchains + xberg-ffi.cmake
-├── libte-log/                    # Shared async rotating logger
-│   ├── include/te/log.h          # TE_LOG_* macros
-│   └── src/log.cpp               # spdlog async + rotating file sink
-└── s2/                           # pfextractd daemon
-    ├── config/s2.yaml            # Default production config
-    ├── include/s2/               # 10 headers
-    ├── src/                      # 9 source files + main.cpp
-    └── tests/                    # 59 tests + C ABI guard
+```text
+S0 writes bytes ──▶ pf_data.shm ──▶ S2 reads IN PLACE (zero-copy)
+                                          │
+                                          ▼
+                                    xberg_extract()
+                                    (copies once at FFI boundary)
+                                          │
+                                          ▼
+                                    json_unescape_to_file()
+                                    (4 KB buffer, streams directly to .txt)
+                                          │
+                                          ▼
+                                    /output/<id>.txt + <id>.meta.json
+                                    (on tmpfs = RAM-speed)
+
+Copies: 1 (xberg FFI boundary, unavoidable)
+Peak memory per 10 MB doc: ~10 MB (no intermediate std::string)
 ```
 
 ---
 
-## 3. Shared Memory Protocol
+## 3. Shared Memory Rings
 
-### 3.1 Input Region (S0 → S2)
+### pf_data (S0 → S2)
 
-Layout:
-
-```
-┌──────────────────────────────────────────────────────────┐
-│  ring_header (192 bytes, cache-line aligned)              │
-│    write_pos: atomic<uint64_t>   [64B padded]            │
-│    read_pos:  atomic<uint64_t>   [64B padded]            │
-│    capacity:  uint64_t           [64B padded]            │
-├──────────────────────────────────────────────────────────┤
-│  Descriptor slots [capacity × 64 bytes each]             │
-│    request_descriptor: request_id, data_offset,          │
-│    data_size, flags, mime_offset, mime_len,              │
-│    filename_offset, filename_len                          │
-├──────────────────────────────────────────────────────────┤
-│  Data region (file bytes, MIME strings, filenames)        │
-│    ← descriptors point here via offsets                  │
-└──────────────────────────────────────────────────────────┘
+```text
+[ring_header 192B] [descriptor slots × 64B] [data region]
+ write_pos (atomic)     request_id              file bytes
+ read_pos  (atomic)     data_offset/size        MIME strings
+ capacity               mime_offset/len         filenames
+                        filename_offset/len
 ```
 
-- `write_pos` advanced by S0 after writing a descriptor
-- `read_pos` advanced by S2 after reading and validating
-- All offsets are validated against bounds AND `data_floor` (must be above header + slots)
-- Descriptors are 64 bytes = one cache line, no false sharing
-- `std::atomic<uint64_t>::is_always_lock_free` asserted at compile time
+- S0: CAS on `write_pos` → multiple S0 goroutines write concurrently, no lock
+- S2 reader: single thread, `load-acquire` on `write_pos`, memcpy descriptor out (prevents TOCTOU), validates all offsets against `data_floor`
 
-### 3.2 Status Region (S2 → S1)
+### pf_status (S2 → S1)
 
-Same ring structure. S2 writes `completion_status` (64 bytes):
+Same ring layout. Workers call `status_.post()` under a `std::mutex` (one 64-byte write per request, uncontended at extraction timescales).
 
-```
-request_id:    uint64_t
-status:        te_status (passed | failed | internal_error | ...)
-error_code:    int32_t
-output_offset: uint64_t
-output_size:   uint64_t
-```
-
-### 3.3 Output Region (S2 → S1/S3)
-
-Two modes:
-
-| Mode | Mechanism | When |
-|---|---|---|
-| `shared_memory` | Atomic bump allocator (CAS loop) into named shm | Default — low latency |
-| `disk` | One UTF-8 file per request (`.part` + rename) | Low-memory systems |
-
----
-
-## 4. Request Lifecycle
-
-```
-S0                          S2 shm_reader              S2 worker              S1
- │                               │                        │                    │
- │  write descriptor + data      │                        │                    │
- │  to pf_data ring              │                        │                    │
- │  advance write_pos            │                        │                    │
- │──────────────────────────────▶│                        │                    │
- │                               │                        │                    │
- │                               │ read descriptor        │                    │
- │                               │ validate offsets       │                    │
- │                               │ validate data_floor    │                    │
- │                               │ validate max_input_bytes                    │
- │                               │ advance read_pos       │                    │
- │                               │                        │                    │
- │                               │ enqueue work_item      │                    │
- │                               │ (desc only, no copy)   │                    │
- │                               │───────────────────────▶│                    │
- │                               │                        │                    │
- │                               │                        │ resolve bytes from shm
- │                               │                        │ resolve MIME from shm
- │                               │                        │                    │
- │                               │                        │ xberg_session.extract()
- │                               │                        │   config (built once)
- │                               │                        │   input_from_bytes
- │                               │                        │   extract
- │                               │                        │   parse results JSON
- │                               │                        │   unescape content
- │                               │                        │   free handles
- │                               │                        │                    │
- │                               │                        │ output_writer.write()
- │                               │                        │   shm: CAS bump + memcpy
- │                               │                        │   disk: fwrite .part + rename
- │                               │                        │                    │
- │                               │                        │ status_writer.post()
- │                               │                        │   {request_id, passed/failed,
- │                               │                        │    output_offset, output_size}
- │                               │                        │───────────────────▶│
- │                               │                        │                    │
- │                               │                        │              S1 reads status
- │                               │                        │              S1/S3 reads output
-```
-
-### Concurrent Requests
-
-```
-S0₁ ──▶ pf_data  ──▶ reader ──▶ queue ──▶ worker₁ ──▶ xberg ──▶ output + status
-S0₂ ──▶ pf_data  ──▶ reader ──▶ queue ──▶ worker₂ ──▶ xberg ──▶ output + status
-S0₃ ──▶ pf_data  ──▶ reader ──▶ queue ──▶ worker₃ ──▶ xberg ──▶ output + status
-  ...                                  ──▶ workerₙ ──▶ xberg ──▶ output + status
-```
-
-- Reader is single-threaded, sequential ring drain — no contention
-- Queue is lock-free MPMC (moodycamel::BlockingConcurrentQueue)
-- Workers are independent — no shared mutable state except atomic counters
-- Output writer uses CAS (shm) or disjoint files (disk) — no locking
-- Status writer serialises slot publication via mutex
-
----
-
-## 5. Startup Sequence
-
-```
-main()
-  │
-  ├── load YAML config
-  ├── validate config (fail fast)
-  │     ├── workers 1..1024
-  │     ├── input shm name/size
-  │     ├── output mode + params
-  │     ├── xberg config JSON (parsed + validated by xberg itself)
-  │     └── use_cache: true → rejected
-  │
-  ├── init logging (spdlog async + rotating file)
-  │
-  ├── open input shared memory (open_existing — pf_data created by S0)
-  ├── create status writer (ring in shm)
-  ├── create output writer (shm bump or disk dir)
-  │
-  ├── start worker pool (N threads, each builds one xberg_session)
-  ├── start shm reader (1 thread, polls ring)
-  │
-  ├── install SIGINT/SIGTERM handler (volatile sig_atomic_t)
-  └── block until signalled
+```text
+completion_status: request_id, te_status, error_code, output_size
 ```
 
 ---
 
-## 6. Shutdown Sequence
+## 4. Threading
 
+```text
+Main thread ─── blocks on SIGINT/SIGTERM poll (100 ms)
+shm_reader  ─── 1 thread: polls pf_data ring → enqueue to request_queue
+worker 0..N ─── N threads (server.workers): dequeue → detect → extract → write
+spdlog      ─── 1 thread: async log writes
+xberg       ─── up to max_threads per worker (internal, inside libxberg_ffi.so)
+
+Peak threads: 1 + 1 + workers + 1 + (workers × xberg.concurrency.max_threads)
+Default:      1 + 1 + 4 + 1 + (4 × 2) = 15
 ```
-signal(SIGINT/SIGTERM)
-  │
-  ├── set g_signalled = 1  (async-signal-safe)
-  │
-  ├── main loop wakes (100ms poll)
-  │
-  ├── stop reader (no new enqueues)
-  ├── stop workers (drain queue, join threads)
-  │
-  ├── release: reader, workers, writer, status, input_shm
-  ├── flush logs
-  └── exit 0
+
+| Shared region | Writers | Mechanism | Lock needed? |
+|---|---|---|---|
+| `pf_data` | Multiple S0 goroutines | CAS on `write_pos` → disjoint slots | No |
+| `pf_status` | Multiple S2 workers | `std::mutex` in `post()` | Yes (uncontended) |
+| Output files | Multiple S2 workers | Disjoint paths (`<id>.txt`) | No |
+
+---
+
+## 5. tmpfs — RAM-Backed Storage
+
+Everything under one mount. Identical behavior on all platforms.
+
+```text
+/promptfence-tmp/                  ← tmpfs.path (one RAM-backed mount)
+├── pf_input.shm        256 MB      S0→S2 ring (mmap'd)
+├── pf_status.shm       256 KB      S2→S1 ring (mmap'd)
+├── output/                          extracted text files
+│   ├── 1001.txt                     (streamed directly from xberg)
+│   ├── 1001.meta.json
+│   └── ...
+├── xberg-tmp/                       xberg internal scratch
+│   └── tmpXXXXXX                    (OCR images, disk spill > 50 MB)
+└── .pf_ramdisk                      marker file for detection
+```
+
+### Platform mechanisms
+
+| | Linux | macOS | Windows |
+|---|---|---|---|
+| Mount | `mount(2)` tmpfs | `hdiutil` + `diskutil mount -mountPoint` | `CreateVirtualDisk` + `format.com` |
+| Admin | CAP_SYS_ADMIN | No | Yes (partition + format) |
+| Detection | `statfs` TMPFS_MAGIC | marker + `/dev/diskN≥2` | marker + DRIVE_RAMDISK |
+| Cleanup | `umount2` | `hdiutil detach` | `DetachVirtualDisk` |
+| Failure | Warn + continue on disk | Warn + continue on disk | Warn + continue on disk |
+
+### Config
+
+```yaml
+tmpfs:
+  enabled: true
+  auto_mount: true
+  path: /promptfence-tmp           # mount point
+  size: 419430400                  # 400 MB (must be > 0 when enabled)
+  xberg_temp_dir: /promptfence-tmp/xberg-tmp
+```
+
+Xberg's temp I/O is redirected via `TMPDIR` (Unix) / `TEMP` (Windows) before workers start.
+
+---
+
+## 6. Startup / Shutdown
+
+```text
+Startup:                              Shutdown:
+  load + validate YAML                  SIGINT/SIGTERM → g_signalled = 1
+  init logging                          stop reader
+  mount tmpfs (if auto_mount)           drain workers (join threads)
+  setenv TMPDIR (if xberg_temp_dir)     release shm regions
+  open pf_data (open_or_create)         unmount tmpfs
+  create pf_status writer               flush logs → exit 0
+  create output writer
+  start workers → start reader
+  install signal handlers → block
 ```
 
 ---
 
-## 7. Third-Party Dependencies
+## 7. Security
 
-All resolved from `/opt/PromptFence-3p/` (installed by `scripts/fetch-tooling.sh`).
-
-| Library | Purpose | Linked by |
-|---|---|---|
-| xberg-detect-ffi | MIME detection (Rust→C static archive) | libte-detect |
-| xberg FFI prebuilt | Text extraction (.so/.dylib/.dll) | libte-extract, s2 |
-| spdlog 1.15.3 | Async rotating logger | libte-log → all |
-| Boost 1.87 | Interprocess shared memory | s2 |
-| moodycamel | Lock-free MPMC queue | s2 |
-| yaml-cpp | YAML config parsing | s2 |
-| GoogleTest | Unit testing | all |
-
-Source of truth: `Pratik-Basopia-Dev/PromptFence-Tooling` repo (develop branch).
+| Constraint | How |
+|---|---|
+| No document content in logs | Only IDs, MIME, byte counts, codes |
+| No extraction cache | `use_cache: true` rejected at startup |
+| No URL ingestion | Input is bytes-only |
+| Shared memory 0600 | Boost permissions set explicitly |
+| Path traversal blocked | `..` components rejected in all paths |
+| Offsets validated | All descriptor offsets checked against bounds + `data_floor` |
+| Worker fault isolation | Exceptions caught at boundary; process continues |
 
 ---
 
-## 8. Platform Support
+## 8. Dependencies
+
+| Library | Purpose |
+|---|---|
+| xberg-detect-ffi | MIME detection (Rust→C) |
+| xberg FFI | Text extraction (.so/.dylib/.dll) |
+| spdlog 1.15.3 | Async rotating logger |
+| Boost 1.87 | Interprocess file_mapping |
+| moodycamel | Lock-free MPMC queue |
+| yaml-cpp | Config parsing |
+| GoogleTest | Testing |
+
+---
+
+## 9. Platform Support
 
 | Platform | libte-detect | libte-extract | s2 |
 |---|---|---|---|
-| Linux x86_64 | ✅ built + tested | ✅ built + tested | ✅ built + tested |
-| Linux aarch64 | ✅ (needs native build) | ✅ | ✅ |
-| macOS arm64 | ✅ (universal via lipo) | ✅ | ✅ |
-| macOS x86_64 | ✅ (universal via lipo) | ⚠️ no xberg prebuilt | ⚠️ |
-| Windows x86_64 | ✅ (MSVC /MT) | ✅ | ✅ |
-
-CMake toolchain files per platform under each library's `cmake/` directory.  
-Rust toolchain pinned at 1.95.0 (`rust-toolchain.toml` in xberg-detect-ffi).
+| Linux x86_64 | ✅ | ✅ | ✅ |
+| Linux aarch64 | ✅ | ✅ | ✅ |
+| macOS arm64 | ✅ | ✅ | ✅ |
+| macOS x86_64 | ✅ | ⚠️ no xberg prebuilt | ⚠️ |
+| Windows x86_64 | ✅ | ✅ | ✅ |
 
 ---
 
-## 9. Security Constraints
-
-| Constraint | Enforcement |
-|---|---|
-| No document content in logs | TE_LOG_* macros log only IDs, MIME, byte counts, codes |
-| No cache to disk | `use_cache: true` rejected at config validation |
-| No URL ingestion | xberg config omits URL section; input is bytes-only |
-| Shared memory 0600 | Boost.Interprocess permissions set explicitly |
-| Region path validation | File paths accepted; `..` components rejected |
-| Descriptor offset validation | Must be within bounds AND above data_floor |
-| Max input size | Configurable `limits.max_input_bytes` |
-| Worker fault isolation | Exceptions caught at boundary; request fails, process continues |
-| Xberg redaction disabled | Redaction is S3's responsibility, not S2's |
-
----
-
-## 10. Configuration Reference
-
-See `s2/config/s2.yaml` for the full schema with comments.
-
-Key sections:
-- `server.workers` — extraction parallelism
-- `queue.capacity` — backpressure point
-- `limits.max_input_bytes` — per-request size cap
-- `input.shared_memory` — S0→S2 channel (pf_data created by S0, opened by S2)
-- `status.shared_memory` — S2→S1 completion ring (pf_status)
-- `output.mode` — `shared_memory` or `disk`
-- `xberg.*` — passed through to xberg's ExtractionConfig (validated by xberg)
-- `logging.*` — level, directory, rotation
-
----
-
-## 11. Test Summary
+## 10. Tests
 
 | Component | Tests | Coverage |
 |---|---|---|
-| libte-detect | 52 | 100% lines |
-| libte-extract | 31 | 88.5% lines |
-| s2/pfextractd | 59 | — |
-| **Total** | **142** | |
+| libte-detect | 52 | ~100% |
+| libte-extract | 31 | ~88% |
+| s2/pfextractd | 204+ | ~95% (10 gaps need FFI mocks) |
+| **Total** | **287+** | |
 
 Sanitizers: ASan clean, UBSan clean, TSan clean (6 upstream races in libxberg_ffi).
