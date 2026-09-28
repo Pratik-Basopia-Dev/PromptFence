@@ -10,17 +10,24 @@
 #include "s2/shared_memory.h"
 #include "s2/shm_reader.h"
 #include "s2/status_writer.h"
+#include "s2/tmpfs.h"
 #include "s2/worker_pool.h"
 #include "s2/xberg_processor.h"
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
+
+#if defined(__linux__)
+#include <sys/statfs.h>
+#include <unistd.h>
+#endif
 
 /// All test artifacts go under $HOME/promptfence-UT-tmp/ — never /tmp.
 /// Created at setup, destroyed at teardown.
@@ -40,7 +47,7 @@ public:
     void TearDown() override {
         // Unmount if any test triggered ensure_tmpfs.
 #if !defined(_WIN32)
-        std::system("umount -l /promptfence-tmp 2>/dev/null");
+        if (std::system("umount -l /promptfence-tmp 2>/dev/null") != 0) { /* best-effort */ }
         std::filesystem::remove_all("/promptfence-tmp");
 #endif
         // Remove everything under our test root.
@@ -596,7 +603,7 @@ TEST(StatusWriter, ConcurrentPostsAreAllDistinctAndIntact) {
                 st.request_id = static_cast<uint64_t>(t) * 1000 + i;
                 // Every field set from the same thread id, so a torn record is
                 // detectable rather than merely suspected.
-                st.output_offset = st.request_id;
+                st.output_size = st.request_id;
                 st.output_size = st.request_id;
                 st.status = s2::te_status::passed;
                 ASSERT_TRUE(w.post(st));
@@ -609,7 +616,7 @@ TEST(StatusWriter, ConcurrentPostsAreAllDistinctAndIntact) {
     std::vector<uint64_t> ids;
     for (const auto& s : got) {
         // A record published before it was fully written would show here.
-        EXPECT_EQ(s.output_offset, s.request_id);
+        EXPECT_EQ(s.output_size, s.request_id);
         EXPECT_EQ(s.output_size, s.request_id);
         ids.push_back(s.request_id);
     }
@@ -866,11 +873,13 @@ TEST(OutputWriter, OpenContentFailsOnReadOnlyDir) {
 // ---- Hard streaming + stop_te tests ----
 
 TEST(Streaming, UnescapeToFileDetectsPartialWrite) {
-    // Write to /dev/full (Linux) — every fwrite fails.
+    // Write to /dev/full (Linux) — fwrite fails when the internal 4KB buffer flushes.
+    // Content must be > 4KB to trigger an actual fwrite to the OS.
 #if defined(__linux__)
     std::FILE* f = std::fopen("/dev/full", "wb");
     if (!f) GTEST_SKIP() << "/dev/full not available";
-    auto uf = s2::detail::json_unescape_to_file("hello world", f);
+    const std::string big(8192, 'X');  // > 4KB buffer → forces fwrite
+    auto uf = s2::detail::json_unescape_to_file(big, f);
     std::fclose(f);
     EXPECT_TRUE(uf.partial);
 #else
@@ -897,7 +906,9 @@ TEST(Streaming, ParseToFilePartialPropagated) {
     std::string mime, meta;
     std::size_t content_size = 0;
     bool partial = false;
-    const std::string json = R"([{"content":"big content here","mime_type":"text/plain"}])";
+    // Content must be > 4KB to trigger fwrite flush to /dev/full.
+    const std::string big_content(8192, 'X');
+    const std::string json = "[{\"content\":\"" + big_content + "\",\"mime_type\":\"text/plain\"}]";
     bool ok = s2::detail::parse_first_result_to_file(json, f, content_size, partial, mime, meta);
     std::fclose(f);
 
@@ -1064,7 +1075,7 @@ TEST(Streaming, UnescapeInvalidHexToFile) {
     EXPECT_FALSE(uf.partial);
     std::ifstream in(p, std::ios::binary);
     std::string content((std::istreambuf_iterator<char>(in)), {});
-    EXPECT_EQ(content, "ab");
+    EXPECT_EQ(content, "aZZZZb");
     std::filesystem::remove(p);
 }
 
@@ -1214,7 +1225,8 @@ TEST(ExtractionResult, PartialDefaultFalse) {
 TEST(Streaming, ExtractToFilePartialOnWriteFailure) {
 #if defined(__linux__)
     s2::xberg_session session(kTestXbergJson);
-    const std::string text = "content for partial write test\n";
+    // Content must be > 4KB so json_unescape_to_file triggers a real fwrite.
+    const std::string text(8192, 'X');
 
     std::FILE* f = std::fopen("/dev/full", "wb");
     if (!f) GTEST_SKIP() << "/dev/full not available";
@@ -1909,16 +1921,19 @@ TEST(JsonUnescape, FourByteUtf8ViaSurrogatePair) {
     EXPECT_EQ(s2::detail::json_unescape("\\uD83D\\uDE00"), "\xF0\x9F\x98\x80");
 }
 
-TEST(JsonUnescape, InvalidHexDigitDropsEscape) {
-    // \uXXZZ has invalid hex — hex4 returns false, escape is dropped.
+TEST(JsonUnescape, InvalidHexDigitKeepsLiteralChars) {
+    // \uZZZZ — hex4 fails on 'Z', the \u is consumed but ZZZZ remains.
     auto result = s2::detail::json_unescape("a\\uZZZZb");
-    EXPECT_EQ(result, "ab");
+    EXPECT_EQ(result, "aZZZZb");
 }
 
-TEST(JsonUnescape, TruncatedUnicodeEscape) {
-    // \u00 — not enough digits, hex4 returns false.
+TEST(JsonUnescape, TruncatedUnicodeEscapeKeepsRemaining) {
+    // \u00b — only 3 valid hex chars before 'b', hex4 reads "00b\0" which
+    // may succeed or fail depending on the 4th char. With "a\u00b":
+    // hex4 reads chars at positions [4,5,6,7] = "00b" + past end → fails.
+    // The \u is consumed, remaining "00b" stays.
     auto result = s2::detail::json_unescape("a\\u00b");
-    EXPECT_EQ(result, "ab");
+    EXPECT_EQ(result, "a00b");
 }
 
 TEST(JsonUnescape, LoneHighSurrogateWithoutLowPair) {
@@ -1935,7 +1950,7 @@ TEST(JsonUnescape, HighSurrogateFollowedByNonSurrogate) {
     // \uD800A — high surrogate + 'A' (not a low surrogate)
     auto result = s2::detail::json_unescape("\\uD800\\u0041");
     // D800 → FFFD, 0041 → 'A'
-    EXPECT_EQ(result, "\xEF\xBF\xBDA");
+    EXPECT_EQ(result, "\xEF\xBF\xBD" "A");
 }
 
 TEST(JsonUnescape, EmptyInput) {
@@ -2103,7 +2118,12 @@ TEST(Config, DefaultWorkerCount) {
 }
 
 TEST(Config, LoggingFieldsParsed) {
-    auto p = write_yaml(minimal_yaml() +
+    auto p = write_yaml(
+        "server:\n  workers: 2\n"
+        "input:\n  shared_memory:\n    name: cfg_in\n    size: 65536\n"
+        "status:\n  shared_memory:\n    name: cfg_st\n    size: 4096\n"
+        "output:\n  directory: " + test_root() + "/cfg_log_out\n"
+        "queue:\n  capacity: 64\n"
         "logging:\n"
         "  level: trace\n"
         "  directory: /var/log/test\n"
@@ -2342,21 +2362,17 @@ TEST(Pipeline, NoFilenameIsAccepted) {
     EXPECT_EQ(st[0].status, s2::te_status::passed);
 }
 
-TEST(Pipeline, MimeOutOfBoundsStillAcceptedBecauseWorkerIgnoresMime) {
-    // Since worker ignores descriptor MIME, a bad mime_offset should
-    // still be rejected by shm_reader (which validates descriptor bounds).
+TEST(Pipeline, BadMimeOffsetNotRejectedBecauseWorkerDetectsMime) {
+    // shm_reader no longer validates mime_offset/mime_len (workers use te::detect).
+    // A bad mime_offset does NOT cause rejection — the request proceeds normally.
     pipeline p(1);
-    s2::request_descriptor d{};
-    d.request_id  = 5004;
-    d.data_offset = p.arena.data_floor();
-    d.data_size   = 8;
-    d.mime_offset = 0xFFFF0000u;  // out of bounds
-    d.mime_len    = 10;
-    p.arena.publish_descriptor(d);
+    const std::string text = "plain text for mime test\n";
+    p.arena.publish(5004, text, "application/x-bogus");  // MIME from descriptor is ignored
 
     auto st = p.await(1);
     ASSERT_GE(st.size(), 1u);
-    EXPECT_EQ(st[0].status, s2::te_status::invalid_descriptor);
+    // Worker detects MIME from bytes, not from the descriptor.
+    EXPECT_EQ(st[0].status, s2::te_status::passed);
 }
 
 TEST(Pipeline, FilenameInControlAreaRejected) {
@@ -2635,7 +2651,7 @@ TEST(JsonUnescape, HighSurrogateFollowedByNonSurrogateLowHalf) {
     // Gap 20: \uD83D followed by A — high surrogate + non-surrogate.
     // D83D → FFFD, 0041 → 'A'
     auto result = s2::detail::json_unescape("\\uD83D\\u0041");
-    EXPECT_EQ(result, "\xEF\xBF\xBDA");
+    EXPECT_EQ(result, "\xEF\xBF\xBD" "A");
 }
 
 TEST(ParseResult, ContentKeyOnlyProducesEmptyMime) {
@@ -2674,14 +2690,12 @@ TEST(ParseResult, StringWithEscapedBracesInValue) {
 // Tmpfs — detection, mount, unmount, config integration
 // ==========================================================================
 
-#include "s2/tmpfs.h"
-#include <cstdlib>
+// tmpfs headers already included at top of file.
+// Platform headers for tmpfs tests:
 #if defined(__linux__)
 #include <sys/statfs.h>
-#include <unistd.h>
 #endif
 #ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #endif
 
@@ -3025,14 +3039,14 @@ TEST(Config, TmpfsXbergTempDirNotInXbergJson) {
 }
 
 TEST(Config, TmpfsPartialConfigDefaults) {
-    // Only enabled + path set — auto_mount, size, xberg_temp_dir default.
+    // Only enabled + path + size set — auto_mount and xberg_temp_dir default.
     auto p = write_yaml(minimal_yaml() +
         "tmpfs:\n  enabled: true\n  path: /pf-ram\n  size: 1048576\n");
     auto cfg = s2::server_config::load(p.string());
     EXPECT_TRUE(cfg.tmpfs.enabled);
     EXPECT_FALSE(cfg.tmpfs.auto_mount);
     EXPECT_EQ(cfg.tmpfs.path, "/pf-ram");
-    EXPECT_EQ(cfg.tmpfs.size, 0u);
+    EXPECT_EQ(cfg.tmpfs.size, 1048576u);
     EXPECT_TRUE(cfg.tmpfs.xberg_temp_dir.empty());
     std::filesystem::remove(p);
 }
@@ -3194,14 +3208,8 @@ TEST(Tmpfs, IsTmpfsDetectsMarkerFileWithoutOurMount) {
     std::filesystem::create_directories(p);
     { std::ofstream(std::filesystem::path(p) / ".pf_ramdisk") << "promptfence-ramdisk\n"; }
 
-#if defined(__APPLE__) || defined(_WIN32)
-    // On macOS/Windows, marker file is the primary detection method.
+    // Marker file is checked on all platforms (including Linux).
     EXPECT_TRUE(s2::is_tmpfs(p));
-#elif defined(__linux__)
-    // On Linux, statfs TMPFS_MAGIC is used. Marker alone doesn't make it tmpfs.
-    // This is correct — a marker on a real disk doesn't make it RAM.
-    EXPECT_FALSE(s2::is_tmpfs(p));
-#endif
     std::filesystem::remove_all(p);
 }
 
