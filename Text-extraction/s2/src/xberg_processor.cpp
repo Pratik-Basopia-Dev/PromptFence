@@ -11,6 +11,7 @@
 #include "s2/xberg_processor.h"
 #include "te/log.h"
 
+#include <chrono>
 #include <cstring>
 #include <stdexcept>
 
@@ -514,6 +515,7 @@ extraction_result xberg_session::extract_to_file(std::span<const uint8_t> bytes,
                                                   std::string_view mime,
                                                   std::string_view filename,
                                                   std::FILE* content_out) {
+    using clock = std::chrono::steady_clock;
     extraction_result r;
 
     if (bytes.empty() || mime.empty() || content_out == nullptr) {
@@ -537,8 +539,13 @@ extraction_result xberg_session::extract_to_file(std::span<const uint8_t> bytes,
         name_ptr = name_buf;
     }
 
+    const auto t0 = clock::now();
+
     const XBERGAlefHandle input = xberg_extract_input_from_bytes(
         bytes.data(), bytes.size(), mime_buf, name_ptr);
+
+    const auto t1 = clock::now();
+
     if (input == 0) {
         r.error_code = last_error();
         r.status     = status_for(r.error_code);
@@ -546,6 +553,9 @@ extraction_result xberg_session::extract_to_file(std::span<const uint8_t> bytes,
     }
 
     const XBERGAlefHandle result = xberg_extract(input, config_);
+
+    const auto t2 = clock::now();
+
     if (result == 0) {
         r.error_code = last_error();
         xberg_extract_input_free(input);
@@ -555,6 +565,9 @@ extraction_result xberg_session::extract_to_file(std::span<const uint8_t> bytes,
     xberg_extract_input_free(input);
 
     char* results = xberg_extraction_result_results(result);
+
+    const auto t4 = clock::now();
+
     if (results == nullptr) {
         r.error_code = last_error();
         xberg_extraction_result_free(result);
@@ -569,8 +582,21 @@ extraction_result xberg_session::extract_to_file(std::span<const uint8_t> bytes,
     const bool parsed = detail::parse_first_result_to_file(
         results, content_out, content_size, write_partial, mime_out, r.metadata);
 
+    const auto t5 = clock::now();
+
     xberg_free_string(results);
     xberg_extraction_result_free(result);
+
+    const auto t6 = clock::now();
+
+    auto ms = [](auto a, auto b) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
+    };
+    TE_LOG_INFO("extract_to_file timing: "
+                "input_from_bytes={}ms xberg_extract={}ms input_free+result_results={}ms "
+                "parse+stream={}ms free={}ms total={}ms bytes={}",
+                ms(t0, t1), ms(t1, t2), ms(t2, t4),
+                ms(t4, t5), ms(t5, t6), ms(t0, t6), bytes.size());
 
     if (!parsed) {
         r.status = te_status::extract_failed;

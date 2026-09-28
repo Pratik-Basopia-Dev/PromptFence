@@ -7,6 +7,7 @@
 #include "te/log.h"
 
 #include <array>
+#include <chrono>
 #include <exception>
 #include <memory>
 #include <span>
@@ -91,6 +92,9 @@ void worker_pool::handle(const request_descriptor& desc, xberg_session& session)
     st.request_id = desc.request_id;
 
     try {
+        using clock = std::chrono::steady_clock;
+        const auto t_start = clock::now();
+
         const uint8_t* base = shm_.base();
         const std::span<const uint8_t> bytes(base + desc.data_offset, desc.data_size);
 
@@ -98,6 +102,8 @@ void worker_pool::handle(const request_descriptor& desc, xberg_session& session)
         // S2 is the MIME authority — the descriptor carries no MIME.
         std::array<uint8_t, te::max_mime_len> mime_buf;
         const auto detect_r = te::detect(bytes, mime_buf);
+        const auto t_detect = clock::now();
+
         if (detect_r.st != te::status::ok) {
             st.status = te_status::unsupported_format;
             failed_.fetch_add(1, std::memory_order_relaxed);
@@ -105,8 +111,9 @@ void worker_pool::handle(const request_descriptor& desc, xberg_session& session)
                         desc.request_id, static_cast<int>(detect_r.st), desc.data_size);
         } else {
             const std::string_view mime = detect_r.mime;
-            TE_LOG_INFO("request {}: detected mime={} bytes={}",
-                        desc.request_id, mime, desc.data_size);
+            TE_LOG_INFO("request {}: detected mime={} bytes={} detect_ms={}",
+                        desc.request_id, mime, desc.data_size,
+                        std::chrono::duration_cast<std::chrono::milliseconds>(t_detect - t_start).count());
 
             // Resolve optional filename from the descriptor.
             std::string_view filename;
@@ -152,6 +159,14 @@ void worker_pool::handle(const request_descriptor& desc, xberg_session& session)
                         failed_.fetch_add(1, std::memory_order_relaxed);
                         TE_LOG_ERROR("request {}: output write failed", desc.request_id);
                     }
+
+                    const auto t_end = clock::now();
+                    auto ms = [](auto a, auto b) {
+                        return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
+                    };
+                    TE_LOG_INFO("request {}: total={}ms detect={}ms output_size={}",
+                                desc.request_id, ms(t_start, t_end),
+                                ms(t_start, t_detect), wr.size);
                 }
             }
         }

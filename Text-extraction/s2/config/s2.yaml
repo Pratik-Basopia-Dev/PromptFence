@@ -66,6 +66,11 @@ xberg:
     max_files_in_archive: 10000
     max_nesting_depth: 16
     max_content_size: 104857600                # 100 MB
+  pdf_options:
+    extract_tables: false                      # DLP needs text only, not table structure
+                                               # Text from tables is still in content — only
+                                               # structural metadata (cells/rows/columns) is skipped.
+                                               # Saves ~50% extraction time on PDFs.
   ## NOTE: disk_processing_threshold_bytes (default 50 MB) is in xberg's
   ## HeuristicsConfig, not ExtractionConfig — cannot be set here.
   ## On tmpfs this doesn't matter: both paths (heap vs temp file) are RAM-speed.

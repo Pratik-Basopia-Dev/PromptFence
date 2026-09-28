@@ -50,6 +50,8 @@ xberg:
     max_files_in_archive: 10000
     max_nesting_depth: 16
     max_content_size: 104857600              # 100 MB
+  pdf_options:
+    extract_tables: false                    # DLP needs text only, not table structure
   concurrency:
     max_threads: 4                           # threads inside one extraction
   output_format: plain                       # UTF-8 text
