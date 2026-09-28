@@ -86,6 +86,8 @@ static std::string g_mounted_path;
 bool is_tmpfs(const std::string& path) noexcept {
 #if defined(__linux__)
     // Reliable: statfs reports TMPFS_MAGIC for any tmpfs mount.
+    // Also check marker for our own mounts (consistent with macOS/Windows).
+    if (has_marker(path)) return true;
     struct statfs buf{};
     if (::statfs(path.c_str(), &buf) != 0) return false;
     return buf.f_type == TMPFS_MAGIC;
@@ -484,8 +486,10 @@ std::string mount_tmpfs(const std::string& path, std::size_t size) {
     // Simpler: use diskpart for just the assign + format (2 commands, no shell).
     const std::string drive_str = std::string(1, drive) + ":";
     {
-        const std::string script_path = std::string(std::getenv("TEMP")) +
-                                        "\\pf_diskpart_" + std::to_string(GetCurrentProcessId()) + ".txt";
+        char temp_buf[MAX_PATH];
+        GetTempPathA(MAX_PATH, temp_buf);
+        const std::string script_path = std::string(temp_buf) +
+                                        "pf_diskpart_" + std::to_string(GetCurrentProcessId()) + ".txt";
         {
             std::ofstream sf(script_path);
             // Select the disk by its physical path number.
@@ -619,23 +623,22 @@ void ensure_tmpfs(const std::string& path, std::size_t size) {
         return;
     }
 
-    TE_LOG_WARN("tmpfs: '{}' is NOT on RAM-backed storage. Performance will be degraded. "
-                "Set tmpfs.auto_mount: true in s2.yaml, or mount manually "
+    (void)size;
 #if defined(__linux__)
-                "(sudo mount -t tmpfs -o size={},mode=0700 tmpfs {})",
+    TE_LOG_WARN("tmpfs: '{}' is NOT on tmpfs. Performance will be degraded. "
+                "To fix: sudo mount -t tmpfs -o size={},mode=0700 tmpfs {} "
+                "or set tmpfs.auto_mount: true in s2.yaml",
                 path, size, path);
 #elif defined(__APPLE__)
-                "(hdiutil attach -nomount ram://N && diskutil mount -mountPoint {} /dev/diskN)",
-                path, path);
-    (void)size;
+    TE_LOG_WARN("tmpfs: '{}' is NOT on a RAM disk. Performance will be degraded. "
+                "To fix: set tmpfs.auto_mount: true in s2.yaml",
+                path);
 #elif defined(_WIN32)
-                "(install imdisk-toolkit or set auto_mount: true)",
+    TE_LOG_WARN("tmpfs: '{}' is NOT on a RAM disk. Performance will be degraded. "
+                "To fix: set tmpfs.auto_mount: true in s2.yaml",
                 path);
-    (void)size;
 #else
-                "",
-                path);
-    (void)size;
+    TE_LOG_WARN("tmpfs: '{}' is not verified as RAM-backed", path);
 #endif
 }
 
