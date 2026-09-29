@@ -40,7 +40,7 @@ tmpfs:
   ##
   ##   input              268435456   (256 MiB, fully resident)
   ##   status                 262656   (256 KiB + 512 B)
-  ##   output_reserve     134217728   (128 MiB steady state, held by the sweep)
+  ##   output_reserve     134217728   (128 MiB budgeted for <id>.txt + .meta.json)
   ##   xberg_temp_reserve  67108864   ( 64 MiB OCR scratch + disk spill)
   ##   ------------------------------
   ##   required           470024704   (448.25 MiB)
@@ -74,14 +74,10 @@ status:
 ## Content is streamed directly from xberg's JSON buffer to the file
 ## (zero intermediate std::string copy).
 ##
-## Neither S2 nor S1 unlinks the file after the read, so S2 bounds the directory
-## itself with a background sweep. retention_secs must stay well above S1's
-## call_timeout_ms (30000) or the sweep could delete an output a live request is
-## still entitled to read.
+## Nothing unlinks these files — neither S2 nor S1 — so the directory grows for
+## the life of the mount. Bounding it is an open decision.
 output:
   directory: /promptfence-tmp/output           # on tmpfs = RAM-speed writes
-  retention_secs: 300                          # 10x S1's 30s deadline; 0 disables the sweep
-  sweep_interval_secs: 30                      # how often the sweep walks the directory
 
 ## ---- Xberg extraction config ----
 ## Passed verbatim as JSON to xberg_extraction_config_from_json.

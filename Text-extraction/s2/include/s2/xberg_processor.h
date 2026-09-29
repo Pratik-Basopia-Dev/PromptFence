@@ -22,6 +22,8 @@ namespace s2 {
 struct extraction_result {
     te_status   status = te_status::extract_failed;
     std::string content;     ///< Extracted UTF-8 text (empty when streaming to file).
+    std::string metadata;    ///< JSON object: the result minus content, published
+                             ///< as <id>.meta.json for S3.
     uint64_t    content_size = 0; ///< Bytes of content written (set in both modes).
     int32_t     error_code = 0;   ///< Xberg error code, 0 on success.
     bool        partial = false;  ///< True if content was truncated (fwrite failure during stream).
@@ -121,7 +123,8 @@ bool parse_first_result(std::string_view json,
 bool parse_first_result_to_file(const char* json,
                                 std::FILE* content_out,
                                 std::size_t& content_size,
-                                bool& partial);
+                                bool& partial,
+                                std::string& metadata);
 
 }  // namespace detail
 

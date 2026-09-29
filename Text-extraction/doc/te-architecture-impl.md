@@ -94,19 +94,18 @@ completion_status: request_id, te_status, error_code, output_size
 Main thread ─── blocks on SIGINT/SIGTERM poll (100 ms)
 shm_reader  ─── 1 thread: polls pf_data ring → enqueue to request_queue
 worker 0..N ─── N threads (server.workers): dequeue → detect → extract → write
-output sweep ── 1 thread: unlinks aged <id>.txt (off the request path)
 spdlog      ─── 1 thread: async log writes
 xberg       ─── up to max_threads per worker (internal, inside libxberg_ffi.so)
 
-Peak threads: 1 + 1 + workers + 1 + 1 + (workers × xberg.concurrency.max_threads)
-Default:      1 + 1 + 4 + 1 + 1 + (4 × 2) = 16
+Peak threads: 1 + 1 + workers + 1 + (workers × xberg.concurrency.max_threads)
+Default:      1 + 1 + 4 + 1 + (4 × 2) = 15
 ```
 
 | Shared region | Writers | Mechanism | Lock needed? |
 |---|---|---|---|
 | `pf_data` | One S0 goroutine at a time | `Ring.Submit` is not thread-safe; S0 serialises it with `ringMu` | Yes (S0-side mutex) |
 | `pf_status` | Multiple S2 workers | `std::mutex` in `post()` | Yes (uncontended) |
-| Output files | Multiple S2 workers + sweep | Disjoint paths (`<id>.txt`); the sweep only unlinks aged entries | No |
+| Output files | Multiple S2 workers | Disjoint paths (`<id>.txt`, `<id>.meta.json`) | No |
 | `reclaim_pos` | Multiple S2 workers | `std::mutex` in `payload_reclaimer` | Yes (uncontended) |
 
 ---
@@ -164,9 +163,8 @@ only when `xberg_temp_dir` is on this mount.
 
 Xberg's temp I/O is redirected via `TMPDIR` (Unix) / `TEMP` (Windows) before workers start.
 
-Output files are swept by age (`output.retention_secs`, floored at 2× S1's
-`call_timeout_ms`) — nothing else deletes them, since S1 only reads. See
-[resource-lifecycle.md](../../docs/resource-lifecycle.md).
+Nothing deletes output files, so `output_reserve` is a budget rather than an enforced
+ceiling. See [resource-lifecycle.md](../../docs/resource-lifecycle.md).
 
 ---
 
@@ -232,7 +230,6 @@ Startup:                              Shutdown:
 | Tool | Use |
 |---|---|
 | `tools/inject_request.cpp` (`inject_request`) | Submit a file through the real production path — descriptor + payload into `pf_data`, then wait for the completion. |
-| `tools/monitor_memory.sh` | Sample `pfextractd` RSS every 200 ms to CSV. Start the daemon, then inject from another terminal. |
 
 ---
 

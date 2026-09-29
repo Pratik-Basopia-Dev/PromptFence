@@ -61,7 +61,7 @@ const (
 	maxPendingCompletions = 1024
 
 	// maxOutputBytes is the absolute ceiling on one extracted output file. It
-	// matches S2's own max_content_size (100 MB in s2-pfdemo.yaml), which is the
+	// matches S2's own max_content_size (100 MB in s2.yaml), which is the
 	// largest output S2 will produce: a file above it means the reported size or
 	// the file itself is wrong, and reading it would put unbounded bytes into a
 	// process whose memory bound is max_inflight x max_body_bytes. Extraction

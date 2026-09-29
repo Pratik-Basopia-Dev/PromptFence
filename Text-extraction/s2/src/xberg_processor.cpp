@@ -440,10 +440,12 @@ unescape_file_result json_unescape_to_file(std::string_view raw, std::FILE* out)
 bool parse_first_result_to_file(const char* j,
                                 std::FILE* content_out,
                                 std::size_t& content_size,
-                                bool& partial) {
+                                bool& partial,
+                                std::string& metadata) {
     const zstring_source s{j};
     std::size_t i = 0;
     partial = false;
+    metadata.clear();
     skip_ws(s, i);
     if (s.at_end(i) || s.at(i) != '[') return false;
     ++i;
@@ -483,11 +485,19 @@ bool parse_first_result_to_file(const char* j,
             continue;
         }
 
+        // metadata is captured, not skipped: it is published as <id>.meta.json for
+        // S3, which reads S2's output directory directly.  This is the one field
+        // besides content that has to be materialised.
+        if (key == "metadata") {
+            const std::size_t vb = i;
+            if (!skip_value(s, i)) return false;
+            metadata = s.slice(vb, i);
+            continue;
+        }
+
         // mime_type is skipped rather than unescaped: the worker uses the MIME
-        // te::detect resolved from the bytes, extraction_result has no MIME
-        // field, and nothing ever read the one this used to produce.  metadata
-        // is skipped for the same reason — its only consumer was a .meta.json
-        // file nobody opened.
+        // te::detect resolved from the bytes and extraction_result has no MIME
+        // field, so unescaping it would allocate for a value nobody reads.
         if (!skip_value(s, i)) return false;
     }
     return found_content;
@@ -660,7 +670,7 @@ extraction_result xberg_session::extract_to_file(std::span<const uint8_t> bytes,
     std::size_t content_size = 0;
     bool write_partial = false;
     const bool parsed = detail::parse_first_result_to_file(
-        results, content_out, content_size, write_partial);
+        results, content_out, content_size, write_partial, r.metadata);
 
     const auto t5 = clock::now();
 

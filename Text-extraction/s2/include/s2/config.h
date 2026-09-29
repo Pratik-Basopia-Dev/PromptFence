@@ -49,10 +49,10 @@ struct tmpfs_config {
     /// committed <id>.txt.  Naming the last two explicitly is what lets
     /// validate() reject a budget that cannot hold what the rest of the config
     /// permits, instead of discovering it as a run of failed fwrites that set
-    /// stop_te on clean traffic.  The default is the steady-state working set
-    /// the retention sweep (output.retention_secs) is expected to keep, not a
-    /// worst case: a single request may legitimately emit more, which is why
-    /// there is also headroom above the sum.
+    /// stop_te on clean traffic.  The default is a steady-state working set, not
+    /// a worst case: a single request may legitimately emit more, which is why
+    /// there is also headroom above the sum.  Nothing currently deletes output
+    /// files, so this reserve is a budget, not an enforced ceiling.
     std::size_t output_reserve = 128ull * 1024 * 1024;
 
     /// Bytes of the mount reserved for xberg's temp directory — OCR scratch
@@ -65,24 +65,6 @@ struct tmpfs_config {
 struct output_config {
     /// Output directory for extracted text files.  On tmpfs this is RAM-speed.
     std::string disk_dir;
-
-    /// Age in seconds after which a committed output file is deleted by the
-    /// background sweep.  0 disables the sweep entirely.
-    ///
-    /// S2 writes <id>.txt and S1 reads it; neither side unlinks it, so without
-    /// a bound the directory grows until the tmpfs is full.  S2 is the party
-    /// that can fix that alone: it owns the directory and knows what it wrote.
-    ///
-    /// The window must comfortably exceed S1's call_timeout_ms (30 s in
-    /// promptfence.yaml) or the sweep would delete a file S1 is still entitled
-    /// to read.  The default is 10x that, so a request that consumed its whole
-    /// deadline still has 4.5 minutes of slack.
-    uint32_t retention_secs = 300;
-
-    /// How often the sweep runs.  Must be > 0 and <= retention_secs when
-    /// retention is enabled, so no file can outlive its window by more than one
-    /// interval.
-    uint32_t sweep_interval_secs = 30;
 };
 
 struct queue_config {

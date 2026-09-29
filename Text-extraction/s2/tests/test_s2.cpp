@@ -43,6 +43,12 @@ static std::string test_root() {
     return root;
 }
 
+/// Read a whole file, for asserting on published output.
+static std::string slurp(const std::filesystem::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), {});
+}
+
 class S2TestEnvironment : public ::testing::Environment {
 public:
     void SetUp() override {
@@ -653,7 +659,7 @@ TEST(OutputWriter, DiskModeWritesOnePublishedFilePerRequest) {
 
     s2::output_writer w(s2::output_config{dir.string()});
 
-    auto r = w.write(123, "hello world");
+    auto r = w.write(123, "hello world", "{}");
     ASSERT_TRUE(r.ok());
     EXPECT_EQ(r.size, 11u);
 
@@ -672,12 +678,12 @@ TEST(OutputWriter, DiskModeHandlesEmptyAndBinaryContent) {
     auto dir = std::filesystem::path(test_root()) / uniq("diskbin");
     s2::output_writer w(s2::output_config{dir.string()});
 
-    EXPECT_TRUE(w.write(1, "").ok());
+    EXPECT_TRUE(w.write(1, "", "{}").ok());
     EXPECT_TRUE(std::filesystem::exists(dir / "1.txt"));
     EXPECT_EQ(std::filesystem::file_size(dir / "1.txt"), 0u);
 
     const std::string bin("a\0b\nc", 5);
-    ASSERT_TRUE(w.write(2, bin).ok());
+    ASSERT_TRUE(w.write(2, bin, "{}").ok());
     std::ifstream in(dir / "2.txt", std::ios::binary);
     std::string got((std::istreambuf_iterator<char>(in)), {});
     EXPECT_EQ(got, bin);
@@ -774,7 +780,9 @@ TEST(OutputWriter, StreamingParseFirstResultToFile) {
     // the worker uses te::detect's MIME and nothing ever read the metadata.
     const std::string json = R"([{"content":"hello\nworld","mime_type":"text/plain","metadata":{"pages":1}}])";
 
-    bool ok = s2::detail::parse_first_result_to_file(json.c_str(), f, content_size, partial);
+    std::string meta;
+    bool ok = s2::detail::parse_first_result_to_file(json.c_str(), f, content_size,
+                                                     partial, meta);
     std::fclose(f);
 
     ASSERT_TRUE(ok);
@@ -817,7 +825,7 @@ TEST(OutputWriter, OpenContentAndCommit) {
     const std::string content = "streamed content via open/commit\n";
     std::fwrite(content.data(), 1, content.size(), f);
 
-    auto r = w.commit_content(456, f, content.size());
+    auto r = w.commit_content(456, "{}", f, content.size());
     ASSERT_TRUE(r.ok());
     EXPECT_EQ(r.size, content.size());
 
@@ -830,9 +838,7 @@ TEST(OutputWriter, OpenContentAndCommit) {
     std::filesystem::remove_all(dir);
 }
 
-TEST(OutputWriter, CommitContentWritesNoSecondFile) {
-    // The .meta.json companion file had no reader on either side of the
-    // protocol; a commit must now leave exactly one file behind.
+TEST(OutputWriter, CommitContentPublishesMetadataCompanion) {
     auto dir = std::filesystem::path(test_root()) / uniq("commit_meta");
     s2::output_writer w(s2::output_config{dir.string()});
 
@@ -840,12 +846,19 @@ TEST(OutputWriter, CommitContentWritesNoSecondFile) {
     ASSERT_NE(f, nullptr);
     std::fwrite("data", 1, 4, f);
 
-    ASSERT_TRUE(w.commit_content(789, f, 4).ok());
+    ASSERT_TRUE(w.commit_content(789, R"({"pages":3})", f, 4).ok());
 
-    EXPECT_FALSE(std::filesystem::exists(dir / "789.meta.json"));
+    // S3 reads this directory directly.  Nothing in this repo opens the
+    // .meta.json — S1 is specified never to read S2's output files — which is
+    // exactly why the contract has to be asserted here.
+    ASSERT_TRUE(std::filesystem::exists(dir / "789.meta.json"));
+    EXPECT_EQ(slurp(dir / "789.meta.json"), R"({"pages":3})");
+    EXPECT_EQ(slurp(dir / "789.txt"), "data");
+
+    // The pair and nothing else: no .part may survive.
     std::size_t files = 0;
     for (const auto& e : std::filesystem::directory_iterator(dir)) { (void)e; ++files; }
-    EXPECT_EQ(files, 1u);
+    EXPECT_EQ(files, 2u);
 
     std::filesystem::remove_all(dir);
 }
@@ -858,7 +871,7 @@ TEST(OutputWriter, CommitContentAtomicNoPartFileRemains) {
     ASSERT_NE(f, nullptr);
     std::fwrite("atomic test", 1, 11, f);
 
-    w.commit_content(999, f, 11);
+    w.commit_content(999, "{}", f, 11);
 
     // No .part file should remain.
     EXPECT_FALSE(std::filesystem::exists(dir / "999.txt.part"));
@@ -923,7 +936,9 @@ TEST(Streaming, ParseToFilePartialPropagated) {
     // Content must exceed the streaming buffer to trigger an fwrite to /dev/full.
     const std::string big_content(512 * 1024, 'X');
     const std::string json = "[{\"content\":\"" + big_content + "\",\"mime_type\":\"text/plain\"}]";
-    bool ok = s2::detail::parse_first_result_to_file(json.c_str(), f, content_size, partial);
+    std::string meta;
+    bool ok = s2::detail::parse_first_result_to_file(json.c_str(), f, content_size,
+                                                     partial, meta);
     std::fclose(f);
 
     EXPECT_TRUE(ok);  // parsing succeeded
@@ -940,9 +955,10 @@ TEST(Streaming, ParseToFileNotPartialOnSuccess) {
 
     std::size_t content_size = 0;
     bool partial = false;
+    std::string meta;
     bool ok = s2::detail::parse_first_result_to_file(
         R"([{"content":"hello","mime_type":"text/plain"}])",
-        f, content_size, partial);
+        f, content_size, partial, meta);
     std::fclose(f);
 
     EXPECT_TRUE(ok);
@@ -1993,7 +2009,7 @@ TEST(OutputCoverage, DiskWriteToReadOnlyDirFails) {
     std::filesystem::permissions(dir, std::filesystem::perms::owner_read |
                                       std::filesystem::perms::owner_exec);
     s2::output_writer w(s2::output_config{dir.string()});
-    auto r = w.write(1, "hello");
+    auto r = w.write(1, "hello", "{}");
     EXPECT_FALSE(r.ok());
     std::filesystem::permissions(dir, std::filesystem::perms::all);
     std::filesystem::remove_all(dir);
@@ -2116,16 +2132,56 @@ TEST(JsonUnescape, DoubleBackslashBeforeQuote) {
 
 // ---- parse_first_result edge cases ----
 
-TEST(ParseResult, MetadataObjectIsSkippedNotCaptured) {
-    // The metadata object used to be copied out into a .meta.json file no reader
-    // ever opened.  It must still be traversed correctly — the content key comes
-    // after it here — but nothing about it is kept.
+TEST(ParseResult, MetadataObjectIsTraversedAndContentStillFound) {
+    // The metadata object sits before the content key, so a parser mis-tracking
+    // nesting while stepping over it would lose the content.
     std::string content, mime;
     ASSERT_TRUE(s2::detail::parse_first_result(
         R"([{"metadata":{"key":"val","n":42},"content":"hello","mime_type":"text/plain"}])",
         content, mime));
     EXPECT_EQ(content, "hello");
     EXPECT_EQ(mime, "text/plain");
+}
+
+TEST(ParseResult, MetadataIsCapturedVerbatimForS3) {
+    // The streaming path is the production one, and it must hand the metadata
+    // object back byte-for-byte: S3 parses it, so re-serialising it here would be
+    // a second chance to corrupt it.
+    const auto p = std::filesystem::path(test_root()) / uniq("metacap");
+    std::filesystem::create_directories(p.parent_path());
+    std::FILE* f = std::fopen(p.string().c_str(), "wb");
+    ASSERT_NE(f, nullptr);
+
+    std::size_t content_size = 0;
+    bool partial = false;
+    std::string meta;
+    ASSERT_TRUE(s2::detail::parse_first_result_to_file(
+        R"([{"metadata":{"key":"val","nested":{"n":42},"arr":[1,2]},"content":"hi"}])",
+        f, content_size, partial, meta));
+    std::fclose(f);
+
+    EXPECT_EQ(meta, R"({"key":"val","nested":{"n":42},"arr":[1,2]})");
+    EXPECT_EQ(slurp(p), "hi");
+    std::filesystem::remove(p);
+}
+
+TEST(ParseResult, MissingMetadataYieldsEmptyNotStale) {
+    // A result with no metadata key must clear the out-param.  Leaving a previous
+    // value in place would publish one request's structure under another's id.
+    const auto p = std::filesystem::path(test_root()) / uniq("metanone");
+    std::filesystem::create_directories(p.parent_path());
+    std::FILE* f = std::fopen(p.string().c_str(), "wb");
+    ASSERT_NE(f, nullptr);
+
+    std::size_t content_size = 0;
+    bool partial = false;
+    std::string meta = R"({"stale":true})";
+    ASSERT_TRUE(s2::detail::parse_first_result_to_file(
+        R"([{"content":"hi"}])", f, content_size, partial, meta));
+    std::fclose(f);
+
+    EXPECT_TRUE(meta.empty()) << "stale metadata survived: " << meta;
+    std::filesystem::remove(p);
 }
 
 TEST(ParseResult, ContentIsNumberNotString) {
@@ -2365,19 +2421,16 @@ TEST(Config, YamlFloatBecomesJsonNumber) {
 
 // ---- output_writer additional coverage ----
 
-TEST(OutputWriter, DiskModeWritesNoMetadataFile) {
-    // S1 opens <id>.txt and nothing else; the .meta.json companion cost four
-    // syscalls and a tmpfs file per request for a reader that did not exist.
+TEST(OutputWriter, DiskModeWritesTheMetadataCompanion) {
     auto dir = std::filesystem::path(test_root()) / uniq("diskmeta");
     s2::output_writer w(s2::output_config{dir.string()});
 
-    auto r = w.write(42, "content text");
+    auto r = w.write(42, "content text", R"({"lang":"en"})");
     ASSERT_TRUE(r.ok());
 
-    EXPECT_FALSE(std::filesystem::exists(dir / "42.meta.json"));
-    std::size_t files = 0;
-    for (const auto& e : std::filesystem::directory_iterator(dir)) { (void)e; ++files; }
-    EXPECT_EQ(files, 1u);
+    ASSERT_TRUE(std::filesystem::exists(dir / "42.meta.json"));
+    EXPECT_EQ(slurp(dir / "42.meta.json"), R"({"lang":"en"})");
+    EXPECT_EQ(slurp(dir / "42.txt"), "content text");
     std::filesystem::remove_all(dir);
 }
 
@@ -2708,7 +2761,7 @@ TEST(OutputWriter, DiskModeWriteDoesNotLeavePartFile) {
     auto dir = std::filesystem::path(test_root()) / uniq("disknopart");
     s2::output_writer w(s2::output_config{dir.string()});
 
-    auto r = w.write(99, "content");
+    auto r = w.write(99, "content", "{}");
     ASSERT_TRUE(r.ok());
 
     // Verify no .part files survive.
@@ -2724,7 +2777,7 @@ TEST(OutputWriter, DiskModeMultipleRequestsProduceDistinctFiles) {
     s2::output_writer w(s2::output_config{dir.string()});
 
     for (uint64_t i = 1; i <= 10; ++i) {
-        auto r = w.write(i, "content " + std::to_string(i));
+        auto r = w.write(i, "content " + std::to_string(i), "{}");
         ASSERT_TRUE(r.ok()) << "request " << i;
     }
 
@@ -3578,87 +3631,6 @@ TEST(Config, TmpfsBudgetIgnoresXbergReserveWhenTempDirIsElsewhere) {
 }
 
 // ==========================================================================
-// C2 — output retention
-// ==========================================================================
-
-TEST(Config, OutputRetentionFieldsParsedAndBounded) {
-    auto p = write_yaml(minimal_yaml());
-    auto cfg = s2::server_config::load(p.string());
-    std::filesystem::remove(p);
-
-    EXPECT_EQ(cfg.output.retention_secs, 300u);
-    EXPECT_EQ(cfg.output.sweep_interval_secs, 30u);
-    EXPECT_NO_THROW(cfg.validate());
-
-    // Shorter than S1's call_timeout_ms (30 s) would race a reader that has not
-    // given up yet.
-    cfg.output.retention_secs = 10;
-    EXPECT_THROW(cfg.validate(), std::runtime_error);
-
-    // A sweep slower than the window lets files outlive it by a whole interval.
-    cfg.output.retention_secs = 60;
-    cfg.output.sweep_interval_secs = 120;
-    EXPECT_THROW(cfg.validate(), std::runtime_error);
-
-    // 0 is an explicit opt-out and must not drag the interval checks in.
-    cfg.output.retention_secs = 0;
-    EXPECT_NO_THROW(cfg.validate());
-}
-
-TEST(OutputRetention, SweepDeletesAgedOutputsAndKeepsFreshOnes) {
-    auto dir = std::filesystem::path(test_root()) / uniq("retain");
-    // A one-second window is below the 60 s floor server_config::validate()
-    // enforces, which is deliberate: the floor is config policy, and the sweep
-    // itself only needs a window a test can outlive.  The interval is an hour so
-    // the background thread cannot race the sweep_once() below.
-    s2::output_writer w(s2::output_config{dir.string(), 1, 3600});
-
-    ASSERT_TRUE(w.write(1, "aged output").ok());
-    { std::ofstream keep(dir / "keepme.log"); keep << "not an output file"; }
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
-    ASSERT_TRUE(w.write(2, "fresh output").ok());
-
-    EXPECT_EQ(w.sweep_once(), 1u);
-    EXPECT_FALSE(std::filesystem::exists(dir / "1.txt"));
-    EXPECT_TRUE(std::filesystem::exists(dir / "2.txt"));
-    // A misconfigured output.directory must not turn the sweep into a shredder.
-    EXPECT_TRUE(std::filesystem::exists(dir / "keepme.log"));
-
-    std::filesystem::remove_all(dir);
-}
-
-TEST(OutputRetention, SweepRemovesOrphanedPartFiles) {
-    // An extraction that fails leaves its .part behind; nothing else reaps it.
-    auto dir = std::filesystem::path(test_root()) / uniq("retainpart");
-    s2::output_writer w(s2::output_config{dir.string(), 1, 3600});
-
-    std::FILE* f = w.open_content(55);
-    ASSERT_NE(f, nullptr);
-    std::fwrite("abandoned", 1, 9, f);
-    std::fclose(f);
-    ASSERT_TRUE(std::filesystem::exists(dir / "55.txt.part"));
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
-    EXPECT_EQ(w.sweep_once(), 1u);
-    EXPECT_FALSE(std::filesystem::exists(dir / "55.txt.part"));
-
-    std::filesystem::remove_all(dir);
-}
-
-TEST(OutputRetention, ZeroRetentionDisablesTheSweepEntirely) {
-    auto dir = std::filesystem::path(test_root()) / uniq("retainoff");
-    s2::output_writer w(s2::output_config{dir.string(), 0, 30});
-
-    ASSERT_TRUE(w.write(9, "kept forever").ok());
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    EXPECT_EQ(w.sweep_once(), 0u);
-    EXPECT_TRUE(std::filesystem::exists(dir / "9.txt"));
-
-    std::filesystem::remove_all(dir);
-}
-
-// ==========================================================================
 // I1 — streaming buffer and stdio buffer sizes
 // ==========================================================================
 
@@ -3668,7 +3640,7 @@ TEST(OutputWriter, StreamingFileGetsALargeStdioBuffer) {
     // buffer nothing has reached the file yet, which is the same property that
     // turns 3,072 write(2) calls on a 12 MB extraction into ~48.
     auto dir = std::filesystem::path(test_root()) / uniq("vbuf");
-    s2::output_writer w(s2::output_config{dir.string(), 0, 30});
+    s2::output_writer w(s2::output_config{dir.string()});
 
     std::FILE* f = w.open_content(7);
     ASSERT_NE(f, nullptr);
@@ -3677,7 +3649,7 @@ TEST(OutputWriter, StreamingFileGetsALargeStdioBuffer) {
 
     EXPECT_EQ(std::filesystem::file_size(dir / "7.txt.part"), 0u);
 
-    ASSERT_TRUE(w.commit_content(7, f, chunk.size()).ok());
+    ASSERT_TRUE(w.commit_content(7, "{}", f, chunk.size()).ok());
     EXPECT_EQ(std::filesystem::file_size(dir / "7.txt"), chunk.size());
 
     std::filesystem::remove_all(dir);
@@ -3746,7 +3718,8 @@ TEST(Streaming, ParseToFileStopsAtTheTerminatorWithoutReadingPast) {
     ASSERT_NE(f, nullptr);
     std::size_t content_size = 0;
     bool partial = false;
-    EXPECT_FALSE(s2::detail::parse_first_result_to_file(j, f, content_size, partial));
+    std::string meta;
+    EXPECT_FALSE(s2::detail::parse_first_result_to_file(j, f, content_size, partial, meta));
     std::fclose(f);
     std::filesystem::remove(p);
 

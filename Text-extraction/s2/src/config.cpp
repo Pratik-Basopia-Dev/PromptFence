@@ -110,14 +110,6 @@ constexpr const char* kDefaultXbergJson =
 /// time.
 constexpr std::size_t kQueueSlotsPerWorker = 4;
 
-/// Floor on output.retention_secs.
-///
-/// S1's call_timeout_ms is 30 s, so a request can legitimately still be waiting
-/// for its output 30 s after S2 committed it.  Anything at or below that would
-/// make the sweep race a reader that has not given up yet; 2x is the smallest
-/// window that cannot.
-constexpr uint32_t kMinRetentionSecs = 60;
-
 }  // namespace
 
 server_config server_config::load(const std::string& path) {
@@ -141,10 +133,6 @@ server_config server_config::load(const std::string& path) {
 
     if (const auto out = root["output"]) {
         cfg.output.disk_dir = out["directory"].as<std::string>("");
-        cfg.output.retention_secs =
-            out["retention_secs"].as<uint32_t>(cfg.output.retention_secs);
-        cfg.output.sweep_interval_secs =
-            out["sweep_interval_secs"].as<uint32_t>(cfg.output.sweep_interval_secs);
     }
 
     if (const auto q = root["queue"])
@@ -220,26 +208,6 @@ void server_config::validate() const {
 
     if (output.disk_dir.empty())
         throw std::runtime_error("output.directory is required");
-
-    // Nothing else unlinks the output, so a disabled sweep is a deliberate
-    // choice (tests, or a deployment where something outside S2 reaps the
-    // directory) rather than the default.  When it is on, the window has to be
-    // wider than the reader's own deadline.
-    if (output.retention_secs != 0) {
-        if (output.retention_secs < kMinRetentionSecs)
-            throw std::runtime_error(
-                "output.retention_secs must be at least 60: S1 waits up to "
-                "call_timeout_ms (30s) for an output, so a shorter window "
-                "would let the sweep delete a file a live request still needs");
-        if (output.sweep_interval_secs == 0)
-            throw std::runtime_error(
-                "output.sweep_interval_secs must be > 0 when retention is enabled");
-        if (output.sweep_interval_secs > output.retention_secs)
-            throw std::runtime_error(
-                "output.sweep_interval_secs must not exceed "
-                "output.retention_secs, or files outlive their window by a "
-                "whole interval");
-    }
 
     // queue.capacity == 0 means "derive from workers" and load() has already
     // resolved it; reaching here with 0 means a hand-built config, which would

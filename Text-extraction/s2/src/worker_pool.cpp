@@ -153,7 +153,8 @@ void worker_pool::handle(const request_descriptor& desc, xberg_session& session)
                 } else {
                     // Step 3: Commit the content file (.part → final).
                     const auto wr = writer_.commit_content(
-                        desc.request_id, content_file, result.content_size);
+                        desc.request_id, result.metadata, content_file,
+                        result.content_size);
                     st.status      = wr.status;
                     st.output_size = wr.size;
                     if (result.partial) {

@@ -8,7 +8,6 @@
 #include "te/log.h"
 
 #include <cerrno>
-#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -32,27 +31,10 @@ constexpr std::size_t kStdioBufSize = 256 * 1024;
 /// request id, ".txt.part", and the NUL.
 constexpr std::size_t kMaxNameLen = sizeof("/18446744073709551615.txt.part");
 
-/// True only for the names this writer creates: a decimal request id followed by
-/// ".txt" or ".txt.part".
-///
-/// The retention sweep consults this before unlinking anything.  output.directory
-/// is operator-supplied and could point somewhere shared by mistake, and a sweep
-/// that deleted whatever it found there would turn a configuration typo into
-/// data loss outside S2's own state.
-bool is_output_name(std::string_view name) noexcept {
-    std::size_t i = 0;
-    while (i < name.size() && name[i] >= '0' && name[i] <= '9') ++i;
-    if (i == 0) return false;
-    const std::string_view rest = name.substr(i);
-    return rest == ".txt" || rest == ".txt.part";
-}
-
 }  // namespace
 
 output_writer::output_writer(const output_config& cfg)
-    : dir_(cfg.disk_dir),
-      retention_secs_(cfg.retention_secs),
-      sweep_interval_secs_(cfg.sweep_interval_secs) {
+    : dir_(cfg.disk_dir) {
     if (dir_.empty())
         throw std::runtime_error("output.directory is required");
 
@@ -68,25 +50,7 @@ output_writer::output_writer(const output_config& cfg)
         throw std::runtime_error("cannot create output directory '" +
                                  dir_ + "': " + ec.message());
 
-    if (retention_secs_ != 0) {
-        // The sweep runs on its own thread rather than piggybacking on a
-        // request: it stats every file in the directory, and putting that on the
-        // extraction path would add a variable number of syscalls to requests
-        // that have nothing to do with the files being reaped.
-        sweeper_ = std::thread(&output_writer::sweep_loop, this);
-    }
-
-    TE_LOG_INFO("output_writer: dir={} retention_secs={} sweep_interval_secs={}",
-                dir_, retention_secs_, sweep_interval_secs_);
-}
-
-output_writer::~output_writer() {
-    {
-        std::lock_guard<std::mutex> lk(sweep_mu_);
-        sweep_stop_ = true;
-    }
-    sweep_cv_.notify_all();
-    if (sweeper_.joinable()) sweeper_.join();
+    TE_LOG_INFO("output_writer: dir={}", dir_);
 }
 
 void output_writer::build_path(char* buf, uint64_t id, const char* suffix) const noexcept {
@@ -131,7 +95,8 @@ static bool write_file_atomic(const char* final_path,
 // -- write(): pre-unescaped content (non-streaming path) ---------------------
 
 output_writer::write_result output_writer::write(uint64_t request_id,
-                                                 std::string_view content) {
+                                                 std::string_view content,
+                                                 std::string_view metadata) {
     char final_path[kPathMax];
     char part_path[kPathMax];
     build_path(final_path, request_id, ".txt");
@@ -143,7 +108,29 @@ output_writer::write_result output_writer::write(uint64_t request_id,
         return {0, te_status::output_failed};
     }
 
+    if (!write_metadata(request_id, metadata)) {
+        return {0, te_status::output_failed};
+    }
+
     return {content.size(), te_status::passed};
+}
+
+/// Write <id>.meta.json next to the content.  Separate from the content write so
+/// both paths publish the pair the same way, and so a metadata failure is
+/// reported rather than leaving a content file with no companion.
+bool output_writer::write_metadata(uint64_t request_id,
+                                  std::string_view metadata) noexcept {
+    char meta_final[kPathMax];
+    char meta_part[kPathMax];
+    build_path(meta_final, request_id, ".meta.json");
+    build_path(meta_part, request_id, ".meta.json.part");
+
+    if (!write_file_atomic(meta_final, meta_part, metadata)) {
+        TE_LOG_ERROR("output_writer: metadata write failed for request {}",
+                     request_id);
+        return false;
+    }
+    return true;
 }
 
 // -- Streaming path: open → caller writes via FILE* → commit -----------------
@@ -170,6 +157,7 @@ std::FILE* output_writer::open_content(uint64_t request_id) {
 
 output_writer::write_result output_writer::commit_content(
     uint64_t request_id,
+    std::string_view metadata,
     std::FILE* content_file,
     uint64_t content_size) {
 
@@ -200,59 +188,16 @@ output_writer::write_result output_writer::commit_content(
         return {0, te_status::output_failed};
     }
 
-    TE_LOG_DEBUG("output_writer: request={} content={}", request_id, content_size);
+    // Metadata after the content is published: S3 treats <id>.txt as the thing
+    // that exists, and a metadata failure must not leave a published content file
+    // looking complete.
+    if (!write_metadata(request_id, metadata)) {
+        return {0, te_status::output_failed};
+    }
+
+    TE_LOG_DEBUG("output_writer: request={} content={} metadata={}",
+                 request_id, content_size, metadata.size());
     return {content_size, te_status::passed};
-}
-
-// -- Retention sweep ---------------------------------------------------------
-
-std::size_t output_writer::sweep_once() noexcept {
-    if (retention_secs_ == 0) return 0;
-
-    // file_time_type's own clock avoids converting mtimes to a system epoch,
-    // which C++17 gives no portable way to do.
-    const auto cutoff = std::filesystem::file_time_type::clock::now() -
-                        std::chrono::seconds(retention_secs_);
-
-    std::size_t removed = 0;
-    std::error_code ec;
-    for (std::filesystem::directory_iterator it(dir_, ec), end;
-         !ec && it != end; it.increment(ec)) {
-        const std::filesystem::directory_entry& entry = *it;
-
-        if (!is_output_name(entry.path().filename().string())) continue;
-
-        std::error_code st_ec;
-        if (!entry.is_regular_file(st_ec) || st_ec) continue;
-        const auto mtime = entry.last_write_time(st_ec);
-        if (st_ec) continue;
-        // An age test also covers the .part of an extraction still in progress:
-        // xberg's own extraction_timeout_secs is 30, well inside the retention
-        // floor of 60, so a file this old is not being written any more.
-        if (mtime >= cutoff) continue;
-
-        std::error_code rm_ec;
-        if (std::filesystem::remove(entry.path(), rm_ec) && !rm_ec) ++removed;
-    }
-
-    if (removed != 0)
-        TE_LOG_INFO("output_writer: retention sweep removed {} files older than {}s",
-                    removed, retention_secs_);
-    return removed;
-}
-
-void output_writer::sweep_loop() noexcept {
-    std::unique_lock<std::mutex> lk(sweep_mu_);
-    for (;;) {
-        sweep_cv_.wait_for(lk, std::chrono::seconds(sweep_interval_secs_),
-                           [this] { return sweep_stop_; });
-        if (sweep_stop_) return;
-        // Released across the sweep so a shutdown does not wait behind a
-        // directory walk.
-        lk.unlock();
-        sweep_once();
-        lk.lock();
-    }
 }
 
 }  // namespace s2

@@ -44,30 +44,31 @@ the whole region is permanently un-submittable, and that is reported distinctly.
 
 ## 2. Extracted text files (`output.directory`)
 
-S2 writes `<id>.txt`; S1 reads it. **Neither deletes it**, so S2 sweeps on a background
-thread — no syscalls are added to the extraction path.
+S2 writes two files per request and S1 reads one of them:
 
 ```mermaid
 sequenceDiagram
     participant Worker as S2 worker
     participant Disk as output dir (tmpfs)
     participant S1
-    participant Sweep as S2 sweep thread
+    participant S3
 
     Worker->>Disk: write <id>.txt.part, rename → <id>.txt
+    Worker->>Disk: write <id>.meta.json
     Worker->>S1: completion (status, output_size, flags)
     S1->>Disk: read <id>.txt
-    loop every sweep_interval_secs
-        Sweep->>Disk: unlink <id>.txt older than retention_secs
-        Sweep->>Disk: unlink orphaned *.part
-    end
+    S3->>Disk: read <id>.txt + <id>.meta.json
 ```
 
-Retention is age-based because age *is* a byte bound (bytes ≤ retention × throughput) and
-it maps directly onto the safety property: **an output must not be deleted before S1 could
-read it.** `retention_secs` is floored at 60 s — twice S1's `call_timeout_ms` — and the
-sweep only unlinks names matching `<digits>.txt[.part]`, so a mistyped `output.directory`
-cannot become a file shredder.
+`<id>.meta.json` carries everything from the Xberg result except the content. Nothing in
+this repo opens it, and that is by design: S1 is specified to receive
+`{request_id, te_status}` and to **never** read S2's output files — S3 is the consumer and
+reads the directory directly. It is a service interface waiting on its other end, not an
+unused artefact.
+
+**Nothing deletes these files.** S2 writes them, S1 reads one, and neither unlinks, so the
+directory grows for the life of the mount. `output_reserve` in the tmpfs budget below is
+therefore a *budget*, not an enforced ceiling. Bounding it is an open decision.
 
 ## 3. The RAM-backed budget
 
@@ -123,7 +124,6 @@ had been seen.
 | `queue.capacity` | `s2.yaml` | Admitted-but-not-started backlog; `0` derives `4 × workers` |
 | `max_input_bytes` | `s2.yaml` limits | One input document |
 | `max_content_size` | `s2.yaml` xberg | One extracted output |
-| `retention_secs` | `s2.yaml` output | How long outputs survive; `0` disables the sweep |
 | `tmpfs.size` + the two reserves | `s2.yaml` | Total RAM-backed storage |
 
 Two invariants worth stating because nothing enforces them across the process boundary:

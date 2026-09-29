@@ -42,8 +42,6 @@ status:
 
 output:
   directory: /promptfence-test-tmp/output        # extracted <id>.txt files
-  retention_secs: 60                            # floor: 2x S1's call_timeout_ms (30s)
-  sweep_interval_secs: 10
 
 ## ---- Xberg extraction config ----
 xberg:
