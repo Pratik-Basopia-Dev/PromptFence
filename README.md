@@ -26,6 +26,8 @@ interception/    S0 — Interception & Enforcement (Go), the implemented data-pl
 - **[interception/](interception/)** — the S0 service, the only component implemented so
   far. See **[interception/docs/core-architecture.md](interception/docs/core-architecture.md)**
   to build, run, and understand it.
+- **[docs/resource-lifecycle.md](docs/resource-lifecycle.md)** — what bounds memory across
+  the pipeline, and the two reclamation protocols (payload bytes, extracted files).
 
 ## Service map (at a glance)
 

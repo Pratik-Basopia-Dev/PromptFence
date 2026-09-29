@@ -7,3 +7,13 @@ bin/
 # Run: ./scripts/fetch-tooling.sh
 3p/
 .claude/*
+
+# Editor state and scratch
+.vscode/
+*.swp
+*.swo
+*~
+
+# CMake build trees
+build/
+build-*/

@@ -22,6 +22,11 @@ namespace s2 {
 /// cannot be the thing that outlives the mapping.
 struct work_item {
     request_descriptor desc;
+    /// Ring index this descriptor came from.  Carried so the worker can report
+    /// the payload reclaimable once it is finished reading it — `read_pos` has
+    /// already moved past this slot by then, so the index cannot be recovered
+    /// from the ring.
+    uint64_t index = 0;
 };
 
 /// MPMC queue.  The reader enqueues; every worker dequeues.

@@ -51,3 +51,53 @@ func TestReadHelloTruncated(t *testing.T) {
 		t.Fatal("expected error on empty/truncated hello")
 	}
 }
+
+// countingWriter records how many Write calls a marshaller makes. On a UDS every
+// call is a syscall the peer answers with a read, so the count is the cost.
+type countingWriter struct {
+	buf    bytes.Buffer
+	writes int
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	c.writes++
+	return c.buf.Write(p)
+}
+
+// TestWriteControlVerdictSingleWrite pins M4: the verdict is one syscall, not one
+// per field. It also pins the wire layout byte-for-byte, because the whole point
+// of buffering is that the peer cannot tell the difference.
+func TestWriteControlVerdictSingleWrite(t *testing.T) {
+	var w countingWriter
+	if err := writeControlVerdict(&w, "redact", "pii"); err != nil {
+		t.Fatalf("writeControlVerdict: %v", err)
+	}
+	if w.writes != 1 {
+		t.Fatalf("writeControlVerdict made %d Write calls, want 1", w.writes)
+	}
+	want := []byte{msgVerdict, 0, 6, 'r', 'e', 'd', 'a', 'c', 't', 0, 3, 'p', 'i', 'i'}
+	if got := w.buf.Bytes(); !bytes.Equal(got, want) {
+		t.Fatalf("wire bytes = %v, want %v", got, want)
+	}
+	action, reason, err := readControlVerdict(&w.buf)
+	if err != nil || action != "redact" || reason != "pii" {
+		t.Fatalf("readControlVerdict = (%q,%q,%v), want (redact,pii,nil)", action, reason, err)
+	}
+}
+
+// TestWriteControlVerdictRejectsOversizedStrings keeps the length guards that
+// writeStr used to apply on this path: the u16 length prefix cannot carry more,
+// and an over-long field must error rather than truncate on the wire.
+func TestWriteControlVerdictRejectsOversizedStrings(t *testing.T) {
+	long := string(make([]byte, maxCtlString+1))
+	var w countingWriter
+	if err := writeControlVerdict(&w, long, "ok"); err == nil {
+		t.Fatal("expected an error for an oversized action")
+	}
+	if err := writeControlVerdict(&w, "ok", long); err == nil {
+		t.Fatal("expected an error for an oversized reason")
+	}
+	if w.writes != 0 {
+		t.Fatalf("a rejected verdict wrote %d times, want 0 (no partial frame)", w.writes)
+	}
+}

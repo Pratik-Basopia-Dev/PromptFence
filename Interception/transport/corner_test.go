@@ -3,6 +3,7 @@ package transport
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"io"
 	"net"
 	"path/filepath"
@@ -182,15 +183,81 @@ func TestSHMClientDoubleClose(t *testing.T) {
 
 func TestSubmitRoundTrip(t *testing.T) {
 	var buf bytes.Buffer
-	if err := writeSubmit(&buf, 42); err != nil {
+	if err := writeSubmit(&buf, []uint64{42}); err != nil {
 		t.Fatal(err)
 	}
-	id, err := readSubmit(&buf)
+	ids, err := readSubmit(&buf)
 	if err != nil {
 		t.Fatalf("readSubmit: %v", err)
 	}
-	if id != 42 {
-		t.Fatalf("readSubmit = %d, want 42", id)
+	if len(ids) != 1 || ids[0] != 42 {
+		t.Fatalf("readSubmit = %v, want [42]", ids)
+	}
+}
+
+// TestSubmitBatchRoundTrip covers the multi-file case: one intercept carrying
+// several attachments becomes several pf_data entries in one submit, and order
+// must survive so S1 can report failures by batch position.
+func TestSubmitBatchRoundTrip(t *testing.T) {
+	var buf bytes.Buffer
+	want := []uint64{7, 1 << 40, 3, 0}
+	if err := writeSubmit(&buf, want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readSubmit(&buf)
+	if err != nil {
+		t.Fatalf("readSubmit: %v", err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("readSubmit returned %d ids, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("id[%d] = %d, want %d (order not preserved)", i, got[i], want[i])
+		}
+	}
+}
+
+func TestWriteSubmitRejectsEmptyBatch(t *testing.T) {
+	var buf bytes.Buffer
+	if err := writeSubmit(&buf, nil); err == nil {
+		t.Fatal("expected error for an empty submit batch")
+	}
+}
+
+func TestWriteSubmitRejectsOversizedBatch(t *testing.T) {
+	var buf bytes.Buffer
+	if err := writeSubmit(&buf, make([]uint64, maxSubmitBatch+1)); err == nil {
+		t.Fatalf("expected error for a batch above %d", maxSubmitBatch)
+	}
+}
+
+func TestReadSubmitRejectsZeroCount(t *testing.T) {
+	buf := bytes.NewBuffer([]byte{msgSubmit, 0, 0})
+	if _, err := readSubmit(buf); err == nil {
+		t.Fatal("expected error for a zero-count submit")
+	}
+}
+
+func TestReadSubmitRejectsOversizedCount(t *testing.T) {
+	var hdr [3]byte
+	hdr[0] = msgSubmit
+	binary.BigEndian.PutUint16(hdr[1:], uint16(maxSubmitBatch+1))
+	buf := bytes.NewBuffer(hdr[:])
+	if _, err := readSubmit(buf); err == nil {
+		t.Fatalf("expected error for a declared count above %d", maxSubmitBatch)
+	}
+}
+
+func TestReadSubmitTruncatedBatchBody(t *testing.T) {
+	// Declares 3 IDs, supplies one.
+	var hdr [3]byte
+	hdr[0] = msgSubmit
+	binary.BigEndian.PutUint16(hdr[1:], 3)
+	buf := bytes.NewBuffer(hdr[:])
+	buf.Write(make([]byte, 8))
+	if _, err := readSubmit(buf); err == nil {
+		t.Fatal("expected error when fewer IDs arrive than declared")
 	}
 }
 
@@ -210,7 +277,7 @@ func TestReadSubmitTruncated(t *testing.T) {
 }
 
 func TestWriteSubmitError(t *testing.T) {
-	if err := writeSubmit(errWriter{}, 1); err == nil {
+	if err := writeSubmit(errWriter{}, []uint64{1}); err == nil {
 		t.Fatal("expected write error")
 	}
 }
@@ -518,7 +585,7 @@ func TestSHMServerHandleEvalErrorRaw(t *testing.T) {
 		t.Fatalf("handshake failed: status=%d err=%v", status, err)
 	}
 
-	if err := writeSubmit(conn, 1); err != nil {
+	if err := writeSubmit(conn, []uint64{1}); err != nil {
 		t.Fatal(err)
 	}
 	action, reason, err := readControlVerdict(conn)
@@ -603,11 +670,4 @@ func TestServeSharedMemoryMode(t *testing.T) {
 	if v.Action != model.ActionAllow {
 		t.Errorf("expected Allow, got %v", v.Action)
 	}
-}
-
-// evalFunc wraps a function to satisfy Evaluator interface
-type evalFunc func(context.Context, model.InterceptRequest) (model.Verdict, error)
-
-func (f evalFunc) Evaluate(ctx context.Context, ir model.InterceptRequest) (model.Verdict, error) {
-	return f(ctx, ir)
 }

@@ -1,16 +1,20 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/promptfence/s0/config"
+	"github.com/promptfence/s0/enforce"
 	"github.com/promptfence/s0/engine"
 	"github.com/promptfence/s0/internal/logger"
 	"github.com/promptfence/s0/model"
@@ -496,5 +500,218 @@ func TestGatewayUnlimitedWhenMaxInflightZero(t *testing.T) {
 	rr := do(t, g, "api.openai.com", `{"messages":[{"role":"user","content":"hi"}]}`)
 	if rr.Code != http.StatusOK {
 		t.Errorf("status = %d, want 200", rr.Code)
+	}
+}
+
+// parkingRecorder parks the handler inside the response stream: the first Write
+// blocks until resume is closed, so a test can inspect the process while the
+// upstream response is still open — the window a streamed completion holds for
+// minutes.
+type parkingRecorder struct {
+	*httptest.ResponseRecorder
+	streaming chan struct{}
+	resume    chan struct{}
+	once      sync.Once
+}
+
+func (p *parkingRecorder) Write(b []byte) (int, error) {
+	p.once.Do(func() { close(p.streaming) })
+	<-p.resume
+	return p.ResponseRecorder.Write(b)
+}
+
+// heapAlloc reports live heap after collecting, which is what "the body is still
+// resident" means.
+func heapAlloc() uint64 {
+	runtime.GC()
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return m.HeapAlloc
+}
+
+// allowVerdicter allows everything without looking at the body.
+type allowVerdicter struct{}
+
+func (allowVerdicter) Evaluate(context.Context, model.InterceptRequest) (model.Verdict, error) {
+	return model.Verdict{Action: model.ActionAllow}, nil
+}
+
+// TestForwardDoesNotPinBodyForTheResponseStream is I7: the in-flight slot is
+// released as soon as the upstream responds, so the admitted body must become
+// collectible at the same moment — not when the response finishes draining. A
+// *bytes.Reader body fails this (net/http keeps the in-flight request, and its
+// body, reachable until the response is consumed), and so does nilling GetBody
+// afterwards.
+func TestForwardDoesNotPinBodyForTheResponseStream(t *testing.T) {
+	const bodyBytes = 2 << 20
+	hold := make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-hold // keep the response open while the test measures
+	}))
+	defer up.Close()
+
+	// A plain ALLOW verdicter, not the engine stub: this test measures what the
+	// forward path retains, and scanning a 2 MiB span for secrets would dominate it.
+	g := newGW(t, up.URL, bodyBytes, allowVerdicter{})
+
+	// One long content string, so the 8 MiB the gateway buffers is one allocation
+	// that is easy to see in the heap.
+	raw := make([]byte, 0, bodyBytes)
+	raw = append(raw, `{"messages":[{"role":"user","content":"`...)
+	for len(raw) < bodyBytes-64 {
+		raw = append(raw, 'a')
+	}
+	raw = append(raw, `"}]}`...)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(raw))
+	req.Host = "api.openai.com"
+	rec := &parkingRecorder{
+		ResponseRecorder: httptest.NewRecorder(),
+		streaming:        make(chan struct{}),
+		resume:           make(chan struct{}),
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		g.ServeHTTP(rec, req)
+	}()
+
+	<-rec.streaming // Do has returned and the response is open
+	live := heapAlloc()
+
+	close(rec.resume)
+	close(hold)
+	<-done
+	// Everything this request owned is now unreachable, so the difference is what
+	// the open response was holding.
+	drained := heapAlloc()
+	runtime.KeepAlive(raw)
+	runtime.KeepAlive(req)
+
+	held := int64(live) - int64(drained)
+	if held > bodyBytes/4 {
+		t.Fatalf("an open upstream response pinned %d bytes (body is %d): the admitted body "+
+			"outlives its in-flight slot", held, bodyBytes)
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+}
+
+// TestUpstreamBodyRewindReplaysUntilSent pins the replay contract upstreamBody
+// owes net/http: GetBody must serve a full copy for a redirect or a retry on a
+// connection that took nothing, and those are exactly the cases where the body has
+// not been read to EOF yet.
+func TestUpstreamBodyRewindReplaysUntilSent(t *testing.T) {
+	payload := []byte("0123456789")
+	b := &upstreamBody{buf: payload}
+
+	// A partial read (what a retry on a dead keep-alive connection sees) must still
+	// replay from the start.
+	if _, err := b.Read(make([]byte, 4)); err != nil {
+		t.Fatalf("partial read: %v", err)
+	}
+	if err := b.Close(); err != nil { // net/http closes the body on a failed write
+		t.Fatalf("Close: %v", err)
+	}
+	rc, err := b.rewind()
+	if err != nil {
+		t.Fatalf("rewind after a partial send: %v", err)
+	}
+	got, err := io.ReadAll(rc)
+	if err != nil || string(got) != string(payload) {
+		t.Fatalf("replay = (%q,%v), want the whole body", got, err)
+	}
+
+	// Read to EOF: the buffer is released, so a replay now fails rather than
+	// silently sending a truncated body.
+	if _, err := io.ReadAll(b); err != nil {
+		t.Fatalf("drain: %v", err)
+	}
+	if _, err := b.rewind(); err == nil {
+		t.Fatal("rewind after EOF must fail: the buffer is intentionally gone")
+	}
+}
+
+// TestRedactBodyIsSizedBeforeWriting is I13: the REDACT path sizes its buffer from
+// the verdict before the first write, so enforce.RewriteBody's one-write-per-gap
+// pass never reallocates. The capacity assertion is on redactBody itself — the
+// function the surface calls — so dropping the pre-size fails here rather than
+// merely getting slower. The zero-capacity buffer this path used to hand
+// RewriteBody is kept as the control, so the assertion cannot become vacuous.
+func TestRedactBodyIsSizedBeforeWriting(t *testing.T) {
+	const spans = 4096
+	var sb strings.Builder
+	var rs []model.Redaction
+	sb.WriteString(`{"messages":[`)
+	for i := 0; i < spans; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(`{"role":"user","content":"`)
+		rs = append(rs, model.Redaction{Span: model.Span{Offset: sb.Len(), Len: 40}})
+		sb.WriteString(strings.Repeat("x", 40))
+		sb.WriteString(`"}`)
+	}
+	sb.WriteString(`]}`)
+	body := []byte(sb.String())
+
+	buf, err := redactBody(body, rs)
+	if err != nil {
+		t.Fatalf("redactBody: %v", err)
+	}
+	if want := rewriteBufSize(body, rs); buf.Cap() != want {
+		t.Fatalf("redactBody buffer cap = %d for %d written bytes, want exactly %d: "+
+			"the buffer was grown during the rewrite", buf.Cap(), buf.Len(), want)
+	}
+
+	var zero bytes.Buffer
+	if err := enforce.RewriteBody(&zero, body, rs); err != nil {
+		t.Fatalf("RewriteBody into a zero-capacity buffer: %v", err)
+	}
+	if !bytes.Equal(buf.Bytes(), zero.Bytes()) {
+		t.Fatal("pre-sizing changed the rewritten body")
+	}
+	if zero.Cap() == buf.Cap() {
+		t.Fatal("the zero-capacity control did not grow, so this test proves nothing")
+	}
+
+	sizedAllocs := testing.AllocsPerRun(5, func() {
+		if _, err := redactBody(body, rs); err != nil {
+			t.Fatalf("redactBody: %v", err)
+		}
+	})
+	growAllocs := testing.AllocsPerRun(5, func() {
+		var b bytes.Buffer
+		_ = enforce.RewriteBody(&b, body, rs)
+	})
+	if sizedAllocs >= growAllocs {
+		t.Fatalf("pre-sized rewrite made %.0f allocations, growing made %.0f",
+			sizedAllocs, growAllocs)
+	}
+}
+
+// TestRewriteBufSizeSurvivesAHostileVerdict keeps the sizing hint from panicking or
+// pre-allocating on a verdict RewriteBody is about to refuse.
+func TestRewriteBufSizeSurvivesAHostileVerdict(t *testing.T) {
+	body := []byte(`{"a":"bbbb"}`)
+	cases := [][]model.Redaction{
+		{{Span: model.Span{Offset: 1 << 30, Len: 1 << 30}}},                            // out of bounds
+		{{Span: model.Span{Offset: 0, Len: len(body)}}},                                // whole body
+		{{Span: model.Span{Offset: 0, Len: 4}}, {Span: model.Span{Offset: 2, Len: 8}}}, // overlapping
+		{{Span: model.Span{Offset: 3, Len: 0}}},                                        // zero length: skipped
+	}
+	for i, rs := range cases {
+		if got := rewriteBufSize(body, rs); got < 0 {
+			t.Fatalf("case %d: rewriteBufSize = %d, want a non-negative size", i, got)
+		}
 	}
 }

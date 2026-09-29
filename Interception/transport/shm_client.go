@@ -17,8 +17,10 @@ import (
 	"go.uber.org/zap"
 )
 
-// poolSize is the number of pooled UDS connections. Var (not const) so tests
-// can shrink it to force single-conn scenarios (dirty-conn regression, etc.).
+// poolSize is the fallback number of pooled UDS connections, used when the
+// config does not set transport.shared_memory.max_concurrency. Var (not const)
+// so tests can shrink it to force single-conn scenarios (dirty-conn regression,
+// etc.).
 var poolSize = 8
 
 type shmClient struct {
@@ -26,6 +28,12 @@ type shmClient struct {
 	ringMu sync.Mutex // serializes ring.Submit + guards against Close
 	nextID atomic.Uint64
 	pool   chan net.Conn
+
+	// poolSize is this client's concurrency ceiling: the number of control
+	// connections, hence the number of captures evaluated in parallel. Held per
+	// client rather than read from the package var, so a config value and the
+	// tests' var cannot disagree about how large the pool actually is.
+	poolSize int
 
 	callTimeout time.Duration
 	dialTimeout time.Duration
@@ -36,7 +44,7 @@ type shmClient struct {
 	closeOnce   sync.Once
 
 	// refillMu serializes capacity restoration so two concurrent refills cannot
-	// both pass the "tracked < poolSize" check and push more conns than the pool
+	// both pass the "tracked < c.poolSize" check and push more conns than the pool
 	// can hold.
 	refillMu sync.Mutex
 	// closing is set at the very start of Close so a refill in flight bails out.
@@ -64,9 +72,13 @@ func newSHMClient(cfg config.SharedMemoryConfig) (Client, error) {
 			return nil, fmt.Errorf("shm: data dir: %w", err)
 		}
 	}
-	ps := poolSize
+	ps := cfg.MaxConcurrency
+	if ps <= 0 {
+		ps = poolSize
+	}
 	c := &shmClient{
 		pool:        make(chan net.Conn, ps),
+		poolSize:    ps,
 		callTimeout: cfg.CallTimeout(),
 		dialTimeout: cfg.DialTimeout(),
 		network:     network,
@@ -185,7 +197,7 @@ func (c *shmClient) acquire(ctx context.Context) (net.Conn, error) {
 }
 
 func (c *shmClient) refillIfShort() error {
-	if c.trackedCount() >= poolSize {
+	if c.trackedCount() >= c.poolSize {
 		return nil
 	}
 	if err := c.tryRefill(); err != nil && c.trackedCount() == 0 {
@@ -203,7 +215,7 @@ func (c *shmClient) tryRefill() error {
 	if c.closing.Load() {
 		return ErrEvaluate
 	}
-	if c.trackedCount() >= poolSize {
+	if c.trackedCount() >= c.poolSize {
 		return nil
 	}
 	conn, err := c.dialConn()
@@ -214,7 +226,7 @@ func (c *shmClient) tryRefill() error {
 	c.track(conn)
 	logger.Debug("shm: redialed control socket",
 		zap.Int("tracked", c.trackedCount()),
-		zap.Int("pool_size", poolSize),
+		zap.Int("pool_size", c.poolSize),
 	)
 	select {
 	case c.pool <- conn:
@@ -242,7 +254,7 @@ func (c *shmClient) Evaluate(ctx context.Context, ir model.InterceptRequest) (mo
 			logger.Debug("shm: acquire failed",
 				zap.Duration("waited", time.Since(t0)),
 				zap.Int("tracked", c.trackedCount()),
-				zap.Int("pool_size", poolSize),
+				zap.Int("pool_size", c.poolSize),
 				zap.Error(err),
 			)
 		}
@@ -283,43 +295,71 @@ func (c *shmClient) roundTrip(ctx context.Context, conn net.Conn, ir model.Inter
 	}
 	if !deadline.IsZero() {
 		_ = conn.SetDeadline(deadline)
-		defer conn.SetDeadline(time.Time{})
 	}
+
+	// The cancellation watchdog below pokes conn's deadline to unblock a read
+	// that outlived ctx. Once this call is over, conn goes back to the pool and
+	// belongs to whoever takes it next, so the watchdog must be unable to touch
+	// it from that moment on: a late poke would expire a *different* request's
+	// read and fail it closed for no reason. Closing `stop` alone does not
+	// achieve that — with both channels closed, select picks either arm — so
+	// ownership is handed back under a lock.
+	var deadlineMu sync.Mutex
+	returned := false
+	releaseConn := func() {
+		deadlineMu.Lock()
+		returned = true
+		if !deadline.IsZero() {
+			_ = conn.SetDeadline(time.Time{}) // clear for the next user
+		}
+		deadlineMu.Unlock()
+	}
+	defer releaseConn()
+
 	if done := ctx.Done(); done != nil {
 		stop := make(chan struct{})
 		defer close(stop)
 		go func() {
 			select {
 			case <-done:
-				_ = conn.SetDeadline(time.Now())
+				deadlineMu.Lock()
+				if !returned {
+					_ = conn.SetDeadline(time.Now())
+				}
+				deadlineMu.Unlock()
 			case <-stop:
 			}
 		}()
 	}
 
-	// Assign a monotonic request ID.
-	requestID := c.nextID.Add(1)
+	// One pf_data entry per payload: each inline attachment separately, so S2
+	// extracts the real document instead of the JSON envelope wrapping it.
+	payloads, err := submitPayloads(ir)
+	if err != nil {
+		return model.Verdict{}, false, ErrEvaluate
+	}
 
-	// Submit to the ring (serialized — ring is not thread-safe).
+	requestIDs := make([]uint64, 0, len(payloads))
+
+	// Serialized — the ring is not thread-safe. The whole batch goes under one
+	// lock so another caller cannot interleave entries into it.
 	c.ringMu.Lock()
 	if c.closed {
 		c.ringMu.Unlock()
 		return model.Verdict{}, false, ErrEvaluate
 	}
-	data := ir.Body
-	var mime, filename []byte
-	if len(ir.Attachments) > 0 {
-		mime = []byte(ir.Attachments[0].MIME)
-		filename = []byte(ir.Attachments[0].Name)
+	for _, p := range payloads {
+		id := c.nextID.Add(1)
+		if err := c.ring.Submit(id, p.data, p.mime, p.filename); err != nil {
+			c.ringMu.Unlock()
+			return model.Verdict{}, false, ErrEvaluate
+		}
+		requestIDs = append(requestIDs, id)
 	}
-	submitErr := c.ring.Submit(requestID, data, mime, filename)
 	c.ringMu.Unlock()
-	if submitErr != nil {
-		return model.Verdict{}, false, ErrEvaluate
-	}
 
 	// Send submit control message over UDS.
-	if err := writeSubmit(conn, requestID); err != nil {
+	if err := writeSubmit(conn, requestIDs); err != nil {
 		return model.Verdict{}, true, ErrEvaluate
 	}
 
@@ -337,7 +377,7 @@ func (c *shmClient) discard(conn net.Conn) {
 	c.untrack(conn)
 	logger.Debug("shm: discarded dirty conn",
 		zap.Int("tracked", c.trackedCount()),
-		zap.Int("pool_size", poolSize),
+		zap.Int("pool_size", c.poolSize),
 	)
 }
 

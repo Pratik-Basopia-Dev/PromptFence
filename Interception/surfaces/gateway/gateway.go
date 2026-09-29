@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -261,8 +262,8 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, id string) {
 			refuse(w, http.StatusBadGateway, "policy decision was incomplete")
 			return
 		}
-		var buf bytes.Buffer
-		if err := enforce.RewriteBody(&buf, ir.Body, verdict.Redactions); err != nil {
+		buf, err := redactBody(ir.Body, verdict.Redactions)
+		if err != nil {
 			// The error names which ceiling or span was rejected (counts/offsets
 			// only, never replacement or body bytes) — otherwise a rejected verdict
 			// is indistinguishable from a transport failure.
@@ -298,19 +299,37 @@ func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, id string) {
 // forward relays the (possibly rewritten) body to the upstream and streams the
 // response back untouched. Hop-by-hop headers are stripped in both directions.
 // release frees this request's in-flight slot; forward calls it as soon as the
-// upstream has responded, because from that point on the body buffer is dead and
-// the request may live for minutes (a streamed completion) — holding the slot for
-// the whole stream would let a handful of open streams starve admission.
+// upstream has responded, because the request may live for minutes (a streamed
+// completion) — holding the slot for the whole stream would let a handful of open
+// streams starve admission. What makes that early release honest about memory (and
+// not just about the counter) is upstreamBody; see its comment.
 func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, id string, body []byte, notice string, release func()) {
 	target := *g.upstream
 	target.Path = singleJoin(g.upstream.Path, r.URL.Path)
 	target.RawQuery = r.URL.RawQuery
 
-	out, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), bytes.NewReader(body))
+	// http.NoBody for an empty body, so net/http reports a known zero length
+	// instead of switching to chunked encoding for a request with nothing in it.
+	var rb *upstreamBody
+	var rc io.ReadCloser = http.NoBody
+	if len(body) > 0 {
+		rb = &upstreamBody{buf: body}
+		rc = rb
+	}
+	out, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), rc)
 	if err != nil {
 		g.logger.Warn("gateway: build upstream request failed", zap.String("request_id", id))
 		refuse(w, http.StatusBadGateway, "could not build upstream request")
 		return
+	}
+	if rb != nil {
+		// Keeps the one replay that matters: a POST that met a keep-alive connection
+		// the upstream had already closed is retried transparently only if GetBody is
+		// set, and without it every such race becomes a 502. We have to set it by hand
+		// because net/http only derives GetBody for the body types it recognizes, and
+		// recognizing *bytes.Reader is exactly what makes it snapshot (and pin) the
+		// buffer.
+		out.GetBody = rb.rewind
 	}
 	copyHeaders(out.Header, r.Header)
 	httpx.StripHopByHop(out.Header)
@@ -324,9 +343,12 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, id string, bod
 	}
 
 	resp, err := g.client.Do(out)
-	// The request body is no longer referenced by anything we own once Do returns,
-	// so the in-flight slot goes back now rather than after the (possibly long)
-	// response stream drains.
+	// The in-flight slot goes back now rather than after the (possibly long)
+	// response stream drains. Note what this does NOT rest on: "nothing we own
+	// references the body once Do returns" is false — net/http keeps the in-flight
+	// request reachable until the response body is fully consumed. It is
+	// upstreamBody dropping the buffer at EOF that makes the bytes go away with the
+	// slot instead of minutes after it.
 	release()
 	if err != nil {
 		g.logger.Warn("gateway: upstream request failed", zap.String("request_id", id), zap.Error(err))
@@ -358,6 +380,106 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, id string, bod
 	}
 	w.WriteHeader(resp.StatusCode)
 	streamBody(w, resp.Body) // egress-only: response is not inspected
+}
+
+// upstreamBody is the buffered request body handed to the upstream transport. It
+// reads like a *bytes.Reader with one difference that decides whether the in-flight
+// limiter means anything: it drops its reference to the buffer as soon as the
+// transport has read the last byte.
+//
+// Without that, an admitted body stays resident for the whole response. net/http
+// keeps the in-flight request — and through it the body — reachable until the
+// response body is fully consumed, and http.NewRequestWithContext additionally
+// snapshots a *bytes.Reader body into a req.GetBody closure whose snapshot still
+// points at our slice (net/http/request.go). MEASURED on an 8 MiB body with the
+// response held open and every local of ours dropped: the heap fell by 8200 KiB
+// only when the response was released, and setting out.GetBody = nil after Do did
+// not change that (the transport holds its own copy of the request). Dropping the
+// buffer at EOF did: 8 KiB. Since forward returns the slot as soon as the response
+// headers arrive, the difference is the whole memory bound — without it the real
+// ceiling is (open upstream streams) x max_body_bytes rather than
+// max_inflight x max_body_bytes.
+type upstreamBody struct {
+	buf []byte
+	off int
+}
+
+func (b *upstreamBody) Read(p []byte) (int, error) {
+	if b.off >= len(b.buf) {
+		b.buf = nil // fully sent: stop pinning it for the life of the response
+		return 0, io.EOF
+	}
+	n := copy(p, b.buf[b.off:])
+	b.off += n
+	return n, nil
+}
+
+// Close deliberately does not drop the buffer. net/http closes the request body on
+// a failed write too, and a retry of a request that never reached the wire needs
+// rewind to still have the bytes.
+func (b *upstreamBody) Close() error { return nil }
+
+// rewind serves out.GetBody: a fresh reader over the same buffer while we still
+// hold it, which covers the replay that happens in practice — a retry on a
+// connection that took none of the body. It fails after the body has been sent,
+// which is the state a 307/308 redirect would ask to replay from: a provider
+// redirecting a POST turns into a fail-closed 502 with a log line instead of a body
+// kept resident for the whole response, and that is the trade this type exists to
+// make.
+func (b *upstreamBody) rewind() (io.ReadCloser, error) {
+	if b.buf == nil {
+		return nil, errors.New("gateway: upstream request body already sent")
+	}
+	return &upstreamBody{buf: b.buf}, nil
+}
+
+// redactMarkerLen is the length of enforce's default redaction marker
+// ("[REDACTED]"). It only sizes a buffer, so if enforce ever changes the marker
+// this costs one reallocation, not correctness.
+const redactMarkerLen = len("[REDACTED]")
+
+// redactBody applies the verdict's redactions to body, into a buffer sized for the
+// result before the first write. RewriteBody writes once per gap, so handing it a
+// zero-capacity bytes.Buffer meant ~14 doublings and roughly twice the body
+// memmoved for a verdict carrying thousands of spans.
+func redactBody(body []byte, redactions []model.Redaction) (*bytes.Buffer, error) {
+	buf := bytes.NewBuffer(make([]byte, 0, rewriteBufSize(body, redactions)))
+	if err := enforce.RewriteBody(buf, body, redactions); err != nil {
+		return nil, err
+	}
+	return buf, nil
+}
+
+// rewriteBufSize is the size the redacted body will need: the original bytes, less
+// each replaced span, plus what replaces it. It mirrors RewriteBody's own arithmetic
+// (a zero-length span is skipped there, so it contributes nothing here either), and
+// is exact for every verdict RewriteBody accepts — except one it also accepts and
+// S1 does not produce: a replacement needing JSON escaping, where a control
+// character becomes six bytes and the buffer takes one reallocation after all.
+//
+// The verdict is untrusted, so spans that are out of bounds (which RewriteBody
+// refuses a moment later) are left out of the subtraction and the result is floored
+// at zero rather than trusted to be sane.
+func rewriteBufSize(body []byte, redactions []model.Redaction) int {
+	size := len(body)
+	for i := range redactions {
+		span := redactions[i].Span
+		if span.Len <= 0 {
+			continue
+		}
+		if span.Offset >= 0 && span.End() <= len(body) {
+			size -= span.Len
+		}
+		if n := len(redactions[i].Replacement); n > 0 {
+			size += n
+		} else {
+			size += redactMarkerLen
+		}
+	}
+	if size < 0 {
+		return 0
+	}
+	return size
 }
 
 // streamBody relays the upstream response to the client, flushing after each

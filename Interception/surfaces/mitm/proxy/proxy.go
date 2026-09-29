@@ -201,7 +201,9 @@ func New(c *ca.CA, v transport.Client, opts Options) (*goproxy.ProxyHttpServer, 
 		// max_inflight x max_body_bytes instead of max_conns x max_body_bytes.
 		// The slot is held only for read+normalize+evaluate+rewrite (the window
 		// where this surface owns a full copy of the body); goproxy's own
-		// round-trip happens after DoFunc returns.
+		// round-trip happens after DoFunc returns, which is why the body we hand
+		// back releases itself once written (see upstreamBody) — otherwise the slot
+		// would be free while the bytes were still resident for the whole response.
 		release := limiter.Acquire(req.Context(), admitWait)
 		if release == nil {
 			log.Warn("proxy: refused, too many requests in flight", zap.String("request_id", id), zap.String("host", host))
@@ -232,7 +234,10 @@ func New(c *ca.CA, v transport.Client, opts Options) (*goproxy.ProxyHttpServer, 
 			return req, refuse(req, http.StatusBadGateway, "request body unreadable")
 		}
 		// Restore the body for the forward path (verdict may leave it unchanged).
-		req.Body = io.NopCloser(bytes.NewReader(body))
+		// upstreamBody rather than a bytes.Reader, because goproxy's round trip runs
+		// after DoFunc has returned and released the slot: the buffer has to stop
+		// being reachable by itself. See upstreamBody.
+		req.Body = &upstreamBody{buf: body}
 
 		ir, err := normalize.Normalize(id, model.SourceProxy, target, req.Host, req.URL.Path, body)
 		if err != nil {
@@ -283,8 +288,8 @@ func New(c *ca.CA, v transport.Client, opts Options) (*goproxy.ProxyHttpServer, 
 				log.Warn("proxy: redact verdict with no spans", zap.String("request_id", id))
 				return req, refuse(req, http.StatusBadGateway, "policy decision was incomplete")
 			}
-			var buf bytes.Buffer
-			if err := enforce.RewriteBody(&buf, body, verdict.Redactions); err != nil {
+			buf, err := redactBody(body, verdict.Redactions)
+			if err != nil {
 				// The enforce errors carry counts and span offsets only, never
 				// replacement or body bytes, so they are safe to log verbatim.
 				log.Warn("proxy: redaction failed", zap.String("request_id", id), zap.Error(err))
@@ -299,7 +304,7 @@ func New(c *ca.CA, v transport.Client, opts Options) (*goproxy.ProxyHttpServer, 
 					zap.Int("body_bytes_after", len(rewritten)),
 				)
 			}
-			req.Body = io.NopCloser(bytes.NewReader(rewritten))
+			req.Body = &upstreamBody{buf: rewritten}
 			req.ContentLength = int64(len(rewritten))
 			// net/http derives the Content-Length header from ContentLength;
 			// deleting any stale header avoids CL/TE ambiguity (gateway idiom).
@@ -335,6 +340,91 @@ func New(c *ca.CA, v transport.Client, opts Options) (*goproxy.ProxyHttpServer, 
 	})
 
 	return p, nil
+}
+
+// upstreamBody is the buffered request body handed back to goproxy. It reads like
+// a *bytes.Reader with one difference that decides whether the in-flight limiter
+// means anything here: it drops its reference to the buffer as soon as the
+// transport has read the last byte.
+//
+// The slot is released when DoFunc returns, but goproxy's round trip happens
+// afterwards and net/http keeps the in-flight request — and through it the body —
+// reachable until the response body has been fully relayed to the client. For a
+// streamed completion that is minutes. MEASURED on the gateway, which has the same
+// shape: 8 MiB body, response held open, heap fell by 8200 KiB only when the
+// response was released; with the buffer dropped at EOF, 8 KiB. Without this the
+// real bound is (open upstream streams) x max_body_bytes rather than
+// max_inflight x max_body_bytes.
+//
+// No GetBody is set, matching what a server request arrives with, so the transport's
+// replay behaviour is unchanged by this type.
+type upstreamBody struct {
+	buf []byte
+	off int
+}
+
+func (b *upstreamBody) Read(p []byte) (int, error) {
+	if b.off >= len(b.buf) {
+		b.buf = nil // fully sent: stop pinning it for the life of the response
+		return 0, io.EOF
+	}
+	n := copy(p, b.buf[b.off:])
+	b.off += n
+	return n, nil
+}
+
+// Close deliberately does not drop the buffer: goproxy closes the request body on
+// its own error paths too, and a body that was never sent is still needed if the
+// transport writes it.
+func (b *upstreamBody) Close() error { return nil }
+
+// redactMarkerLen is the length of enforce's default redaction marker
+// ("[REDACTED]"). It only sizes a buffer, so if enforce ever changes the marker
+// this costs one reallocation, not correctness.
+const redactMarkerLen = len("[REDACTED]")
+
+// redactBody applies the verdict's redactions to body, into a buffer sized for the
+// result before the first write. RewriteBody writes once per gap, so handing it a
+// zero-capacity bytes.Buffer meant ~14 doublings and roughly twice the body
+// memmoved for a verdict carrying thousands of spans.
+func redactBody(body []byte, redactions []model.Redaction) (*bytes.Buffer, error) {
+	buf := bytes.NewBuffer(make([]byte, 0, rewriteBufSize(body, redactions)))
+	if err := enforce.RewriteBody(buf, body, redactions); err != nil {
+		return nil, err
+	}
+	return buf, nil
+}
+
+// rewriteBufSize is the size the redacted body will need: the original bytes, less
+// each replaced span, plus what replaces it. It mirrors RewriteBody's own arithmetic
+// (a zero-length span is skipped there, so it contributes nothing here either), and
+// is exact for every verdict RewriteBody accepts — except one it also accepts and
+// S1 does not produce: a replacement needing JSON escaping, where a control
+// character becomes six bytes and the buffer takes one reallocation after all.
+//
+// The verdict is untrusted, so spans that are out of bounds (which RewriteBody
+// refuses a moment later) are left out of the subtraction and the result is floored
+// at zero rather than trusted to be sane.
+func rewriteBufSize(body []byte, redactions []model.Redaction) int {
+	size := len(body)
+	for i := range redactions {
+		span := redactions[i].Span
+		if span.Len <= 0 {
+			continue
+		}
+		if span.Offset >= 0 && span.End() <= len(body) {
+			size -= span.Len
+		}
+		if n := len(redactions[i].Replacement); n > 0 {
+			size += n
+		} else {
+			size += redactMarkerLen
+		}
+	}
+	if size < 0 {
+		return 0
+	}
+	return size
 }
 
 // refuse builds a content-free JSON error response. It never echoes request

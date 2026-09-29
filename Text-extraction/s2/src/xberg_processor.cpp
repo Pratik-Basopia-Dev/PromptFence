@@ -93,20 +93,60 @@ bool hex4(std::string_view s, std::size_t at, uint32_t& out) noexcept {
     return true;
 }
 
+// -- Scanner sources ---------------------------------------------------------
+//
+// The scanner below is written against a source rather than a std::string_view
+// because the two callers know the extent of the buffer in different ways, and
+// one of them cannot afford to be asked for a length.  Xberg's `results`
+// accessor returns a `char*` and the ABI has no length-returning variant, so a
+// string_view parameter made the implicit conversion call strlen over a buffer
+// that can be hundreds of megabytes purely to recover a bound the scanner then
+// re-walked.  Every bounds question the scanner asks is "is position i the end",
+// which a terminator answers as it goes — one pass instead of two.
+
+/// Length-delimited source: the extent is already known.
+struct span_source {
+    const char* p;
+    std::size_t n;
+
+    [[nodiscard]] bool at_end(std::size_t i) const noexcept { return i >= n; }
+    [[nodiscard]] char at(std::size_t i) const noexcept { return p[i]; }
+    [[nodiscard]] std::string_view slice(std::size_t b, std::size_t e) const noexcept {
+        return {p + b, e - b};
+    }
+};
+
+/// NUL-terminated source: the extent is discovered as the scan proceeds and is
+/// never measured separately.
+struct zstring_source {
+    const char* p;
+
+    [[nodiscard]] bool at_end(std::size_t i) const noexcept { return p[i] == '\0'; }
+    [[nodiscard]] char at(std::size_t i) const noexcept { return p[i]; }
+    [[nodiscard]] std::string_view slice(std::size_t b, std::size_t e) const noexcept {
+        return {p + b, e - b};
+    }
+};
+
 /// Find the end of the JSON string whose opening quote is at @p i.
 /// On success @p i is advanced past the closing quote and [body_begin, body_end)
 /// spans the still-escaped contents.
-bool scan_string(std::string_view j, std::size_t& i,
+template <class Src>
+bool scan_string(const Src& s, std::size_t& i,
                  std::size_t& body_begin, std::size_t& body_end) noexcept {
-    if (i >= j.size() || j[i] != '"') return false;
+    if (s.at_end(i) || s.at(i) != '"') return false;
     ++i;
     body_begin = i;
-    while (i < j.size()) {
-        const char c = j[i];
+    while (!s.at_end(i)) {
+        const char c = s.at(i);
         if (c == '\\') {
             // Consume the escape as a unit; this is what makes a trailing
             // backslash (`"...\\"`) terminate correctly instead of swallowing
             // the closing quote and leaking JSON structure into the output.
+            // The escaped byte is checked for the end first, because stepping
+            // two past the terminator would leave a NUL-terminated source
+            // reading memory it does not own.
+            if (s.at_end(i + 1)) return false;
             i += 2;
             continue;
         }
@@ -120,31 +160,33 @@ bool scan_string(std::string_view j, std::size_t& i,
     return false;
 }
 
-void skip_ws(std::string_view j, std::size_t& i) noexcept {
-    while (i < j.size() &&
-           (j[i] == ' ' || j[i] == '\t' || j[i] == '\n' || j[i] == '\r'))
+template <class Src>
+void skip_ws(const Src& s, std::size_t& i) noexcept {
+    while (!s.at_end(i) &&
+           (s.at(i) == ' ' || s.at(i) == '\t' || s.at(i) == '\n' || s.at(i) == '\r'))
         ++i;
 }
 
 /// Advance past one complete JSON value starting at @p i.
-bool skip_value(std::string_view j, std::size_t& i) noexcept {
-    skip_ws(j, i);
-    if (i >= j.size()) return false;
+template <class Src>
+bool skip_value(const Src& s, std::size_t& i) noexcept {
+    skip_ws(s, i);
+    if (s.at_end(i)) return false;
 
-    const char c = j[i];
+    const char c = s.at(i);
     if (c == '"') {
         std::size_t b = 0, e = 0;
-        return scan_string(j, i, b, e);
+        return scan_string(s, i, b, e);
     }
     if (c == '{' || c == '[') {
         // Track nesting without interpreting the contents, skipping strings so a
         // brace inside a string cannot unbalance the count.
         int depth = 0;
-        while (i < j.size()) {
-            const char d = j[i];
+        while (!s.at_end(i)) {
+            const char d = s.at(i);
             if (d == '"') {
                 std::size_t b = 0, e = 0;
-                if (!scan_string(j, i, b, e)) return false;
+                if (!scan_string(s, i, b, e)) return false;
                 continue;
             }
             if (d == '{' || d == '[') ++depth;
@@ -159,7 +201,7 @@ bool skip_value(std::string_view j, std::size_t& i) noexcept {
         return false;
     }
     // Number, true, false or null: run to the next structural character.
-    while (i < j.size() && j[i] != ',' && j[i] != '}' && j[i] != ']') ++i;
+    while (!s.at_end(i) && s.at(i) != ',' && s.at(i) != '}' && s.at(i) != ']') ++i;
     return true;
 }
 
@@ -171,8 +213,20 @@ std::string json_unescape(std::string_view raw) {
     std::string out;
     out.reserve(raw.size());
     for (std::size_t i = 0; i < raw.size();) {
-        const char c = raw[i];
-        if (c != '\\') { out.push_back(c); ++i; continue; }
+        // Extracted text is overwhelmingly long runs with no backslash in them,
+        // so the search for the next escape goes to memchr and the run is copied
+        // in one block.  The per-byte loop this replaces carried a dependency on
+        // the output position through every iteration, which kept it scalar.
+        const char* const from = raw.data() + i;
+        const char* const next =
+            static_cast<const char*>(std::memchr(from, '\\', raw.size() - i));
+        const std::size_t run =
+            next ? static_cast<std::size_t>(next - from) : raw.size() - i;
+        out.append(from, run);
+        i += run;
+        if (next == nullptr) break;
+
+        // i now sits on the backslash.
         if (i + 1 >= raw.size()) break;  // Truncated escape: drop it.
         const char e = raw[i + 1];
         i += 2;
@@ -212,81 +266,84 @@ std::string json_unescape(std::string_view raw) {
 
 bool parse_first_result(std::string_view j,
                         std::string& content,
-                        std::string& mime_type,
-                        std::string& metadata_json) {
+                        std::string& mime_type) {
+    const span_source s{j.data(), j.size()};
     std::size_t i = 0;
-    skip_ws(j, i);
-    if (i >= j.size() || j[i] != '[') return false;
+    skip_ws(s, i);
+    if (s.at_end(i) || s.at(i) != '[') return false;
     ++i;
-    skip_ws(j, i);
-    if (i >= j.size() || j[i] != '{') return false;
+    skip_ws(s, i);
+    if (s.at_end(i) || s.at(i) != '{') return false;
     ++i;
 
     bool found_content = false;
-    // Collect all non-content key:value pairs as raw JSON fragments.
 
-    while (i < j.size()) {
-        skip_ws(j, i);
-        if (i < j.size() && j[i] == '}') break;
-        if (i < j.size() && j[i] == ',') { ++i; continue; }
+    while (!s.at_end(i)) {
+        skip_ws(s, i);
+        if (!s.at_end(i) && s.at(i) == '}') break;
+        if (!s.at_end(i) && s.at(i) == ',') { ++i; continue; }
 
         std::size_t kb = 0, ke = 0;
-        if (!scan_string(j, i, kb, ke)) return false;
-        const std::string_view key = j.substr(kb, ke - kb);
+        if (!scan_string(s, i, kb, ke)) return false;
+        const std::string_view key = s.slice(kb, ke);
 
-        skip_ws(j, i);
-        if (i >= j.size() || j[i] != ':') return false;
+        skip_ws(s, i);
+        if (s.at_end(i) || s.at(i) != ':') return false;
         ++i;
-        skip_ws(j, i);
+        skip_ws(s, i);
 
         if (key == "content") {
-            // Extract content — goes to .txt file, not metadata.
-            if (i < j.size() && j[i] == '"') {
+            if (!s.at_end(i) && s.at(i) == '"') {
                 std::size_t vb = 0, ve = 0;
-                if (!scan_string(j, i, vb, ve)) return false;
-                content = json_unescape(j.substr(vb, ve - vb));
+                if (!scan_string(s, i, vb, ve)) return false;
+                content = json_unescape(s.slice(vb, ve));
                 found_content = true;
             } else {
-                if (!skip_value(j, i)) return false;
+                if (!skip_value(s, i)) return false;
                 found_content = true;
             }
             continue;
         }
 
-        if (key == "mime_type" && i < j.size() && j[i] == '"') {
+        if (key == "mime_type" && !s.at_end(i) && s.at(i) == '"') {
             std::size_t vb = 0, ve = 0;
-            if (!scan_string(j, i, vb, ve)) return false;
-            mime_type = json_unescape(j.substr(vb, ve - vb));
+            if (!scan_string(s, i, vb, ve)) return false;
+            mime_type = json_unescape(s.slice(vb, ve));
             continue;
         }
 
-        if (key == "metadata") {
-            // Capture the raw metadata object as-is — this is what goes
-            // to the .meta.json file.
-            const std::size_t val_start = i;
-            if (!skip_value(j, i)) return false;
-            metadata_json.assign(j.data() + val_start, i - val_start);
-            continue;
-        }
-
-        // All other keys (pages, uris, tables, counts, etc.) — skip.
-        if (!skip_value(j, i)) return false;
+        // Every other key (metadata, pages, uris, tables, counts, ...) is
+        // skipped without being materialised.
+        if (!skip_value(s, i)) return false;
     }
     return found_content;
 }
 
 unescape_file_result json_unescape_to_file(std::string_view raw, std::FILE* out) {
-    constexpr std::size_t kBufSize = 4096;
-    char buf[kBufSize];
+    // 4096 was the worst possible size: it matches st_blksize on tmpfs, so glibc
+    // gave the FILE* a buffer of exactly the same size and every fwrite became
+    // one write(2) plus a full memcpy — an extra copy for no batching at all.
+    // 256 KB is large enough that a 12 MB extraction makes ~48 write calls
+    // instead of 3,072, and small enough to stay out of the way of the page
+    // cache.  It lives in thread_local storage because it is far too large for a
+    // worker's stack and this function does not recurse, so one per thread is
+    // exactly enough.
+    constexpr std::size_t kBufSize = 256 * 1024;
+    thread_local char buf[kBufSize];
     std::size_t buf_pos = 0;
     std::size_t total = 0;
     bool error = false;
 
     auto flush = [&] {
         if (buf_pos > 0 && !error) {
-            if (std::fwrite(buf, 1, buf_pos, out) != buf_pos)
+            if (std::fwrite(buf, 1, buf_pos, out) != buf_pos) {
                 error = true;
-            total += buf_pos;
+            } else {
+                // Only bytes the kernel accepted are counted.  This used to sit
+                // outside the branch, so a short write reported an output_size
+                // for bytes that were never on disk.
+                total += buf_pos;
+            }
             buf_pos = 0;
         }
     };
@@ -294,6 +351,24 @@ unescape_file_result json_unescape_to_file(std::string_view raw, std::FILE* out)
         if (error) return;
         buf[buf_pos++] = c;
         if (buf_pos == kBufSize) flush();
+    };
+    /// Copy a whole escape-free run.
+    auto emit_run = [&](const char* p, std::size_t n) {
+        if (error) return;
+        // A run at least as long as the buffer goes straight to fwrite: staging
+        // it would add a memcpy and buy no batching, since the write would be
+        // the same size either way.
+        if (n >= kBufSize) {
+            flush();
+            if (error) return;
+            if (std::fwrite(p, 1, n, out) != n) { error = true; return; }
+            total += n;
+            return;
+        }
+        if (buf_pos + n > kBufSize) flush();
+        if (error) return;
+        std::memcpy(buf + buf_pos, p, n);
+        buf_pos += n;
     };
     auto emit_utf8 = [&](uint32_t cp) {
         if (cp <= 0x7F) {
@@ -314,8 +389,19 @@ unescape_file_result json_unescape_to_file(std::string_view raw, std::FILE* out)
     };
 
     for (std::size_t i = 0; i < raw.size();) {
-        const char c = raw[i];
-        if (c != '\\') { emit(c); ++i; continue; }
+        // See json_unescape: memchr finds the next escape and the run between
+        // escapes is copied in one block instead of one conditional and one
+        // store per byte.
+        const char* const from = raw.data() + i;
+        const char* const next =
+            static_cast<const char*>(std::memchr(from, '\\', raw.size() - i));
+        const std::size_t run =
+            next ? static_cast<std::size_t>(next - from) : raw.size() - i;
+        emit_run(from, run);
+        i += run;
+        if (next == nullptr) break;
+
+        // i now sits on the backslash.
         if (i + 1 >= raw.size()) break;
         const char e = raw[i + 1];
         i += 2;
@@ -351,68 +437,58 @@ unescape_file_result json_unescape_to_file(std::string_view raw, std::FILE* out)
     return {total, error};
 }
 
-bool parse_first_result_to_file(std::string_view j,
+bool parse_first_result_to_file(const char* j,
                                 std::FILE* content_out,
                                 std::size_t& content_size,
-                                bool& partial,
-                                std::string& mime_type,
-                                std::string& metadata_json) {
+                                bool& partial) {
+    const zstring_source s{j};
     std::size_t i = 0;
     partial = false;
-    skip_ws(j, i);
-    if (i >= j.size() || j[i] != '[') return false;
+    skip_ws(s, i);
+    if (s.at_end(i) || s.at(i) != '[') return false;
     ++i;
-    skip_ws(j, i);
-    if (i >= j.size() || j[i] != '{') return false;
+    skip_ws(s, i);
+    if (s.at_end(i) || s.at(i) != '{') return false;
     ++i;
 
     bool found_content = false;
     content_size = 0;
 
-    while (i < j.size()) {
-        skip_ws(j, i);
-        if (i < j.size() && j[i] == '}') break;
-        if (i < j.size() && j[i] == ',') { ++i; continue; }
+    while (!s.at_end(i)) {
+        skip_ws(s, i);
+        if (!s.at_end(i) && s.at(i) == '}') break;
+        if (!s.at_end(i) && s.at(i) == ',') { ++i; continue; }
 
         std::size_t kb = 0, ke = 0;
-        if (!scan_string(j, i, kb, ke)) return false;
-        const std::string_view key = j.substr(kb, ke - kb);
+        if (!scan_string(s, i, kb, ke)) return false;
+        const std::string_view key = s.slice(kb, ke);
 
-        skip_ws(j, i);
-        if (i >= j.size() || j[i] != ':') return false;
+        skip_ws(s, i);
+        if (s.at_end(i) || s.at(i) != ':') return false;
         ++i;
-        skip_ws(j, i);
+        skip_ws(s, i);
 
         if (key == "content") {
-            if (i < j.size() && j[i] == '"') {
+            if (!s.at_end(i) && s.at(i) == '"') {
                 std::size_t vb = 0, ve = 0;
-                if (!scan_string(j, i, vb, ve)) return false;
-                const auto uf = json_unescape_to_file(j.substr(vb, ve - vb), content_out);
+                if (!scan_string(s, i, vb, ve)) return false;
+                const auto uf = json_unescape_to_file(s.slice(vb, ve), content_out);
                 content_size = uf.bytes_written;
                 partial = uf.partial;
                 found_content = true;
             } else {
-                if (!skip_value(j, i)) return false;
+                if (!skip_value(s, i)) return false;
                 found_content = true;
             }
             continue;
         }
 
-        if (key == "mime_type" && i < j.size() && j[i] == '"') {
-            std::size_t vb = 0, ve = 0;
-            if (!scan_string(j, i, vb, ve)) return false;
-            mime_type = json_unescape(j.substr(vb, ve - vb));
-            continue;
-        }
-
-        if (key == "metadata") {
-            const std::size_t val_start = i;
-            if (!skip_value(j, i)) return false;
-            metadata_json.assign(j.data() + val_start, i - val_start);
-            continue;
-        }
-
-        if (!skip_value(j, i)) return false;
+        // mime_type is skipped rather than unescaped: the worker uses the MIME
+        // te::detect resolved from the bytes, extraction_result has no MIME
+        // field, and nothing ever read the one this used to produce.  metadata
+        // is skipped for the same reason — its only consumer was a .meta.json
+        // file nobody opened.
+        if (!skip_value(s, i)) return false;
     }
     return found_content;
 }
@@ -496,8 +572,11 @@ extraction_result xberg_session::extract(std::span<const uint8_t> bytes,
         return r;
     }
 
+    // This path keeps the mime_type out-param because it is the shape the
+    // non-streaming helper is tested against; it is not on the per-request path,
+    // which is extract_to_file below.
     std::string mime_out;
-    const bool parsed = detail::parse_first_result(results, r.content, mime_out, r.metadata);
+    const bool parsed = detail::parse_first_result(results, r.content, mime_out);
 
     xberg_free_string(results);
     xberg_extraction_result_free(result);
@@ -575,12 +654,13 @@ extraction_result xberg_session::extract_to_file(std::span<const uint8_t> bytes,
         return r;
     }
 
-    // Stream content directly to the file — no intermediate std::string.
-    std::string mime_out;
+    // Stream content directly to the file — no intermediate std::string, and
+    // `results` is handed over as the pointer xberg returned so nothing measures
+    // its length before the scanner walks it.
     std::size_t content_size = 0;
     bool write_partial = false;
     const bool parsed = detail::parse_first_result_to_file(
-        results, content_out, content_size, write_partial, mime_out, r.metadata);
+        results, content_out, content_size, write_partial);
 
     const auto t5 = clock::now();
 

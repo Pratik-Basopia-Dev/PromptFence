@@ -7,7 +7,11 @@ import (
 )
 
 const (
-	ctlVersion   = 1
+	// ctlVersion 2 changed submit from a single request ID to a batch, so one
+	// intercept carrying N attachments maps to N pf_data entries. Bumped rather
+	// than reused: a v1 peer must fail the handshake loudly instead of
+	// misparsing the count word as the high bytes of an ID.
+	ctlVersion   = 2
 	maxCtlString = 4096
 
 	ackOK              byte = 0
@@ -121,36 +125,84 @@ func readByte(r io.Reader) (byte, error) {
 	return buf[0], err
 }
 
-// writeSubmit sends: [1 byte: msgSubmit][8 bytes BE: request_id]
-func writeSubmit(w io.Writer, requestID uint64) error {
-	var buf [9]byte
+// maxSubmitBatch bounds the request IDs one submit may carry. It matches
+// normalize's per-request attachment ceiling, so the wire never rejects a body
+// normalize accepted.
+const maxSubmitBatch = 1024
+
+// writeSubmit sends one batch:
+//
+//	[1 byte: msgSubmit][2 bytes BE: count][count x 8 bytes BE: request_id]
+//
+// Every ID belongs to the same intercept: S0 wrote one pf_data entry per
+// attachment, and S1 must wait for all of them before answering once.
+func writeSubmit(w io.Writer, requestIDs []uint64) error {
+	if len(requestIDs) == 0 {
+		return fmt.Errorf("control: submit needs at least one request id")
+	}
+	if len(requestIDs) > maxSubmitBatch {
+		return fmt.Errorf("control: submit batch %d exceeds max %d",
+			len(requestIDs), maxSubmitBatch)
+	}
+	buf := make([]byte, 3+8*len(requestIDs))
 	buf[0] = msgSubmit
-	binary.BigEndian.PutUint64(buf[1:], requestID)
-	_, err := w.Write(buf[:])
+	binary.BigEndian.PutUint16(buf[1:], uint16(len(requestIDs)))
+	for i, id := range requestIDs {
+		binary.BigEndian.PutUint64(buf[3+8*i:], id)
+	}
+	_, err := w.Write(buf)
 	return err
 }
 
-// readSubmit reads a submit message. Returns the request_id.
-func readSubmit(r io.Reader) (uint64, error) {
-	var buf [9]byte
-	if _, err := io.ReadFull(r, buf[:]); err != nil {
-		return 0, err
+// readSubmit reads a submit batch and returns its request IDs.
+func readSubmit(r io.Reader) ([]uint64, error) {
+	var hdr [3]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return nil, err
 	}
-	if buf[0] != msgSubmit {
-		return 0, fmt.Errorf("expected msgSubmit (%d), got %d", msgSubmit, buf[0])
+	if hdr[0] != msgSubmit {
+		return nil, fmt.Errorf("expected msgSubmit (%d), got %d", msgSubmit, hdr[0])
 	}
-	return binary.BigEndian.Uint64(buf[1:]), nil
+	n := int(binary.BigEndian.Uint16(hdr[1:]))
+	if n == 0 {
+		return nil, fmt.Errorf("control: submit batch is empty")
+	}
+	if n > maxSubmitBatch {
+		return nil, fmt.Errorf("control: submit batch %d exceeds max %d", n, maxSubmitBatch)
+	}
+	raw := make([]byte, 8*n)
+	if _, err := io.ReadFull(r, raw); err != nil {
+		return nil, err
+	}
+	ids := make([]uint64, n)
+	for i := range ids {
+		ids[i] = binary.BigEndian.Uint64(raw[8*i:])
+	}
+	return ids, nil
 }
 
 // writeControlVerdict sends: [1 byte: msgVerdict][2+N: action][2+N: reason]
+//
+// Marshalled into one buffer and written once, the way writeSubmit does: the
+// message fits in a single 64-byte frame, and the tag/length/string-per-field
+// shape cost five write(2) on a socket with no buffering, which the peer answered
+// with five read(2). That is scheduler latency on the verdict path, per request,
+// for bytes that always travel together. The wire layout is unchanged.
 func writeControlVerdict(w io.Writer, action, reason string) error {
-	if err := writeByte(w, msgVerdict); err != nil {
-		return err
+	if len(action) > maxCtlString {
+		return fmt.Errorf("control: string too long (%d)", len(action))
 	}
-	if err := writeStr(w, action); err != nil {
-		return err
+	if len(reason) > maxCtlString {
+		return fmt.Errorf("control: string too long (%d)", len(reason))
 	}
-	return writeStr(w, reason)
+	buf := make([]byte, 0, 5+len(action)+len(reason))
+	buf = append(buf, msgVerdict)
+	buf = binary.BigEndian.AppendUint16(buf, uint16(len(action)))
+	buf = append(buf, action...)
+	buf = binary.BigEndian.AppendUint16(buf, uint16(len(reason)))
+	buf = append(buf, reason...)
+	_, err := w.Write(buf)
+	return err
 }
 
 // readControlVerdict reads a verdict message.

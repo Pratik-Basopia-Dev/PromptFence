@@ -13,6 +13,7 @@
 #ifndef S2_SHM_READER_H
 #define S2_SHM_READER_H
 
+#include "s2/payload_reclaimer.h"
 #include "s2/request_queue.h"
 #include "s2/shared_memory.h"
 #include "s2/status_writer.h"
@@ -31,6 +32,7 @@ public:
     shm_reader(shared_memory_region& input_shm,
                request_queue& queue,
                status_writer& status,
+               payload_reclaimer& reclaimer,
                uint64_t max_input_bytes);
 
     ~shm_reader();
@@ -57,6 +59,7 @@ private:
     shared_memory_region& shm_;
     request_queue&        queue_;
     status_writer&        status_;
+    payload_reclaimer&    reclaimer_;
     uint64_t              max_input_bytes_;
 
     ring_header*              hdr_        = nullptr;

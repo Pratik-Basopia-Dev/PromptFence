@@ -42,6 +42,12 @@ const (
 	// below this ceiling; the ceiling only rejects pathological config.
 	maxAllowedBodyBytes = 512 << 20 // 512 MiB
 
+	// maxAllowedConcurrency caps transport.shared_memory.max_concurrency. Each
+	// unit is a control connection dialed at startup and kept open, on both S0
+	// and S1, so this only rejects pathological config — no realistic desktop
+	// deployment has 1024 captures in flight.
+	maxAllowedConcurrency = 1_024
+
 	// Shared-memory data region: pf_data is a single file-backed mmap created by
 	// S0 and read by S2. The ceiling bounds config values so a typo cannot request
 	// a mapping far larger than an endpoint device can serve.
@@ -49,11 +55,11 @@ const (
 	// minDataSize must hold the ring header (192) + one descriptor (64) + 1 byte.
 	minDataSize = 257
 
-	defaultDataPath   = "/run/promptfence/pf-data"
-	defaultDataSize   = int64(256 << 20) // 256 MiB
-	defaultStatusPath = "/run/promptfence/pf-status"
-	defaultDialMS     = 2_000
-	defaultCallMS     = 30_000 // includes S2 extraction time
+	defaultDataPath    = "/run/promptfence/pf-data"
+	defaultDataSize    = int64(256 << 20) // 256 MiB
+	defaultStatusPath  = "/run/promptfence/pf-status"
+	defaultDialMS      = 2_000
+	defaultCallMS      = 30_000 // includes S2 extraction time
 	defaultControlSock = "unix:///run/promptfence/s1-control.sock"
 
 	// Capture-surface defaults. The ingest endpoint is the cert-free entry point
@@ -152,6 +158,33 @@ type SharedMemoryConfig struct {
 	DataPath      string `yaml:"data_path"`
 	DataSize      int64  `yaml:"data_size"`
 	StatusPath    string `yaml:"status_path"`
+
+	// OutputPath is the directory S2 writes extracted text into, one
+	// <request_id>.txt per request. S1 reads from here after seeing the
+	// request's completion on the status ring. Must match S2's
+	// output.directory.
+	//
+	// Setting it is what wires the S2 -> S1 edge: S1 then waits for S2's
+	// completion and evaluates the extracted text. Leaving it empty runs S0
+	// and S1 as a transport pair with no extraction in the loop — useful for
+	// exercising the transport alone, never correct for a real deployment,
+	// and warned about at startup.
+	OutputPath string `yaml:"output_path"`
+
+	// MaxConcurrency is how many verdict requests may be in flight to S1 at once.
+	// It is the size of S0's control-connection pool, and each connection carries
+	// one request at a time — so this is the number of captures (browser tabs,
+	// IDEs, MCP clients) that can be evaluated in parallel. A request arriving
+	// when all connections are busy waits for one, so setting this below
+	// gateway.max_inflight makes the transport a second, narrower queue behind
+	// admission control and lets one slow extraction delay unrelated captures.
+	//
+	// It matters far more with S2 in the loop than without: a connection is held
+	// for the whole extraction (seconds for a large PDF), not the microseconds a
+	// verdict alone takes. Keep it >= gateway.max_inflight, and give S2 at least
+	// this many workers so the parallelism is not simply re-serialized there.
+	MaxConcurrency int `yaml:"max_concurrency"`
+
 	AuthTokenEnv  string `yaml:"auth_token_env"`
 	DialTimeoutMS int    `yaml:"dial_timeout_ms"`
 	CallTimeoutMS int    `yaml:"call_timeout_ms"`
@@ -159,7 +192,6 @@ type SharedMemoryConfig struct {
 
 func (s SharedMemoryConfig) DialTimeout() time.Duration { return ms(s.DialTimeoutMS) }
 func (s SharedMemoryConfig) CallTimeout() time.Duration { return ms(s.CallTimeoutMS) }
-
 
 // Load reads and validates the config file at path.
 func Load(path string) (Config, error) {
@@ -212,6 +244,13 @@ func (c *Config) applyDefaults() {
 	setDefaultInt64(&t.SharedMemory.DataSize, defaultDataSize)
 	setDefaultInt(&t.SharedMemory.DialTimeoutMS, defaultDialMS)
 	setDefaultInt(&t.SharedMemory.CallTimeoutMS, defaultCallMS)
+	// Defaults to gateway.max_inflight so the transport is never the narrower
+	// stage by accident; an explicit value still wins. Guarded because
+	// max_inflight itself may be 0 ("unlimited"), which is not a pool size.
+	if g.MaxInflight > 0 {
+		setDefaultInt(&t.SharedMemory.MaxConcurrency, g.MaxInflight)
+	}
+	setDefaultInt(&t.SharedMemory.MaxConcurrency, defaultMaxInflight)
 	cp := &c.Capture
 	if cp.IngestListen == "" {
 		cp.IngestListen = defaultIngestListen
@@ -369,9 +408,18 @@ func (s SharedMemoryConfig) validate(_ int64) error {
 	if s.DataSize > maxAllowedDataSize {
 		return fmt.Errorf("config: transport.shared_memory.data_size (%d) exceeds the %d-byte ceiling", s.DataSize, maxAllowedDataSize)
 	}
+	// Every pooled connection is dialed at startup and held for the process
+	// lifetime, so an absurd value would burn file descriptors on both sides for
+	// nothing. 1 is legal (a deliberately serialized deployment).
+	if s.MaxConcurrency < 1 {
+		return fmt.Errorf("config: transport.shared_memory.max_concurrency (%d) must be >= 1", s.MaxConcurrency)
+	}
+	if s.MaxConcurrency > maxAllowedConcurrency {
+		return fmt.Errorf("config: transport.shared_memory.max_concurrency (%d) exceeds the ceiling of %d",
+			s.MaxConcurrency, maxAllowedConcurrency)
+	}
 	return nil
 }
-
 
 func ParseAddress(addr string) (network, address string, err error) {
 	u, err := url.Parse(addr)

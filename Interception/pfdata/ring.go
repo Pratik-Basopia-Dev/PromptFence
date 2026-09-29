@@ -21,13 +21,20 @@ const (
 var ErrRegionFull = errors.New("pfdata: data region full")
 
 type Ring struct {
-	buf      []byte
-	closer   func() error
-	size     int64
-	capacity uint64
+	buf       []byte
+	closer    func() error
+	size      int64
+	capacity  uint64
 	dataFloor uint64
-	// Bump allocator for the data region. Only the producer (S0) writes this.
+	// Write cursor for the data region. Only the producer (S0) writes this. It
+	// runs forward and wraps back to dataFloor, bounded by the consumer's
+	// reclaim cursor — see reserve.
 	dataOffset uint64
+	// starts records where each submitted payload run began, indexed the same way
+	// as the descriptor ring. The consumer publishes how many requests it has
+	// finished with as a count, not an offset, because an offset would be
+	// ambiguous at the wrap; this is what turns that count back into the barrier.
+	starts []uint64
 }
 
 func OpenOrCreate(path string, size int64) (*Ring, error) {
@@ -84,8 +91,8 @@ func OpenOrCreate(path string, size int64) (*Ring, error) {
 		r.dataFloor = RingHeaderSize + cap*DescriptorSize
 
 		// Write the ring header.
-		binary.LittleEndian.PutUint64(buf[0:8], 0)     // write_pos
-		binary.LittleEndian.PutUint64(buf[64:72], 0)    // read_pos
+		binary.LittleEndian.PutUint64(buf[0:8], 0)       // write_pos
+		binary.LittleEndian.PutUint64(buf[64:72], 0)     // read_pos
 		binary.LittleEndian.PutUint64(buf[128:136], cap) // capacity
 	} else {
 		// Read existing header.
@@ -102,6 +109,7 @@ func OpenOrCreate(path string, size int64) (*Ring, error) {
 	}
 
 	r.dataOffset = r.dataFloor
+	r.starts = make([]uint64, r.capacity)
 	return r, nil
 }
 
@@ -114,6 +122,15 @@ func (r *Ring) WritePos() uint64 {
 
 func (r *Ring) ReadPos() uint64 {
 	return atomic.LoadUint64((*uint64)(ptrAt(r.buf, 64)))
+}
+
+// ReclaimPos and ReclaimOffset are the consumer's payload-reclamation signal;
+// see the ring_header comment in Text-extraction/s2/include/s2/request.h for the
+// contract. ReadPos cannot be used for this: S2 advances it as soon as a
+// descriptor is queued, then goes on reading the payload in place for the whole
+// extraction, so reclaiming against ReadPos would overwrite bytes still in use.
+func (r *Ring) ReclaimPos() uint64 {
+	return atomic.LoadUint64((*uint64)(ptrAt(r.buf, 136)))
 }
 
 func (r *Ring) Close() error {
@@ -145,12 +162,27 @@ func (r *Ring) Submit(id uint64, data, mime, filename []byte) error {
 		return fmt.Errorf("pfdata: ring full (wp=%d rp=%d cap=%d)", wp, rp, r.capacity)
 	}
 
-	// Allocate space in the data region for all three payloads.
+	// Reserve one contiguous run for all three payloads. Contiguous because S2
+	// addresses each by absolute offset and length, so none of them may straddle
+	// the wrap.
 	need := uint64(len(data) + len(mime) + len(filename))
-	if r.dataOffset+need > uint64(r.size) {
-		return ErrRegionFull
+	start, err := r.reserve(need, wp)
+	if err != nil {
+		return err
 	}
 
+	// Guard the uint32 offset fields before committing anything: the old order
+	// checked this after the copies had already advanced the cursor, which leaked
+	// region space on the error path.
+	if start+need > math.MaxUint32 {
+		return fmt.Errorf("pfdata: offset exceeds uint32 range")
+	}
+
+	// Remember where this run began; the consumer reports progress as a request
+	// count and this is what turns that count back into a byte offset.
+	r.starts[wp%r.capacity] = start
+
+	r.dataOffset = start
 	allocate := func(b []byte) uint64 {
 		if len(b) == 0 {
 			return 0
@@ -164,11 +196,6 @@ func (r *Ring) Submit(id uint64, data, mime, filename []byte) error {
 	dataOff := allocate(data)
 	mimeOff := allocate(mime)
 	fnameOff := allocate(filename)
-
-	// Guard against uint32 overflow for offsets.
-	if mimeOff > math.MaxUint32 || fnameOff > math.MaxUint32 {
-		return fmt.Errorf("pfdata: offset exceeds uint32 range")
-	}
 
 	// Write the descriptor into the slot.
 	slot := wp % r.capacity
@@ -193,6 +220,93 @@ func (r *Ring) Submit(id uint64, data, mime, filename []byte) error {
 	// the index that advertises them. Matches S2's load-acquire of write_pos.
 	atomic.StoreUint64((*uint64)(ptrAt(r.buf, 0)), wp+1)
 	return nil
+}
+
+// reserve returns the offset of a contiguous run of `need` bytes in the data
+// region, advancing the write cursor past it, or ErrRegionFull if the space is
+// not available yet.
+//
+// The region is circular, bounded by S2's reclaim barrier. Before that barrier
+// existed this was a one-shot bump allocator: the cursor only ever moved forward
+// and nothing reclaimed behind it, so after a cumulative region-size worth of
+// traffic — about 31 maximum-size uploads on the shipped 256 MiB region — every
+// submit failed permanently and S0 fail-closed every request until restart. The
+// cursor now wraps, and the barrier is what keeps it from overwriting bytes a
+// worker is still extracting from.
+func (r *Ring) reserve(need uint64, wp uint64) (uint64, error) {
+	if need == 0 {
+		return r.dataOffset, nil
+	}
+	usable := uint64(r.size) - r.dataFloor
+	if need > usable {
+		// No amount of reclamation will ever make this fit.
+		return 0, fmt.Errorf("%w: payload %d exceeds the %d-byte data region",
+			ErrRegionFull, need, usable)
+	}
+
+	reclaimPos := r.ReclaimPos()
+
+	// Nothing outstanding: every payload ever written is dead, so start over at
+	// the floor. This is also the cold-start case (both counters zero).
+	if reclaimPos == wp {
+		if r.dataFloor+need <= uint64(r.size) {
+			start := r.dataFloor
+			r.dataOffset = start + need
+			return start, nil
+		}
+		return 0, ErrRegionFull
+	}
+
+	// Zero means nothing has been reclaimed yet — which is also what an S2
+	// predating reclaim_pos leaves behind. Either way there is nothing to reuse,
+	// so fall back to running forward only. That is the old behaviour: safe, just
+	// limited. It self-corrects the moment the consumer publishes a real count.
+	if reclaimPos == 0 {
+		if r.dataOffset+need <= uint64(r.size) {
+			start := r.dataOffset
+			r.dataOffset = start + need
+			return start, nil
+		}
+		return 0, ErrRegionFull
+	}
+
+	// The consumer indexes its liveness table the same way as the descriptor ring,
+	// so lapping a slot whose payload it has not released would both destroy our
+	// own start record and corrupt its table. The existing wp-rp guard is not
+	// enough: read_pos runs ahead of reclaim_pos by whatever is queued or
+	// extracting. Transient — it clears as workers finish.
+	if wp-reclaimPos >= r.capacity {
+		return 0, ErrRegionFull
+	}
+
+	// The oldest request still in use began here, so this is the first byte that
+	// must survive.
+	reclaimOff := r.starts[reclaimPos%r.capacity]
+
+	// Keep the cursor strictly short of the barrier so a full region can never be
+	// mistaken for an empty one.
+	if r.dataOffset >= reclaimOff {
+		// Free space is [cursor, size) and then [floor, barrier).
+		if r.dataOffset+need <= uint64(r.size) {
+			start := r.dataOffset
+			r.dataOffset = start + need
+			return start, nil
+		}
+		if r.dataFloor+need < reclaimOff {
+			start := r.dataFloor
+			r.dataOffset = start + need
+			return start, nil
+		}
+		return 0, ErrRegionFull
+	}
+
+	// Cursor has already wrapped behind the barrier: free space is [cursor, barrier).
+	if r.dataOffset+need < reclaimOff {
+		start := r.dataOffset
+		r.dataOffset = start + need
+		return start, nil
+	}
+	return 0, ErrRegionFull
 }
 
 // readDescriptor is a test helper — reads the descriptor at a given write index.

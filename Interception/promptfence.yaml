@@ -44,6 +44,24 @@ transport:
     data_path: "/tmp/pf-demo/pf-data"
     data_size: 268435456              # 256 MiB
     status_path: "/tmp/pf-demo/pf-status"
+
+    # Where S2 writes extracted text (<request_id>.txt). Must match S2's
+    # output.directory. Setting this is what puts extraction in the loop:
+    # S1 waits for S2's completion, then evaluates the extracted text.
+    # Leave empty only to exercise S0<->S1 transport without S2.
+    output_path: "/tmp/pf-demo/output"
+
+    # How many captures may be evaluated in parallel. This is the size of S0's
+    # control-connection pool, and each connection carries one request at a time,
+    # so it is the number of browser tabs / IDEs / MCP clients that can be in
+    # flight at once. Keep it >= gateway.max_inflight, or the transport becomes a
+    # second, narrower queue behind admission control and one slow extraction
+    # delays unrelated captures. Defaults to max_inflight when omitted.
+    #
+    # S2's extraction workers (s2.yaml `workers`) should be at least this many
+    # too, otherwise the parallelism is re-serialized there.
+    max_concurrency: 16
+
     auth_token_env: ""
     dial_timeout_ms: 2000
     call_timeout_ms: 30000            # includes S2 extraction time

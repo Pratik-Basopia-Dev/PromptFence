@@ -193,6 +193,82 @@ func TestLoadDefaultsSharedMemory(t *testing.T) {
 	}
 }
 
+// TestMaxConcurrencyDefaultsToMaxInflight pins the two limits staying in step.
+// The admission limiter lets max_inflight bodies through; if the transport pool
+// were smaller, the surplus would queue for a control connection instead of
+// being evaluated, so one slow extraction would delay unrelated captures.
+func TestMaxConcurrencyDefaultsToMaxInflight(t *testing.T) {
+	c, err := Load(writeTemp(t, `
+gateway:
+  upstream: "http://127.0.0.1:11434"
+  max_inflight: 24
+`))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := c.Transport.SharedMemory.MaxConcurrency; got != 24 {
+		t.Fatalf("max_concurrency = %d, want it to follow max_inflight (24)", got)
+	}
+}
+
+func TestMaxConcurrencyExplicitValueWins(t *testing.T) {
+	c, err := Load(writeTemp(t, `
+gateway:
+  upstream: "http://127.0.0.1:11434"
+  max_inflight: 24
+transport:
+  mode: shared_memory
+  shared_memory:
+    data_path: "/t/d"
+    max_concurrency: 4
+`))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := c.Transport.SharedMemory.MaxConcurrency; got != 4 {
+		t.Fatalf("max_concurrency = %d, want the configured 4", got)
+	}
+}
+
+// TestMaxConcurrencyDefaultedWhenInflightUnlimited covers max_inflight: 0
+// ("unlimited"): zero is not a usable pool size, so the transport must fall back
+// to its own default rather than build a pool nothing can be acquired from.
+func TestMaxConcurrencyDefaultedWhenInflightUnlimited(t *testing.T) {
+	c := Config{}
+	c.Gateway.MaxInflight = 0
+	c.applyDefaults()
+	if got := c.Transport.SharedMemory.MaxConcurrency; got < 1 {
+		t.Fatalf("max_concurrency = %d, want a usable default", got)
+	}
+}
+
+func TestValidateRejectsOutOfRangeMaxConcurrency(t *testing.T) {
+	for _, v := range []int{-1, maxAllowedConcurrency + 1} {
+		s := SharedMemoryConfig{
+			ControlSocket:  "unix:///t/s.sock",
+			DataPath:       "/t/d",
+			DataSize:       minDataSize,
+			MaxConcurrency: v,
+		}
+		if err := s.validate(0); err == nil {
+			t.Errorf("max_concurrency %d accepted, want rejected", v)
+		}
+	}
+}
+
+func TestValidateAcceptsSerializedMaxConcurrency(t *testing.T) {
+	// 1 is a legitimate choice: a deliberately serialized deployment.
+	s := SharedMemoryConfig{
+		ControlSocket:  "unix:///t/s.sock",
+		DataPath:       "/t/d",
+		DataSize:       minDataSize,
+		MaxConcurrency: 1,
+	}
+	if err := s.validate(0); err != nil {
+		t.Fatalf("max_concurrency 1 rejected: %v", err)
+	}
+}
+
 func TestValidateShmControlSocketMustBeUnix(t *testing.T) {
 	body := "gateway:\n  upstream: \"http://127.0.0.1:11434\"\n" +
 		"transport:\n  mode: shared_memory\n  shared_memory:\n    control_socket: \"tcp://127.0.0.1:9\"\n    data_path: \"/t/d\"\n"

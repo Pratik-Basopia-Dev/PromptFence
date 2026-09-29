@@ -73,14 +73,33 @@ struct config {
 
     /// Number of background threads.  Default: 1.
     std::size_t async_threads = 1;
+
+    /// Also write to stderr when a file sink is configured.
+    ///
+    /// Off by default.  The colored stderr sink ends every message in an fflush
+    /// to an unbuffered stream, and with color it issues several writes per
+    /// line, so a deployment that logs to a file was paying for stderr on top of
+    /// the sink it actually wanted — and a stderr redirected to a slow reader
+    /// could back the async queue up and stall the threads producing the log
+    /// lines.  When log_dir is empty the stderr sink is added regardless of this
+    /// flag, because otherwise there would be no sink at all.
+    bool stderr_with_file_sink = false;
 };
 
 /// Initialize the "te" logger.  Call once at startup.
 /// Safe to call multiple times — subsequent calls are no-ops.
 void init(const config& cfg = {});
 
-/// Get the shared logger.  Returns nullptr if init() was never called.
-std::shared_ptr<spdlog::logger> get() noexcept;
+/// Get the shared logger, or nullptr if init() was never called.
+///
+/// Returns a raw pointer rather than a shared_ptr by value: the TE_LOG_* macros
+/// call this on every line, including lines the level filter then discards, so a
+/// copy meant an atomic increment and decrement on one shared control block from
+/// every worker thread — cache-line traffic proportional to log calls, not to
+/// log output.  The logger is owned by a namespace-scope shared_ptr that only
+/// shutdown() releases, and shutdown() is called after the threads that log have
+/// stopped, so the returned pointer cannot dangle under a TE_LOG_* in flight.
+spdlog::logger* get() noexcept;
 
 /// Flush and shut down.  Call before exit.
 void shutdown() noexcept;
@@ -91,11 +110,11 @@ void shutdown() noexcept;
 // Convenience macros — safe no-op if logger is null.
 // ---------------------------------------------------------------------------
 
-#define TE_LOG_TRACE(...)    do { auto _l = te::log::get(); if (_l) _l->trace(__VA_ARGS__);    } while(0)
-#define TE_LOG_DEBUG(...)    do { auto _l = te::log::get(); if (_l) _l->debug(__VA_ARGS__);    } while(0)
-#define TE_LOG_INFO(...)     do { auto _l = te::log::get(); if (_l) _l->info(__VA_ARGS__);     } while(0)
-#define TE_LOG_WARN(...)     do { auto _l = te::log::get(); if (_l) _l->warn(__VA_ARGS__);     } while(0)
-#define TE_LOG_ERROR(...)    do { auto _l = te::log::get(); if (_l) _l->error(__VA_ARGS__);    } while(0)
-#define TE_LOG_CRITICAL(...) do { auto _l = te::log::get(); if (_l) _l->critical(__VA_ARGS__); } while(0)
+#define TE_LOG_TRACE(...)    do { auto* _l = te::log::get(); if (_l) _l->trace(__VA_ARGS__);    } while(0)
+#define TE_LOG_DEBUG(...)    do { auto* _l = te::log::get(); if (_l) _l->debug(__VA_ARGS__);    } while(0)
+#define TE_LOG_INFO(...)     do { auto* _l = te::log::get(); if (_l) _l->info(__VA_ARGS__);     } while(0)
+#define TE_LOG_WARN(...)     do { auto* _l = te::log::get(); if (_l) _l->warn(__VA_ARGS__);     } while(0)
+#define TE_LOG_ERROR(...)    do { auto* _l = te::log::get(); if (_l) _l->error(__VA_ARGS__);    } while(0)
+#define TE_LOG_CRITICAL(...) do { auto* _l = te::log::get(); if (_l) _l->critical(__VA_ARGS__); } while(0)
 
 #endif  // TE_LOG_H

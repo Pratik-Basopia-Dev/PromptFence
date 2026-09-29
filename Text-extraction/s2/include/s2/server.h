@@ -4,6 +4,7 @@
 #ifndef S2_SERVER_H
 #define S2_SERVER_H
 
+#include "s2/payload_reclaimer.h"
 #include "s2/config.h"
 #include "s2/output_writer.h"
 #include "s2/request_queue.h"
@@ -42,6 +43,9 @@ private:
     // ones above, and destruction runs in reverse, so the threads are joined
     // before the mapping they read is unmapped.
     std::unique_ptr<shared_memory_region> input_shm_;
+    /// Declared before the users below so it outlives them: the reader and the
+    /// workers hold references to it and are destroyed first.
+    std::unique_ptr<payload_reclaimer>    reclaimer_;
     std::unique_ptr<status_writer>        status_;
     std::unique_ptr<output_writer>        writer_;
     std::unique_ptr<worker_pool>          workers_;

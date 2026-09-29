@@ -36,7 +36,26 @@ struct alignas(64) ring_header {
     std::atomic<uint64_t> read_pos;   ///< Next slot the consumer will read.
     uint8_t _pad2[56];
     uint64_t capacity;                ///< Number of slots; set by the creator.
-    uint8_t _pad3[56];
+
+    /// Payload reclamation, published by S2 and consumed by the producer.
+    ///
+    /// `read_pos` cannot serve this purpose: the reader advances it as soon as a
+    /// descriptor is queued, while the worker goes on reading the payload in
+    /// place for the whole extraction.  A producer that reclaimed against
+    /// `read_pos` would overwrite bytes still being extracted.  This is the
+    /// separate, later signal that the bytes are genuinely dead.
+    ///
+    /// It counts requests whose payload S2 will never read again, in submit
+    /// order, so it trails `read_pos` by whatever is queued or in flight.  A
+    /// count rather than an offset deliberately: the producer chose the offsets
+    /// and can map an index back to one itself, whereas an offset published from
+    /// here would be ambiguous at the point the data region wraps.
+    ///
+    /// Zero means nothing has been reclaimed yet, which is also what an S2
+    /// predating this field leaves behind — so a producer seeing zero simply does
+    /// not reuse anything, exactly as it behaved before this existed.
+    std::atomic<uint64_t> reclaim_pos;
+    uint8_t _pad3[48];
 };
 
 static_assert(sizeof(ring_header) == 192, "ring_header must be three cache lines");

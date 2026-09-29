@@ -59,8 +59,9 @@ void server::run() {
     // Both path and size are required when enabled (validated in config.cpp).
     if (cfg_.tmpfs.enabled) {
         if (cfg_.tmpfs.auto_mount) {
+            // mount_tmpfs logs its own outcome — mounted, already RAM-backed,
+            // or warned-and-continuing. Do not claim "mounted" on top of it.
             tmpfs_path_ = mount_tmpfs(cfg_.tmpfs.path, cfg_.tmpfs.size);
-            TE_LOG_INFO("tmpfs: mounted at '{}' size={}", tmpfs_path_, cfg_.tmpfs.size);
         } else {
             ensure_tmpfs(cfg_.tmpfs.path, cfg_.tmpfs.size);
         }
@@ -101,17 +102,34 @@ void server::run() {
         TE_LOG_INFO("initialized input ring: capacity={}", cap);
     }
 
+    // capacity is producer-supplied, and the reclaimer sizes a table from it, so
+    // it has to be sanity-checked here rather than at the reader's own geometry
+    // check further down — by then the allocation would already have happened.
+    const uint64_t max_slots =
+        (input_shm_->size() - sizeof(ring_header)) / sizeof(request_descriptor);
+    if (hdr->capacity == 0 || hdr->capacity > max_slots) {
+        throw std::runtime_error(
+            "input ring capacity " + std::to_string(hdr->capacity) +
+            " does not fit the region (max " + std::to_string(max_slots) + ")");
+    }
+
+    // Owns the payload-reclamation cursor for this ring. Created here because the
+    // header and its capacity are settled by now, and both the workers (which
+    // release) and the reader (which admits) need the same instance.
+    reclaimer_ = std::make_unique<payload_reclaimer>(*hdr, hdr->capacity);
+
     status_ = std::make_unique<status_writer>(cfg_.status_shm.name, cfg_.status_shm.size);
     writer_ = std::make_unique<output_writer>(cfg_.output);
 
     // Workers start before the reader so no request can sit in the queue waiting
     // for a consumer that does not exist yet.
     workers_ = std::make_unique<worker_pool>(
-        cfg_.workers, queue_, *input_shm_, *writer_, *status_, cfg_.xberg.json);
+        cfg_.workers, queue_, *input_shm_, *writer_, *status_, *reclaimer_,
+        cfg_.xberg.json);
     workers_->start();
 
     reader_ = std::make_unique<shm_reader>(
-        *input_shm_, queue_, *status_, cfg_.limits.max_input_bytes);
+        *input_shm_, queue_, *status_, *reclaimer_, cfg_.limits.max_input_bytes);
     reader_->start();
 
     std::signal(SIGINT, on_signal);
@@ -146,6 +164,8 @@ void server::shutdown() noexcept {
 
     reader_.reset();
     workers_.reset();
+    // After both users are gone, and before the mapping it publishes into.
+    reclaimer_.reset();
     writer_.reset();
     status_.reset();
     input_shm_.reset();

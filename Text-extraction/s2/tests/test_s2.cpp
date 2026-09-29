@@ -8,11 +8,13 @@
 #include "s2/request.h"
 #include "s2/request_queue.h"
 #include "s2/shared_memory.h"
+#include "s2/payload_reclaimer.h"
 #include "s2/shm_reader.h"
 #include "s2/status_writer.h"
 #include "s2/tmpfs.h"
 #include "s2/worker_pool.h"
 #include "s2/xberg_processor.h"
+#include "te/log.h"
 
 #include <atomic>
 #include <chrono>
@@ -22,9 +24,11 @@
 #include <fstream>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #if defined(__linux__)
+#include <sys/mman.h>
 #include <sys/statfs.h>
 #include <unistd.h>
 #endif
@@ -302,6 +306,15 @@ std::filesystem::path write_yaml(const std::string& body) {
     std::ofstream f(p);
     f << body;
     return p;
+}
+
+/// tmpfs reserves small enough for the 1 MB mounts these config tests declare.
+///
+/// validate() now checks the RAM budget against
+/// input + status + output_reserve + xberg_temp_reserve, and the shipped
+/// defaults (128 MB + 64 MB) do not fit a test-sized mount.
+std::string small_tmpfs_reserves() {
+    return "  output_reserve: 524288\n  xberg_temp_reserve: 262144\n";
 }
 
 std::string minimal_yaml() {
@@ -640,7 +653,7 @@ TEST(OutputWriter, DiskModeWritesOnePublishedFilePerRequest) {
 
     s2::output_writer w(s2::output_config{dir.string()});
 
-    auto r = w.write(123, "hello world", "{}");
+    auto r = w.write(123, "hello world");
     ASSERT_TRUE(r.ok());
     EXPECT_EQ(r.size, 11u);
 
@@ -659,12 +672,12 @@ TEST(OutputWriter, DiskModeHandlesEmptyAndBinaryContent) {
     auto dir = std::filesystem::path(test_root()) / uniq("diskbin");
     s2::output_writer w(s2::output_config{dir.string()});
 
-    EXPECT_TRUE(w.write(1, "", "{}").ok());
+    EXPECT_TRUE(w.write(1, "").ok());
     EXPECT_TRUE(std::filesystem::exists(dir / "1.txt"));
     EXPECT_EQ(std::filesystem::file_size(dir / "1.txt"), 0u);
 
     const std::string bin("a\0b\nc", 5);
-    ASSERT_TRUE(w.write(2, bin, "{}").ok());
+    ASSERT_TRUE(w.write(2, bin).ok());
     std::ifstream in(dir / "2.txt", std::ios::binary);
     std::string got((std::istreambuf_iterator<char>(in)), {});
     EXPECT_EQ(got, bin);
@@ -755,18 +768,17 @@ TEST(OutputWriter, StreamingParseFirstResultToFile) {
     std::FILE* f = std::fopen(p.c_str(), "wb");
     ASSERT_NE(f, nullptr);
 
-    std::string mime, meta;
     std::size_t content_size = 0;
     bool partial = false;
+    // mime_type and metadata are present and must be skipped, not materialised:
+    // the worker uses te::detect's MIME and nothing ever read the metadata.
     const std::string json = R"([{"content":"hello\nworld","mime_type":"text/plain","metadata":{"pages":1}}])";
 
-    bool ok = s2::detail::parse_first_result_to_file(json, f, content_size, partial, mime, meta);
+    bool ok = s2::detail::parse_first_result_to_file(json.c_str(), f, content_size, partial);
     std::fclose(f);
 
     ASSERT_TRUE(ok);
     EXPECT_GT(content_size, 0u);
-    EXPECT_EQ(mime, "text/plain");
-    EXPECT_NE(meta.find("pages"), std::string::npos);
 
     std::ifstream in(p, std::ios::binary);
     std::string content((std::istreambuf_iterator<char>(in)), {});
@@ -805,7 +817,7 @@ TEST(OutputWriter, OpenContentAndCommit) {
     const std::string content = "streamed content via open/commit\n";
     std::fwrite(content.data(), 1, content.size(), f);
 
-    auto r = w.commit_content(456, f, content.size(), R"({"method":"streaming"})");
+    auto r = w.commit_content(456, f, content.size());
     ASSERT_TRUE(r.ok());
     EXPECT_EQ(r.size, content.size());
 
@@ -818,7 +830,9 @@ TEST(OutputWriter, OpenContentAndCommit) {
     std::filesystem::remove_all(dir);
 }
 
-TEST(OutputWriter, CommitContentWritesMetadata) {
+TEST(OutputWriter, CommitContentWritesNoSecondFile) {
+    // The .meta.json companion file had no reader on either side of the
+    // protocol; a commit must now leave exactly one file behind.
     auto dir = std::filesystem::path(test_root()) / uniq("commit_meta");
     s2::output_writer w(s2::output_config{dir.string()});
 
@@ -826,14 +840,12 @@ TEST(OutputWriter, CommitContentWritesMetadata) {
     ASSERT_NE(f, nullptr);
     std::fwrite("data", 1, 4, f);
 
-    w.commit_content(789, f, 4, R"({"author":"test","pages":2})");
+    ASSERT_TRUE(w.commit_content(789, f, 4).ok());
 
-    const auto meta_path = dir / "789.meta.json";
-    ASSERT_TRUE(std::filesystem::exists(meta_path));
-    std::ifstream in(meta_path);
-    std::string meta((std::istreambuf_iterator<char>(in)), {});
-    EXPECT_NE(meta.find("author"), std::string::npos);
-    EXPECT_NE(meta.find("2"), std::string::npos);
+    EXPECT_FALSE(std::filesystem::exists(dir / "789.meta.json"));
+    std::size_t files = 0;
+    for (const auto& e : std::filesystem::directory_iterator(dir)) { (void)e; ++files; }
+    EXPECT_EQ(files, 1u);
 
     std::filesystem::remove_all(dir);
 }
@@ -846,7 +858,7 @@ TEST(OutputWriter, CommitContentAtomicNoPartFileRemains) {
     ASSERT_NE(f, nullptr);
     std::fwrite("atomic test", 1, 11, f);
 
-    w.commit_content(999, f, 11, "{}");
+    w.commit_content(999, f, 11);
 
     // No .part file should remain.
     EXPECT_FALSE(std::filesystem::exists(dir / "999.txt.part"));
@@ -906,13 +918,12 @@ TEST(Streaming, ParseToFilePartialPropagated) {
     std::FILE* f = std::fopen("/dev/full", "wb");
     if (!f) GTEST_SKIP() << "/dev/full not available";
 
-    std::string mime, meta;
     std::size_t content_size = 0;
     bool partial = false;
-    // Content must be > 4KB to trigger fwrite flush to /dev/full.
-    const std::string big_content(8192, 'X');
+    // Content must exceed the streaming buffer to trigger an fwrite to /dev/full.
+    const std::string big_content(512 * 1024, 'X');
     const std::string json = "[{\"content\":\"" + big_content + "\",\"mime_type\":\"text/plain\"}]";
-    bool ok = s2::detail::parse_first_result_to_file(json, f, content_size, partial, mime, meta);
+    bool ok = s2::detail::parse_first_result_to_file(json.c_str(), f, content_size, partial);
     std::fclose(f);
 
     EXPECT_TRUE(ok);  // parsing succeeded
@@ -927,12 +938,11 @@ TEST(Streaming, ParseToFileNotPartialOnSuccess) {
     std::FILE* f = std::fopen(p.c_str(), "wb");
     ASSERT_NE(f, nullptr);
 
-    std::string mime, meta;
     std::size_t content_size = 0;
     bool partial = false;
     bool ok = s2::detail::parse_first_result_to_file(
         R"([{"content":"hello","mime_type":"text/plain"}])",
-        f, content_size, partial, mime, meta);
+        f, content_size, partial);
     std::fclose(f);
 
     EXPECT_TRUE(ok);
@@ -1379,6 +1389,7 @@ struct pipeline {
     s2::request_queue        queue;
     s2::output_config        out_cfg;
     s2::output_writer        writer;
+    s2::payload_reclaimer    reclaimer;
     s2::worker_pool          workers;
     s2::shm_reader           reader;
 
@@ -1391,9 +1402,10 @@ struct pipeline {
           queue(256),
           out_cfg(make_cfg(dir)),
           writer(out_cfg),
-          workers(nworkers, queue, arena.shm(), writer, status,
+          reclaimer(arena.hdr(), slots),
+          workers(nworkers, queue, arena.shm(), writer, status, reclaimer,
                   kTestXbergJson),
-          reader(arena.shm(), queue, status, max_input) {
+          reader(arena.shm(), queue, status, reclaimer, max_input) {
         workers.start();
         reader.start();
     }
@@ -1590,7 +1602,8 @@ TEST(Pipeline, UnreadDescriptorsStayInTheRingForRestart) {
     s2::request_queue q(256);
 
     {
-        s2::shm_reader r(shm, q, status, 0);
+        s2::payload_reclaimer reclaimer(*hdr, 64);
+        s2::shm_reader r(shm, q, status, reclaimer, 0);
         r.start();
         r.stop();
     }
@@ -1606,6 +1619,126 @@ TEST(Pipeline, RepeatedStopIsIdempotent) {
     p.reader.stop();
     p.workers.stop();
     p.workers.stop();
+}
+
+// ---------------------------------------------------------------------------
+// payload_reclaimer — the second cursor that makes the data region reusable.
+//
+// read_pos cannot serve this purpose: the reader advances it as soon as a
+// descriptor is queued, while the worker goes on reading the payload in place.
+// A producer reclaiming against read_pos would overwrite bytes mid-extraction,
+// so these tests are about exactly when the cursor is allowed to move.
+// ---------------------------------------------------------------------------
+
+TEST(PayloadReclaimer, StartsAtZero) {
+    input_arena arena(uniq("rcl0"), 8, 4096);
+    s2::payload_reclaimer r(arena.hdr(), 8);
+    EXPECT_EQ(r.reclaimed(), 0u);
+}
+
+TEST(PayloadReclaimer, DoesNotAdvancePastAnUnreleasedRequest) {
+    input_arena arena(uniq("rcl1"), 8, 4096);
+    s2::payload_reclaimer r(arena.hdr(), 8);
+
+    // Three admitted, the reader has consumed all three descriptors.
+    for (uint64_t i = 0; i < 3; ++i) r.admit(i);
+    arena.hdr().read_pos.store(3, std::memory_order_release);
+
+    // Release out of order: 1 and 2 finish, 0 is still extracting. The cursor must
+    // stay at 0 — releasing 1 and 2 does not make request 0's bytes dead.
+    r.release(1);
+    r.release(2);
+    EXPECT_EQ(r.reclaimed(), 0u)
+        << "cursor advanced past a request that is still reading its payload";
+
+    // Now the blocker finishes and the whole prefix becomes reclaimable at once.
+    r.release(0);
+    EXPECT_EQ(r.reclaimed(), 3u);
+}
+
+TEST(PayloadReclaimer, NeverAdvancesPastReadPos) {
+    input_arena arena(uniq("rcl2"), 8, 4096);
+    s2::payload_reclaimer r(arena.hdr(), 8);
+
+    // The reader has only consumed one descriptor, but a later slot's liveness bit
+    // is stale-false (never admitted). The cursor must stop at read_pos rather
+    // than walking into slots the reader has not looked at — those payloads have
+    // been written by the producer and nothing has read them yet.
+    r.admit(0);
+    arena.hdr().read_pos.store(1, std::memory_order_release);
+    r.release(0);
+    EXPECT_EQ(r.reclaimed(), 1u);
+
+    arena.hdr().write_pos.store(5, std::memory_order_release);
+    r.sync();
+    EXPECT_EQ(r.reclaimed(), 1u) << "cursor ran past read_pos into unread slots";
+}
+
+TEST(PayloadReclaimer, SyncPublishesProgressStrandedByReadPos) {
+    input_arena arena(uniq("rcl3"), 8, 4096);
+    s2::payload_reclaimer r(arena.hdr(), 8);
+
+    // A worker can finish before the reader advances read_pos past its slot. The
+    // release then cannot publish anything, and without sync() that progress would
+    // sit unpublished until some later completion happened to come along.
+    r.admit(0);
+    r.release(0);
+    EXPECT_EQ(r.reclaimed(), 0u);
+
+    arena.hdr().read_pos.store(1, std::memory_order_release);
+    r.sync();
+    EXPECT_EQ(r.reclaimed(), 1u) << "sync did not pick up the stranded release";
+}
+
+TEST(PayloadReclaimer, RejectedDescriptorsDoNotBlockTheCursor) {
+    input_arena arena(uniq("rcl4"), 8, 4096);
+    s2::payload_reclaimer r(arena.hdr(), 8);
+
+    // The reader advances past a descriptor it refused without ever admitting it.
+    // Nothing read those bytes, so they must not hold the cursor back.
+    r.admit(0);
+    arena.hdr().read_pos.store(3, std::memory_order_release);  // 1 and 2 rejected
+    r.release(0);
+    EXPECT_EQ(r.reclaimed(), 3u);
+}
+
+TEST(PayloadReclaimer, WrapsWithoutConfusingIndices) {
+    input_arena arena(uniq("rcl5"), 4, 4096);
+    s2::payload_reclaimer r(arena.hdr(), 4);
+
+    // Run several times round the table: index and slot differ after the first lap,
+    // so a release keyed on the wrong one would clear someone else's bit.
+    for (uint64_t gen = 0; gen < 10; ++gen) {
+        for (uint64_t i = 0; i < 4; ++i) {
+            const uint64_t idx = gen * 4 + i;
+            r.admit(idx);
+            arena.hdr().read_pos.store(idx + 1, std::memory_order_release);
+            r.release(idx);
+        }
+    }
+    EXPECT_EQ(r.reclaimed(), 40u);
+}
+
+TEST(PayloadReclaimer, ConcurrentReleasesConvergeOnTheFullPrefix) {
+    input_arena arena(uniq("rcl6"), 64, 4096);
+    s2::payload_reclaimer r(arena.hdr(), 64);
+
+    constexpr uint64_t kN = 64;
+    for (uint64_t i = 0; i < kN; ++i) r.admit(i);
+    arena.hdr().read_pos.store(kN, std::memory_order_release);
+
+    // Workers release concurrently and in arbitrary order; the cursor must end up
+    // at the full prefix exactly once every one of them is done.
+    std::vector<std::thread> ts;
+    ts.reserve(8);
+    for (int t = 0; t < 8; ++t) {
+        ts.emplace_back([&r, t] {
+            for (uint64_t i = 0; i < kN; ++i)
+                if (i % 8 == static_cast<uint64_t>(t)) r.release(i);
+        });
+    }
+    for (auto& t : ts) t.join();
+    EXPECT_EQ(r.reclaimed(), kN);
 }
 
 TEST(ShmReader, RefusesInconsistentRingGeometry) {
@@ -1624,11 +1757,15 @@ TEST(ShmReader, RefusesInconsistentRingGeometry) {
     s2::request_queue q(16);
 
     // capacity is S1-supplied and decides where the slot array ends.
+    // The reclaimer is sized independently of the hostile capacity under test —
+    // sizing a table from 1<<40 would be the bug, not the behaviour being checked.
+    s2::payload_reclaimer reclaimer(*hdr, 16);
+
     hdr->capacity = 0;
-    { s2::shm_reader r(shm, q, status, 0); EXPECT_THROW(r.start(), std::runtime_error); }
+    { s2::shm_reader r(shm, q, status, reclaimer, 0); EXPECT_THROW(r.start(), std::runtime_error); }
 
     hdr->capacity = 1ull << 40;  // would index far past the mapping
-    { s2::shm_reader r(shm, q, status, 0); EXPECT_THROW(r.start(), std::runtime_error); }
+    { s2::shm_reader r(shm, q, status, reclaimer, 0); EXPECT_THROW(r.start(), std::runtime_error); }
 }
 
 TEST(ShmReader, RefusesRegionSmallerThanHeader) {
@@ -1644,7 +1781,9 @@ TEST(ShmReader, RefusesRegionSmallerThanHeader) {
     s2::status_writer status(sn,
         sizeof(s2::ring_header) + sizeof(s2::completion_status));
     s2::request_queue q(16);
-    s2::shm_reader r(shm, q, status, 0);
+    s2::payload_reclaimer reclaimer(
+        *reinterpret_cast<s2::ring_header*>(shm.base()), 16);
+    s2::shm_reader r(shm, q, status, reclaimer, 0);
     EXPECT_THROW(r.start(), std::runtime_error);
 }
 
@@ -1762,7 +1901,8 @@ TEST(ShmReaderCoverage, ReadPosAheadOfWritePosResyncs) {
     shm_guard sg(st_name);
     s2::status_writer status(st_name, sizeof(s2::ring_header) + 64 * sizeof(s2::completion_status));
     s2::request_queue q(64);
-    s2::shm_reader reader(arena.shm(), q, status, 0);
+    s2::payload_reclaimer reclaimer(arena.hdr(), arena.hdr().capacity);
+    s2::shm_reader reader(arena.shm(), q, status, reclaimer, 0);
     reader.start();
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     reader.stop();
@@ -1781,7 +1921,8 @@ TEST(ShmReaderCoverage, RingOverrunSkipsLostDescriptors) {
     shm_guard sg(st_name);
     s2::status_writer status(st_name, sizeof(s2::ring_header) + 64 * sizeof(s2::completion_status));
     s2::request_queue q(64);
-    s2::shm_reader reader(arena.shm(), q, status, 0);
+    s2::payload_reclaimer reclaimer(arena.hdr(), arena.hdr().capacity);
+    s2::shm_reader reader(arena.shm(), q, status, reclaimer, 0);
     reader.start();
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     reader.stop();
@@ -1852,7 +1993,7 @@ TEST(OutputCoverage, DiskWriteToReadOnlyDirFails) {
     std::filesystem::permissions(dir, std::filesystem::perms::owner_read |
                                       std::filesystem::perms::owner_exec);
     s2::output_writer w(s2::output_config{dir.string()});
-    auto r = w.write(1, "hello", "{}");
+    auto r = w.write(1, "hello");
     EXPECT_FALSE(r.ok());
     std::filesystem::permissions(dir, std::filesystem::perms::all);
     std::filesystem::remove_all(dir);
@@ -1881,7 +2022,8 @@ TEST(WorkerCoverage, MimeDetectionFailureOnGarbage) {
     s2::output_writer writer(s2::output_config{out_dir.string()});
 
     s2::request_queue q(64);
-    s2::worker_pool pool(1, q, arena.shm(), writer, status, kTestXbergJson);
+    s2::payload_reclaimer reclaimer(arena.hdr(), arena.hdr().capacity);
+    s2::worker_pool pool(1, q, arena.shm(), writer, status, reclaimer, kTestXbergJson);
     pool.start();
 
     // Wait for processing (give it time — MIME detect + possible xberg call).
@@ -1974,14 +2116,16 @@ TEST(JsonUnescape, DoubleBackslashBeforeQuote) {
 
 // ---- parse_first_result edge cases ----
 
-TEST(ParseResult, CapturesMetadataObject) {
-    std::string content, mime, meta;
+TEST(ParseResult, MetadataObjectIsSkippedNotCaptured) {
+    // The metadata object used to be copied out into a .meta.json file no reader
+    // ever opened.  It must still be traversed correctly — the content key comes
+    // after it here — but nothing about it is kept.
+    std::string content, mime;
     ASSERT_TRUE(s2::detail::parse_first_result(
-        R"([{"content":"hello","mime_type":"text/plain","metadata":{"key":"val","n":42}}])",
-        content, mime, meta));
+        R"([{"metadata":{"key":"val","n":42},"content":"hello","mime_type":"text/plain"}])",
+        content, mime));
     EXPECT_EQ(content, "hello");
-    EXPECT_NE(meta.find("key"), std::string::npos);
-    EXPECT_NE(meta.find("42"), std::string::npos);
+    EXPECT_EQ(mime, "text/plain");
 }
 
 TEST(ParseResult, ContentIsNumberNotString) {
@@ -2038,13 +2182,12 @@ TEST(ParseResult, MimeTypeNotStringSkipped) {
 }
 
 TEST(ParseResult, MultipleKeyValuePairsAllParsed) {
-    std::string content, mime, meta;
+    std::string content, mime;
     ASSERT_TRUE(s2::detail::parse_first_result(
         R"([{"tables":[{"data":"t1"}],"content":"body","counts":{"pages":5},"mime_type":"application/pdf","metadata":{"author":"me"}}])",
-        content, mime, meta));
+        content, mime));
     EXPECT_EQ(content, "body");
     EXPECT_EQ(mime, "application/pdf");
-    EXPECT_NE(meta.find("author"), std::string::npos);
 }
 
 TEST(ParseResult, MalformedMissingColon) {
@@ -2053,11 +2196,10 @@ TEST(ParseResult, MalformedMissingColon) {
 }
 
 TEST(ParseResult, NestedBracesInMetadataSkippedCorrectly) {
-    std::string content, mime, meta;
+    std::string content, mime;
     ASSERT_TRUE(s2::detail::parse_first_result(
-        R"([{"metadata":{"a":{"b":{"c":1}}},"content":"deep"}])", content, mime, meta));
+        R"([{"metadata":{"a":{"b":{"c":1}}},"content":"deep"}])", content, mime));
     EXPECT_EQ(content, "deep");
-    EXPECT_NE(meta.find("{"), std::string::npos);
 }
 
 // ---- shared_memory validate_path edge cases ----
@@ -2223,32 +2365,19 @@ TEST(Config, YamlFloatBecomesJsonNumber) {
 
 // ---- output_writer additional coverage ----
 
-TEST(OutputWriter, DiskModeWritesMetadataFile) {
+TEST(OutputWriter, DiskModeWritesNoMetadataFile) {
+    // S1 opens <id>.txt and nothing else; the .meta.json companion cost four
+    // syscalls and a tmpfs file per request for a reader that did not exist.
     auto dir = std::filesystem::path(test_root()) / uniq("diskmeta");
     s2::output_writer w(s2::output_config{dir.string()});
 
-    auto r = w.write(42, "content text", R"({"author":"test","pages":5})");
+    auto r = w.write(42, "content text");
     ASSERT_TRUE(r.ok());
 
-    const auto meta_path = dir / "42.meta.json";
-    ASSERT_TRUE(std::filesystem::exists(meta_path));
-    std::ifstream in(meta_path);
-    std::string meta((std::istreambuf_iterator<char>(in)), {});
-    EXPECT_NE(meta.find("author"), std::string::npos);
-    EXPECT_NE(meta.find("5"), std::string::npos);
-    std::filesystem::remove_all(dir);
-}
-
-TEST(OutputWriter, DiskModeEmptyMetadataWritesEmptyFile) {
-    auto dir = std::filesystem::path(test_root()) / uniq("disknometa");
-    s2::output_writer w(s2::output_config{dir.string()});
-
-    auto r = w.write(43, "hello", "");
-    ASSERT_TRUE(r.ok());
-
-    const auto meta_path = dir / "43.meta.json";
-    ASSERT_TRUE(std::filesystem::exists(meta_path));
-    EXPECT_EQ(std::filesystem::file_size(meta_path), 0u);
+    EXPECT_FALSE(std::filesystem::exists(dir / "42.meta.json"));
+    std::size_t files = 0;
+    for (const auto& e : std::filesystem::directory_iterator(dir)) { (void)e; ++files; }
+    EXPECT_EQ(files, 1u);
     std::filesystem::remove_all(dir);
 }
 
@@ -2303,7 +2432,8 @@ TEST(ShmReader, ResyncSetsReadPosToWritePos) {
     shm_guard sg(st_name);
     s2::status_writer status(st_name, sizeof(s2::ring_header) + 64 * sizeof(s2::completion_status));
     s2::request_queue q(64);
-    s2::shm_reader reader(arena.shm(), q, status, 0);
+    s2::payload_reclaimer reclaimer(arena.hdr(), arena.hdr().capacity);
+    s2::shm_reader reader(arena.shm(), q, status, reclaimer, 0);
     reader.start();
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     reader.stop();
@@ -2324,7 +2454,8 @@ TEST(ShmReader, OverrunAdvancesReadPosToOldestValid) {
     shm_guard sg(st_name);
     s2::status_writer status(st_name, sizeof(s2::ring_header) + 64 * sizeof(s2::completion_status));
     s2::request_queue q(64);
-    s2::shm_reader reader(arena.shm(), q, status, 0);
+    s2::payload_reclaimer reclaimer(arena.hdr(), arena.hdr().capacity);
+    s2::shm_reader reader(arena.shm(), q, status, reclaimer, 0);
     reader.start();
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     reader.stop();
@@ -2428,18 +2559,6 @@ TEST(Xberg, FilenameLongerThan1024Accepted) {
         "text/plain", std::string(2000, 'f'));
     // Should succeed — the filename is just a hint.
     EXPECT_EQ(r.status, s2::te_status::passed);
-}
-
-TEST(Xberg, ExtractResultHasMetadata) {
-    s2::xberg_session s(kTestXbergJson);
-    const std::string text = "document with metadata\n";
-    auto r = s.extract(
-        {reinterpret_cast<const uint8_t*>(text.data()), text.size()},
-        "text/plain", "doc.txt");
-    ASSERT_TRUE(r.ok());
-    // Metadata may or may not be populated depending on xberg's response,
-    // but the field should be accessible without crash.
-    (void)r.metadata;
 }
 
 TEST(Xberg, DestructorWithZeroHandle) {
@@ -2562,7 +2681,8 @@ TEST(Pipeline, ShutdownWhileQueueFullPostsShutdownStatus) {
     // Queue capacity of 4 — very small, so the reader blocks quickly.
     s2::request_queue q(4);
     // No workers — queue fills and stays full.
-    s2::shm_reader reader(arena.shm(), q, status, 0);
+    s2::payload_reclaimer reclaimer(arena.hdr(), arena.hdr().capacity);
+    s2::shm_reader reader(arena.shm(), q, status, reclaimer, 0);
 
     // Publish many descriptors (with valid data_size > 0).
     for (int i = 0; i < kN; ++i)
@@ -2584,14 +2704,11 @@ TEST(Pipeline, ShutdownWhileQueueFullPostsShutdownStatus) {
     std::filesystem::remove_all(out_dir);
 }
 
-TEST(OutputWriter, DiskModeMetadataFailDoesNotLeavePartFile) {
-    // Gap 15: simulate metadata write failure.
-    // We can't easily make only the second fopen fail, but we can verify
-    // that on success no .part files remain.
+TEST(OutputWriter, DiskModeWriteDoesNotLeavePartFile) {
     auto dir = std::filesystem::path(test_root()) / uniq("disknopart");
     s2::output_writer w(s2::output_config{dir.string()});
 
-    auto r = w.write(99, "content", R"({"key":"val"})");
+    auto r = w.write(99, "content");
     ASSERT_TRUE(r.ok());
 
     // Verify no .part files survive.
@@ -2607,15 +2724,12 @@ TEST(OutputWriter, DiskModeMultipleRequestsProduceDistinctFiles) {
     s2::output_writer w(s2::output_config{dir.string()});
 
     for (uint64_t i = 1; i <= 10; ++i) {
-        auto r = w.write(i, "content " + std::to_string(i),
-                         R"({"id":)" + std::to_string(i) + "}");
+        auto r = w.write(i, "content " + std::to_string(i));
         ASSERT_TRUE(r.ok()) << "request " << i;
     }
 
-    for (uint64_t i = 1; i <= 10; ++i) {
+    for (uint64_t i = 1; i <= 10; ++i)
         EXPECT_TRUE(std::filesystem::exists(dir / (std::to_string(i) + ".txt")));
-        EXPECT_TRUE(std::filesystem::exists(dir / (std::to_string(i) + ".meta.json")));
-    }
     std::filesystem::remove_all(dir);
 }
 
@@ -2639,7 +2753,8 @@ TEST(WorkerPool, BadXbergJsonDoesNotCrash) {
     s2::request_queue q(64);
 
     // Pass invalid xberg JSON — every worker's session construction will throw.
-    s2::worker_pool pool(2, q, arena.shm(), writer, status,
+    s2::payload_reclaimer reclaimer(arena.hdr(), arena.hdr().capacity);
+    s2::worker_pool pool(2, q, arena.shm(), writer, status, reclaimer,
                          R"({"invalid_field_that_xberg_rejects":true})");
     pool.start();
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -2666,16 +2781,6 @@ TEST(ParseResult, ContentKeyOnlyProducesEmptyMime) {
     EXPECT_TRUE(ok);
     EXPECT_EQ(content, "text only");
     EXPECT_TRUE(mime.empty());
-}
-
-TEST(ParseResult, MetadataOverloadConvenienceDiscardsMeta) {
-    std::string content, mime;
-    auto ok = s2::detail::parse_first_result(
-        R"([{"content":"hi","mime_type":"text/plain","metadata":{"a":1}}])",
-        content, mime);
-    EXPECT_TRUE(ok);
-    EXPECT_EQ(content, "hi");
-    // The 3-arg overload discards metadata — no crash, just coverage.
 }
 
 TEST(ParseResult, UnterminatedStringReturnsFalse) {
@@ -2949,7 +3054,8 @@ TEST(Config, DefaultTmpfsAllFalseAndEmpty) {
 
 TEST(Config, TmpfsEnabledOnlyVerifiesNotMounts) {
     auto p = write_yaml(minimal_yaml() +
-        "tmpfs:\n  enabled: true\n  auto_mount: false\n  path: /tmp\n  size: 1048576\n");
+        "tmpfs:\n  enabled: true\n  auto_mount: false\n  path: /tmp\n  size: 1048576\n" +
+        small_tmpfs_reserves());
     auto cfg = s2::server_config::load(p.string());
     EXPECT_TRUE(cfg.tmpfs.enabled);
     EXPECT_FALSE(cfg.tmpfs.auto_mount);
@@ -3007,7 +3113,8 @@ TEST(Config, TmpfsPathRejectsSingleDot) {
 
 TEST(Config, TmpfsPathAcceptsValidPath) {
     auto p = write_yaml(minimal_yaml() +
-        "tmpfs:\n  enabled: true\n  path: /promptfence-tmp\n  size: 1048576\n");
+        "tmpfs:\n  enabled: true\n  path: /promptfence-tmp\n  size: 1048576\n" +
+        small_tmpfs_reserves());
     auto cfg = s2::server_config::load(p.string());
     EXPECT_NO_THROW(cfg.validate());
     std::filesystem::remove(p);
@@ -3025,7 +3132,8 @@ TEST(Config, TmpfsXbergTempDirRejectsPathTraversal) {
 TEST(Config, TmpfsXbergTempDirAcceptsValidPath) {
     auto p = write_yaml(minimal_yaml() +
         "tmpfs:\n  enabled: true\n  path: /tmp\n  size: 1048576\n"
-        "  xberg_temp_dir: /promptfence-tmp/xberg-tmp\n");
+        "  xberg_temp_dir: /promptfence-tmp/xberg-tmp\n" +
+        small_tmpfs_reserves());
     auto cfg = s2::server_config::load(p.string());
     EXPECT_NO_THROW(cfg.validate());
     std::filesystem::remove(p);
@@ -3394,7 +3502,8 @@ TEST(Tmpfs, MountTmpfsDoesNotLeakOnRepeatedMountUnmount) {
 TEST(Config, TmpfsXbergTempDirDeepPathAccepted) {
     auto p = write_yaml(minimal_yaml() +
         "tmpfs:\n  enabled: true\n  path: /tmp\n  size: 1048576\n"
-        "  xberg_temp_dir: /a/b/c/d/e/f/g/h/i/j/k\n");
+        "  xberg_temp_dir: /a/b/c/d/e/f/g/h/i/j/k\n" +
+        small_tmpfs_reserves());
     auto cfg = s2::server_config::load(p.string());
     EXPECT_NO_THROW(cfg.validate());
     std::filesystem::remove(p);
@@ -3404,7 +3513,8 @@ TEST(Config, TmpfsWithXbergConfigBothParsed) {
     // tmpfs block + xberg block — both parsed independently.
     auto p = write_yaml(minimal_yaml() +
         "tmpfs:\n  enabled: true\n  path: /pf-ram\n  size: 1048576\n"
-        "  xberg_temp_dir: /pf-ram/xberg-tmp\n"
+        "  xberg_temp_dir: /pf-ram/xberg-tmp\n" +
+        small_tmpfs_reserves() +
         "xberg:\n  extraction_timeout_secs: 42\n  output_format: plain\n");
     auto cfg = s2::server_config::load(p.string());
     EXPECT_TRUE(cfg.tmpfs.enabled);
@@ -3417,5 +3527,353 @@ TEST(Config, TmpfsWithXbergConfigBothParsed) {
     cfg.validate();
     std::filesystem::remove(p);
 }
+
+// ==========================================================================
+// C2 — the RAM budget must hold what the config permits
+// ==========================================================================
+
+TEST(Config, TmpfsBudgetSmallerThanRegionsPlusReservesIsRejected) {
+    // These are the shipped numbers that used to pass: a 400 MB mount holding a
+    // 256 MiB input region, a 256 KB status region and xberg's temp directory,
+    // with nothing left for the output files the comment claimed to budget for.
+    auto p = write_yaml(
+        "server:\n  workers: 4\n"
+        "input:\n  shared_memory:\n    name: budget_in\n    size: 268435456\n"
+        "status:\n  shared_memory:\n    name: budget_st\n    size: 262656\n"
+        "output:\n  directory: " + test_root() + "/s2_budget_out\n"
+        "tmpfs:\n  enabled: true\n  path: /promptfence-tmp\n  size: 419430400\n"
+        "  xberg_temp_dir: /promptfence-tmp/xberg-tmp\n");
+    auto cfg = s2::server_config::load(p.string());
+    EXPECT_THROW(cfg.validate(), std::runtime_error);
+    std::filesystem::remove(p);
+}
+
+TEST(Config, TmpfsBudgetLargeEnoughForRegionsPlusReservesIsAccepted) {
+    // Same config with the mount sized to the sum plus headroom — 512 MiB
+    // against a required 448.25 MiB.
+    auto p = write_yaml(
+        "server:\n  workers: 4\n"
+        "input:\n  shared_memory:\n    name: budget_in2\n    size: 268435456\n"
+        "status:\n  shared_memory:\n    name: budget_st2\n    size: 262656\n"
+        "output:\n  directory: " + test_root() + "/s2_budget_out2\n"
+        "tmpfs:\n  enabled: true\n  path: /promptfence-tmp\n  size: 536870912\n"
+        "  xberg_temp_dir: /promptfence-tmp/xberg-tmp\n");
+    auto cfg = s2::server_config::load(p.string());
+    EXPECT_NO_THROW(cfg.validate());
+    std::filesystem::remove(p);
+}
+
+TEST(Config, TmpfsBudgetIgnoresXbergReserveWhenTempDirIsElsewhere) {
+    // With no xberg_temp_dir the temp I/O lands outside the mount, so charging
+    // the mount for it would reject a config that actually fits.
+    auto p = write_yaml(
+        "server:\n  workers: 4\n"
+        "input:\n  shared_memory:\n    name: budget_in3\n    size: 268435456\n"
+        "status:\n  shared_memory:\n    name: budget_st3\n    size: 262656\n"
+        "output:\n  directory: " + test_root() + "/s2_budget_out3\n"
+        "tmpfs:\n  enabled: true\n  path: /promptfence-tmp\n  size: 419430400\n");
+    auto cfg = s2::server_config::load(p.string());
+    EXPECT_NO_THROW(cfg.validate());
+    std::filesystem::remove(p);
+}
+
+// ==========================================================================
+// C2 — output retention
+// ==========================================================================
+
+TEST(Config, OutputRetentionFieldsParsedAndBounded) {
+    auto p = write_yaml(minimal_yaml());
+    auto cfg = s2::server_config::load(p.string());
+    std::filesystem::remove(p);
+
+    EXPECT_EQ(cfg.output.retention_secs, 300u);
+    EXPECT_EQ(cfg.output.sweep_interval_secs, 30u);
+    EXPECT_NO_THROW(cfg.validate());
+
+    // Shorter than S1's call_timeout_ms (30 s) would race a reader that has not
+    // given up yet.
+    cfg.output.retention_secs = 10;
+    EXPECT_THROW(cfg.validate(), std::runtime_error);
+
+    // A sweep slower than the window lets files outlive it by a whole interval.
+    cfg.output.retention_secs = 60;
+    cfg.output.sweep_interval_secs = 120;
+    EXPECT_THROW(cfg.validate(), std::runtime_error);
+
+    // 0 is an explicit opt-out and must not drag the interval checks in.
+    cfg.output.retention_secs = 0;
+    EXPECT_NO_THROW(cfg.validate());
+}
+
+TEST(OutputRetention, SweepDeletesAgedOutputsAndKeepsFreshOnes) {
+    auto dir = std::filesystem::path(test_root()) / uniq("retain");
+    // A one-second window is below the 60 s floor server_config::validate()
+    // enforces, which is deliberate: the floor is config policy, and the sweep
+    // itself only needs a window a test can outlive.  The interval is an hour so
+    // the background thread cannot race the sweep_once() below.
+    s2::output_writer w(s2::output_config{dir.string(), 1, 3600});
+
+    ASSERT_TRUE(w.write(1, "aged output").ok());
+    { std::ofstream keep(dir / "keepme.log"); keep << "not an output file"; }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    ASSERT_TRUE(w.write(2, "fresh output").ok());
+
+    EXPECT_EQ(w.sweep_once(), 1u);
+    EXPECT_FALSE(std::filesystem::exists(dir / "1.txt"));
+    EXPECT_TRUE(std::filesystem::exists(dir / "2.txt"));
+    // A misconfigured output.directory must not turn the sweep into a shredder.
+    EXPECT_TRUE(std::filesystem::exists(dir / "keepme.log"));
+
+    std::filesystem::remove_all(dir);
+}
+
+TEST(OutputRetention, SweepRemovesOrphanedPartFiles) {
+    // An extraction that fails leaves its .part behind; nothing else reaps it.
+    auto dir = std::filesystem::path(test_root()) / uniq("retainpart");
+    s2::output_writer w(s2::output_config{dir.string(), 1, 3600});
+
+    std::FILE* f = w.open_content(55);
+    ASSERT_NE(f, nullptr);
+    std::fwrite("abandoned", 1, 9, f);
+    std::fclose(f);
+    ASSERT_TRUE(std::filesystem::exists(dir / "55.txt.part"));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    EXPECT_EQ(w.sweep_once(), 1u);
+    EXPECT_FALSE(std::filesystem::exists(dir / "55.txt.part"));
+
+    std::filesystem::remove_all(dir);
+}
+
+TEST(OutputRetention, ZeroRetentionDisablesTheSweepEntirely) {
+    auto dir = std::filesystem::path(test_root()) / uniq("retainoff");
+    s2::output_writer w(s2::output_config{dir.string(), 0, 30});
+
+    ASSERT_TRUE(w.write(9, "kept forever").ok());
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(w.sweep_once(), 0u);
+    EXPECT_TRUE(std::filesystem::exists(dir / "9.txt"));
+
+    std::filesystem::remove_all(dir);
+}
+
+// ==========================================================================
+// I1 — streaming buffer and stdio buffer sizes
+// ==========================================================================
+
+TEST(OutputWriter, StreamingFileGetsALargeStdioBuffer) {
+    // Without setvbuf glibc sizes the stdio buffer to st_blksize — 4096 on tmpfs
+    // — and a 200 KB fwrite goes straight through to the kernel.  With a 256 KB
+    // buffer nothing has reached the file yet, which is the same property that
+    // turns 3,072 write(2) calls on a 12 MB extraction into ~48.
+    auto dir = std::filesystem::path(test_root()) / uniq("vbuf");
+    s2::output_writer w(s2::output_config{dir.string(), 0, 30});
+
+    std::FILE* f = w.open_content(7);
+    ASSERT_NE(f, nullptr);
+    const std::string chunk(200 * 1024, 'z');
+    ASSERT_EQ(std::fwrite(chunk.data(), 1, chunk.size(), f), chunk.size());
+
+    EXPECT_EQ(std::filesystem::file_size(dir / "7.txt.part"), 0u);
+
+    ASSERT_TRUE(w.commit_content(7, f, chunk.size()).ok());
+    EXPECT_EQ(std::filesystem::file_size(dir / "7.txt"), chunk.size());
+
+    std::filesystem::remove_all(dir);
+}
+
+// ==========================================================================
+// I4 — memchr bulk copy must not change a single byte
+// ==========================================================================
+
+TEST(Streaming, UnescapeRunsStraddleTheStreamingBufferBoundary) {
+    // The run between two escapes is now found with memchr and copied in one
+    // block, so a run that does not fit the buffer has to be split and a run
+    // longer than the buffer goes straight to fwrite.  Both boundaries are
+    // exercised here, with the string version as the reference implementation.
+    constexpr std::size_t kBuf = 256 * 1024;
+    for (const std::size_t n : {kBuf - 3, kBuf - 1, kBuf, kBuf + 1, 2 * kBuf + 7}) {
+        std::string input(n, 'q');
+        input += R"(\n)";
+        input += std::string(kBuf + 5, 'r');
+        input += R"(é)";
+        input += "tail";
+
+        const auto p = uniq("run_boundary");
+        std::FILE* f = std::fopen(p.c_str(), "wb");
+        ASSERT_NE(f, nullptr);
+        const auto uf = s2::detail::json_unescape_to_file(input, f);
+        std::fclose(f);
+
+        const std::string expected = s2::detail::json_unescape(input);
+        std::ifstream in(p, std::ios::binary);
+        std::string got((std::istreambuf_iterator<char>(in)), {});
+        EXPECT_FALSE(uf.partial) << "n=" << n;
+        EXPECT_EQ(uf.bytes_written, expected.size()) << "n=" << n;
+        EXPECT_EQ(got, expected) << "n=" << n;
+        std::filesystem::remove(p);
+    }
+}
+
+// ==========================================================================
+// I5 — the streaming parser never reads past the terminator
+// ==========================================================================
+
+TEST(Streaming, ParseToFileStopsAtTheTerminatorWithoutReadingPast) {
+    // The streaming parser walks the NUL-terminated buffer Xberg returns and
+    // never measures its length, so the terminator is the only bound it has.  A
+    // guard page immediately after the NUL turns a read past it into a fault
+    // instead of a silently tolerated overrun.
+#if defined(__linux__)
+    const std::size_t page = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+    void* map = ::mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(map, MAP_FAILED);
+    char* const base = static_cast<char*>(map);
+    ASSERT_EQ(::mprotect(base + page, page, PROT_NONE), 0);
+
+    // Content ending in a lone backslash right before the terminator: escapes are
+    // consumed two bytes at a time, so this is the shape that would step over the
+    // NUL and land on the guard page.
+    const std::string json = R"([{"content":"abc\)";
+    char* const j = base + page - json.size() - 1;
+    std::memcpy(j, json.data(), json.size());
+    j[json.size()] = '\0';
+
+    const auto p = uniq("guardpage");
+    std::FILE* f = std::fopen(p.c_str(), "wb");
+    ASSERT_NE(f, nullptr);
+    std::size_t content_size = 0;
+    bool partial = false;
+    EXPECT_FALSE(s2::detail::parse_first_result_to_file(j, f, content_size, partial));
+    std::fclose(f);
+    std::filesystem::remove(p);
+
+    ::munmap(map, 2 * page);
+#else
+    GTEST_SKIP() << "Linux-only test (needs a guard page)";
+#endif
+}
+
+// ==========================================================================
+// I3 — queue depth derives from the worker count
+// ==========================================================================
+
+TEST(Config, QueueCapacityDerivesFromWorkersWhenUnset) {
+    // 4096 slots against 4 workers put the last admitted request ~205 s out at
+    // 200 ms per document, long past S1's 30 s deadline.
+    auto p = write_yaml(
+        "server:\n  workers: 3\n"
+        "input:\n  shared_memory:\n    name: qcap_in\n    size: 65536\n"
+        "status:\n  shared_memory:\n    name: qcap_st\n    size: 4096\n"
+        "limits:\n  max_input_bytes: 32768\n"
+        "output:\n  directory: " + test_root() + "/s2_qcap_out\n");
+    auto cfg = s2::server_config::load(p.string());
+    EXPECT_EQ(cfg.queue.capacity, 12u);  // 4 x workers
+    EXPECT_NO_THROW(cfg.validate());
+    std::filesystem::remove(p);
+}
+
+TEST(Config, ExplicitQueueCapacityWinsOverTheDerivedDepth) {
+    auto p = write_yaml(
+        "server:\n  workers: 3\n"
+        "queue:\n  capacity: 77\n"
+        "input:\n  shared_memory:\n    name: qcap2_in\n    size: 65536\n"
+        "status:\n  shared_memory:\n    name: qcap2_st\n    size: 4096\n"
+        "output:\n  directory: " + test_root() + "/s2_qcap2_out\n");
+    auto cfg = s2::server_config::load(p.string());
+    EXPECT_EQ(cfg.queue.capacity, 77u);
+    std::filesystem::remove(p);
+}
+
+// ==========================================================================
+// M2 — path composition happens in a fixed buffer
+// ==========================================================================
+
+TEST(OutputWriter, OverlongDirectoryIsRejectedAtConstruction) {
+    // Paths are composed with snprintf into a stack buffer instead of ~20 small
+    // heap allocations per request.  That makes truncation the one failure mode
+    // the builders cannot report, so it is ruled out once here — and the message
+    // has to name that reason rather than whatever mkdir happens to say about a
+    // path this long.
+    const std::string too_long = "/" + std::string(4096, 'x');
+    try {
+        s2::output_writer w(s2::output_config{too_long});
+        FAIL() << "expected construction to be rejected";
+    } catch (const std::runtime_error& e) {
+        EXPECT_NE(std::string(e.what()).find("too long for an output path"),
+                  std::string::npos)
+            << "actual message: " << e.what();
+    }
+}
+
+// ==========================================================================
+// M3 — short-write accounting
+// ==========================================================================
+
+TEST(Streaming, ShortWriteDoesNotCountUnwrittenBytes) {
+#if defined(__linux__)
+    // Both write paths are covered: 8 KB stages in the buffer and leaves the
+    // terminal flush to write it, while 512 KB exceeds the buffer and is handed
+    // straight to fwrite.  The counter used to be incremented outside the
+    // success branch of the flush, so output_size reported bytes ENOSPC had just
+    // refused — which matters now that a tight tmpfs makes that path reachable.
+    for (const std::size_t n : {std::size_t{8192}, std::size_t{512 * 1024}}) {
+        std::FILE* f = std::fopen("/dev/full", "wb");
+        if (!f) GTEST_SKIP() << "/dev/full not available";
+        const std::string big(n, 'X');
+        auto uf = s2::detail::json_unescape_to_file(big, f);
+        std::fclose(f);
+
+        EXPECT_TRUE(uf.partial) << "n=" << n;
+        EXPECT_EQ(uf.bytes_written, 0u) << "n=" << n;
+    }
+#else
+    GTEST_SKIP() << "Linux-only test (/dev/full)";
+#endif
+}
+
+// ==========================================================================
+// M5 — the hot worker counters do not share a cache line
+// ==========================================================================
+
+TEST(WorkerPool, HotCountersSitOnSeparateCacheLines) {
+    // running_, processed_ and failed_ are RMW'd by every worker on every
+    // request.  Packed together they fitted in one line, so each increment
+    // invalidated the other two for every other worker.
+    EXPECT_EQ(alignof(s2::worker_pool), 64u);
+    EXPECT_GE(sizeof(s2::worker_pool), 3u * 64u);
+}
+
+// ==========================================================================
+// I6 — logging on the hot path
+// ==========================================================================
+
+TEST(Logging, GetReturnsARawPointerNotARefcountedHandle) {
+    // Every TE_LOG_* calls get(), including ones the level filter then drops.
+    // Returning a shared_ptr by value made that an atomic increment and decrement
+    // on one shared control block from every worker thread.
+    static_assert(std::is_pointer_v<decltype(te::log::get())>,
+                  "te::log::get() must not return a refcounted handle");
+    SUCCEED();
+}
+
+TEST(Logging, FileSinkDeploymentDoesNotAlsoWriteToStderr) {
+    // The colored stderr sink ends every message in an fflush to an unbuffered
+    // stream, so a file-logging deployment used to pay for a second sink it never
+    // asked for — and a slow stderr reader could back the async queue up behind
+    // the extraction threads.  init() is call_once, so this is the only test in
+    // the suite that may call it.
+    const auto dir = std::filesystem::path(test_root()) / uniq("logdir");
+    te::log::config cfg;
+    cfg.log_dir = dir.string();
+    te::log::init(cfg);
+
+    auto* lg = te::log::get();
+    ASSERT_NE(lg, nullptr);
+    EXPECT_EQ(lg->sinks().size(), 1u);
+}
+
 
 }  // namespace

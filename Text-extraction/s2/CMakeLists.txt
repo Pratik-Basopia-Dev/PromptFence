@@ -186,6 +186,7 @@ add_library(pfextractd_lib STATIC
     src/tmpfs.cpp
     src/request_queue.cpp
     src/status_writer.cpp
+    src/payload_reclaimer.cpp
     src/shm_reader.cpp
     src/xberg_processor.cpp
     src/output_writer.cpp

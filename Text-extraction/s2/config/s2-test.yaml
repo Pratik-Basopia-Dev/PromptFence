@@ -7,7 +7,10 @@ server:
   workers: 4                                 # fewer threads — enough for test concurrency
 
 queue:
-  capacity: 256                              # smaller than production (4096)
+  capacity: 256                              # deliberately deeper than production's 4 x workers:
+                                             # burst tests enqueue more than the workers can drain
+                                             # and need the slots to exist rather than to see
+                                             # backpressure.
 
 limits:
   max_input_bytes: 67108864                  # 64 MB — same as production
@@ -19,7 +22,10 @@ tmpfs:
   enabled: true                              # verify path is RAM-backed at startup
   auto_mount: true                           # mount RAM-backed fs if not already tmpfs
   path: /promptfence-test-tmp                # mount point — separate from production
-  size: 314572800                             # 300 MB (>= input 64 + status 0.25 + output 128 + xberg 64 + 10%)
+  size: 314572800                             # 300 MB — validate() checks this against
+                                              # input(64M) + status(256K) + output_reserve(128M)
+                                              # + xberg_temp_reserve(64M) = 256.25M, both reserves
+                                              # taken from their defaults.
   xberg_temp_dir: /promptfence-test-tmp/xberg-tmp  # redirect xberg temp I/O to tmpfs
 
 ## ---- Shared memory regions ----
@@ -35,7 +41,9 @@ status:
     size: 262656                                # 256 KB + 512B — holds 4101 slots
 
 output:
-  directory: /promptfence-test-tmp/output        # extracted .txt + .meta.json files
+  directory: /promptfence-test-tmp/output        # extracted <id>.txt files
+  retention_secs: 60                            # floor: 2x S1's call_timeout_ms (30s)
+  sweep_interval_secs: 10
 
 ## ---- Xberg extraction config ----
 xberg:

@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -11,11 +12,13 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
+	"github.com/promptfence/s0/enforce"
 	"github.com/promptfence/s0/internal/inflight"
 	"github.com/promptfence/s0/internal/logger"
 	"github.com/promptfence/s0/model"
@@ -654,5 +657,186 @@ func TestProxyPassthroughNotSubjectToLimit(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusServiceUnavailable {
 		t.Error("an uninspected passthrough consumed an in-flight slot")
+	}
+}
+
+// heapAlloc reports live heap after collecting, which is what "the body is still
+// resident" means.
+func heapAlloc() uint64 {
+	runtime.GC()
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return m.HeapAlloc
+}
+
+// TestForwardDoesNotPinBodyForTheResponseStream is I7 on this surface: the slot is
+// released when DoFunc returns, so the body must become collectible once goproxy's
+// round trip has written it — not when the response finishes streaming. A
+// bytes.Reader body fails this, because net/http keeps the in-flight request (and
+// its body) reachable until the response is consumed.
+func TestForwardDoesNotPinBodyForTheResponseStream(t *testing.T) {
+	const bodyBytes = 2 << 20
+
+	// An upstream that answers with headers plus one chunk and then holds the
+	// response open, which is what a streamed completion does for minutes.
+	responded := make(chan struct{})
+	hold := make(chan struct{})
+	up := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		close(responded)
+		<-hold
+	}))
+	defer up.Close()
+
+	caObj, err := ca.Load(t.TempDir())
+	if err != nil {
+		t.Fatalf("ca.Load: %v", err)
+	}
+	verd := &fakeVerdicter{verdict: model.Verdict{Action: model.ActionAllow}}
+	p, err := New(caObj, verd, Options{MaxBodyBytes: 16 << 20})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	p.Tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", up.Listener.Addr().String())
+	}
+	p.Tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // test-only: proxy->fake upstream
+	proxySrv := httptest.NewServer(p)
+	defer proxySrv.Close()
+	h := &harness{ca: caObj, verd: verd, proxySrv: proxySrv}
+
+	// One long content string, so the 8 MiB the proxy buffers is a single
+	// allocation that is easy to see in the heap.
+	raw := make([]byte, 0, bodyBytes)
+	raw = append(raw, `{"model":"gpt-4","messages":[{"role":"user","content":"`...)
+	for len(raw) < bodyBytes-64 {
+		raw = append(raw, 'a')
+	}
+	raw = append(raw, `"}]}`...)
+
+	req, err := http.NewRequest(http.MethodPost, openaiURL, bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	done := make(chan error, 1)
+	go func() {
+		resp, err := h.client(t).Do(req)
+		if err != nil {
+			done <- err
+			return
+		}
+		_, err = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		done <- err
+	}()
+
+	<-responded // the request body is fully written and the response is open
+	live := heapAlloc()
+
+	close(hold)
+	if err := <-done; err != nil {
+		t.Fatalf("client: %v", err)
+	}
+	// Everything this request owned is now unreachable, so the difference is what
+	// the open response was holding.
+	drained := heapAlloc()
+	runtime.KeepAlive(raw)
+	runtime.KeepAlive(req)
+
+	if held := int64(live) - int64(drained); held > bodyBytes/4 {
+		t.Fatalf("an open upstream response pinned %d bytes (body is %d): the admitted body "+
+			"outlives its in-flight slot", held, bodyBytes)
+	}
+}
+
+// TestUpstreamBodyReleasesAtEOF is the unit-level contract: the reader hands over
+// every byte exactly once and then stops referencing them, while Close alone does
+// not release (goproxy closes the body on paths where it was never written).
+func TestUpstreamBodyReleasesAtEOF(t *testing.T) {
+	payload := []byte("0123456789")
+	b := &upstreamBody{buf: payload}
+
+	if _, err := b.Read(make([]byte, 4)); err != nil {
+		t.Fatalf("partial read: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if b.buf == nil {
+		t.Fatal("Close released the buffer: a body that was never written must stay readable")
+	}
+	rest, err := io.ReadAll(b)
+	if err != nil || string(rest) != "456789" {
+		t.Fatalf("remaining read = (%q,%v), want 456789", rest, err)
+	}
+	if b.buf != nil {
+		t.Fatal("reading to EOF must drop the buffer reference")
+	}
+}
+
+// TestRedactBodyIsSizedBeforeWriting is I13: the REDACT path sizes its buffer from
+// the verdict before the first write, so enforce.RewriteBody's one-write-per-gap
+// pass never reallocates. The capacity assertion is on redactBody itself — the
+// function the surface calls — so dropping the pre-size fails here rather than
+// merely getting slower. The zero-capacity buffer this path used to hand
+// RewriteBody is kept as the control, so the assertion cannot become vacuous.
+func TestRedactBodyIsSizedBeforeWriting(t *testing.T) {
+	const spans = 4096
+	var sb strings.Builder
+	var rs []model.Redaction
+	sb.WriteString(`{"messages":[`)
+	for i := 0; i < spans; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(`{"role":"user","content":"`)
+		rs = append(rs, model.Redaction{Span: model.Span{Offset: sb.Len(), Len: 40}})
+		sb.WriteString(strings.Repeat("x", 40))
+		sb.WriteString(`"}`)
+	}
+	sb.WriteString(`]}`)
+	body := []byte(sb.String())
+
+	buf, err := redactBody(body, rs)
+	if err != nil {
+		t.Fatalf("redactBody: %v", err)
+	}
+	if want := rewriteBufSize(body, rs); buf.Cap() != want {
+		t.Fatalf("redactBody buffer cap = %d for %d written bytes, want exactly %d: "+
+			"the buffer was grown during the rewrite", buf.Cap(), buf.Len(), want)
+	}
+
+	var zero bytes.Buffer
+	if err := enforce.RewriteBody(&zero, body, rs); err != nil {
+		t.Fatalf("RewriteBody into a zero-capacity buffer: %v", err)
+	}
+	if !bytes.Equal(buf.Bytes(), zero.Bytes()) {
+		t.Fatal("pre-sizing changed the rewritten body")
+	}
+	if zero.Cap() == buf.Cap() {
+		t.Fatal("the zero-capacity control did not grow, so this test proves nothing")
+	}
+
+	sizedAllocs := testing.AllocsPerRun(5, func() {
+		if _, err := redactBody(body, rs); err != nil {
+			t.Fatalf("redactBody: %v", err)
+		}
+	})
+	growAllocs := testing.AllocsPerRun(5, func() {
+		var b bytes.Buffer
+		_ = enforce.RewriteBody(&b, body, rs)
+	})
+	if sizedAllocs >= growAllocs {
+		t.Fatalf("pre-sized rewrite made %.0f allocations, growing made %.0f",
+			sizedAllocs, growAllocs)
 	}
 }

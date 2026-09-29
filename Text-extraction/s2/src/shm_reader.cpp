@@ -25,10 +25,12 @@ constexpr auto kFullPoll = std::chrono::microseconds(200);
 shm_reader::shm_reader(shared_memory_region& input_shm,
                        request_queue& queue,
                        status_writer& status,
+                       payload_reclaimer& reclaimer,
                        uint64_t max_input_bytes)
     : shm_(input_shm),
       queue_(queue),
       status_(status),
+      reclaimer_(reclaimer),
       max_input_bytes_(max_input_bytes) {}
 
 shm_reader::~shm_reader() {
@@ -90,6 +92,9 @@ void shm_reader::run() noexcept {
         const uint64_t rp = hdr_->read_pos.load(std::memory_order_relaxed);
 
         if (rp == wp) {
+            // Nothing to admit, but a worker may have finished a slot the cursor
+            // could not be advanced past yet, so give it somewhere to land.
+            reclaimer_.sync();
             std::this_thread::sleep_for(kIdlePoll);
             continue;
         }
@@ -118,6 +123,10 @@ void shm_reader::run() noexcept {
 
         const auto advance = [&] {
             hdr_->read_pos.store(rp + 1, std::memory_order_release);
+            // The reclaim cursor cannot pass read_pos, so republish now that it
+            // has moved — otherwise a worker that already finished this slot
+            // would leave its progress unpublished until the next completion.
+            reclaimer_.sync();
         };
 
         if (desc.data_size == 0 ||
@@ -154,7 +163,12 @@ void shm_reader::run() noexcept {
             continue;
         }
 
-        work_item item{desc};
+        // Mark the payload in use before it can be dequeued: a worker may release
+        // it the instant it is visible, and releasing something never admitted
+        // would let the producer reuse bytes still being read.
+        reclaimer_.admit(rp);
+
+        work_item item{desc, rp};
         bool queued = false;
         while (running_.load(std::memory_order_acquire)) {
             if (queue_.try_enqueue(item)) { queued = true; break; }
@@ -166,7 +180,10 @@ void shm_reader::run() noexcept {
         if (!queued) {
             // Shutdown while waiting for space: tell S1 rather than leaving the
             // request unanswered, and leave read_pos alone so a restarted S2
-            // picks it up again.
+            // picks it up again. Release what we admitted — no worker will take
+            // it now, and a stuck cursor would outlive this process only to
+            // confuse a producer that is still running.
+            reclaimer_.release(rp);
             reject(desc.request_id, te_status::shutdown);
             break;
         }

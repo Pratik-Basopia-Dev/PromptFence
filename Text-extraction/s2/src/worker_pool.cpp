@@ -29,12 +29,14 @@ worker_pool::worker_pool(uint32_t num_workers,
                          const shared_memory_region& input_shm,
                          output_writer& writer,
                          status_writer& status,
+                         payload_reclaimer& reclaimer,
                          std::string xberg_json)
     : num_workers_(num_workers),
       queue_(queue),
       shm_(input_shm),
       writer_(writer),
       status_(status),
+      reclaimer_(reclaimer),
       xberg_json_(std::move(xberg_json)) {}
 
 worker_pool::~worker_pool() {
@@ -75,13 +77,19 @@ void worker_pool::worker_loop(uint32_t worker_id) noexcept {
     for (;;) {
         if (queue_.wait_dequeue(item, kDequeueTimeoutUs)) {
             handle(item.desc, *session);
+            // The payload is read in place, so it stays live for the whole
+            // extraction — this is the point where the producer may reuse those
+            // bytes, and handle() is noexcept so it is reached on every path.
+            reclaimer_.release(item.index);
             continue;
         }
         // Timed out with nothing to do. Exit only once the producer has stopped
         // and the queue is drained, so a shutdown never discards accepted work.
         if (!running_.load(std::memory_order_acquire)) {
-            while (queue_.try_dequeue(item))
+            while (queue_.try_dequeue(item)) {
                 handle(item.desc, *session);
+                reclaimer_.release(item.index);
+            }
             break;
         }
     }
@@ -143,10 +151,9 @@ void worker_pool::handle(const request_descriptor& desc, xberg_session& session)
                                 desc.request_id, static_cast<uint32_t>(result.status),
                                 result.error_code, desc.data_size);
                 } else {
-                    // Step 3: Commit the content file (.part → final) + write metadata.
+                    // Step 3: Commit the content file (.part → final).
                     const auto wr = writer_.commit_content(
-                        desc.request_id, content_file,
-                        result.content_size, result.metadata);
+                        desc.request_id, content_file, result.content_size);
                     st.status      = wr.status;
                     st.output_size = wr.size;
                     if (result.partial) {

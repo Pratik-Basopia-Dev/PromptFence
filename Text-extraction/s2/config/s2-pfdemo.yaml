@@ -1,0 +1,144 @@
+## S2 pfextractd — PRODUCTION configuration, paths bound to the S0/S1 demo host
+##
+## Every SETTING here is identical to s2.yaml. Only paths differ, because they
+## must match Interception/promptfence.yaml's transport.shared_memory block:
+##
+##   input.shared_memory.name  == transport.shared_memory.data_path
+##   input.shared_memory.size  == transport.shared_memory.data_size
+##   status.shared_memory.name == transport.shared_memory.status_path
+##   output.directory          == transport.shared_memory.output_path
+##
+## Change one side and the two processes stop meeting — S0 writes into a region
+## S2 is not reading.
+##
+## Run order does not matter: S0 and S2 both open_or_create the input region.
+
+server:
+  workers: 4                                   # parallel extraction threads
+
+queue:
+  capacity: 16                                 # 4 x workers — internal buffer before backpressure
+                                               # Depth past what keeps the workers busy is pure
+                                               # queueing delay: at ~200ms/PDF the old 4096 put the
+                                               # last admitted request 205s out, while S1 gives up
+                                               # after call_timeout_ms (30s). Everything above this
+                                               # stays as an undrained descriptor in the input ring,
+                                               # which is where S0 can see the backpressure.
+                                               # Omit this key entirely to get 4 x server.workers.
+
+limits:
+  max_input_bytes: 67108864                    # 64 MB — reject files larger than this
+
+## ---- RAM-backed storage (tmpfs) ----
+## One block controls all RAM-backed I/O for both S2's shared memory regions
+## and xberg's internal temp files (OCR scratch images, disk spill > 50 MB).
+##
+## Platform mechanisms (all zero third-party deps):
+##   Linux:   mount(2) tmpfs                  — needs CAP_SYS_ADMIN
+##   macOS:   hdiutil RAM disk + HFS+ format  — no root needed
+##   Windows: page-file-backed VHD            — no admin needed
+##
+## Two consequences of pointing this at /tmp/pf-demo, both benign:
+##   1. auto_mount needs root on Linux. Without it S2 logs a WARN and continues
+##      — and on a typical Linux host /tmp is already tmpfs, so the regions are
+##      RAM-backed regardless.
+##   2. mount_tmpfs refuses a non-empty directory (it never deletes data). If S0
+##      or a previous run already created files under /tmp/pf-demo, the mount is
+##      skipped with a WARN. Same outcome: still on tmpfs via /tmp.
+tmpfs:
+  enabled: true                                # verify path is RAM-backed at startup (warn if not)
+  auto_mount: true                             # mount RAM-backed filesystem if not already tmpfs
+  path: /tmp/pf-demo                           # mount point — all shm files go under here
+  ## The old 400 MB here did not add up: it named output_files in the arithmetic
+  ## and then budgeted nothing for them, leaving ~78 MB for a directory that is
+  ## allowed to hold 100 MB (xberg max_content_size) per request with 4 workers
+  ## running. Overflowing it made every fwrite fail, which set stop_te and
+  ## reported every later document truncated. config.cpp:validate() now rejects a
+  ## budget smaller than the sum below at startup, so the numbers have to be real.
+  ##
+  ##   input              268435456   (256 MiB, fully resident — the ring's data
+  ##                                   area is written across its whole length)
+  ##   status                 262656   (256 KiB + 512 B)
+  ##   output_reserve     134217728   (128 MiB steady state, held by the sweep)
+  ##   xberg_temp_reserve  67108864   ( 64 MiB OCR scratch + disk spill)
+  ##   ------------------------------
+  ##   required           470024704   (448.25 MiB)
+  ##   size               536870912   (512 MiB — 14% headroom for a single
+  ##                                   request that overshoots output_reserve)
+  size: 536870912                              # 512 MB
+  output_reserve: 134217728                    # 128 MB for committed <id>.txt files
+  xberg_temp_reserve: 67108864                 # 64 MB for xberg's temp directory
+  xberg_temp_dir: /tmp/pf-demo/xberg-tmp       # redirect xberg's TMPDIR/TEMP to tmpfs
+                                               # covers: OCR scratch, disk spill for docs > 50 MB
+                                               # empty = use system default (/tmp or %TEMP%)
+
+## ---- Shared memory regions ----
+## All region files live under tmpfs.path when tmpfs is enabled.
+
+input:
+  shared_memory:
+    name: /tmp/pf-demo/pf-data                 # mmap'd file — S0 writes, S2 reads
+    size: 268435456                            # 256 MB — MUST equal promptfence.yaml data_size
+
+status:
+  shared_memory:
+    name: /tmp/pf-demo/pf-status               # mmap'd file — S2 writes pass/fail, S1 reads
+    size: 262656                               # 256 KB + 512B — holds 4101 slots. The invariant is
+                                               # >= queue.capacity + workers = 20, so this is now
+                                               # deep enough to absorb a long S1 stall as well.
+
+## ---- Output directory ----
+## Extracted text files land here: <request_id>.txt. There is no second file —
+## the .meta.json output had no reader and is gone.
+## On tmpfs this is RAM-speed — no shm output mode needed.
+## Content is streamed directly from xberg's JSON buffer to the file
+## (zero intermediate std::string copy).
+##
+## S1 reads <request_id>.txt from this directory after seeing the request's
+## completion on the status ring, so it must equal promptfence.yaml output_path.
+##
+## Neither S2 nor S1 unlinks the file after the read, so S2 bounds the directory
+## itself with a background sweep. retention_secs must stay well above S1's
+## call_timeout_ms (30000) or the sweep could delete an output a live request is
+## still entitled to read.
+output:
+  directory: /tmp/pf-demo/output               # on tmpfs = RAM-speed writes
+  retention_secs: 300                          # 10x S1's 30s deadline; 0 disables the sweep
+  sweep_interval_secs: 30                      # how often the sweep walks the directory
+
+## ---- Xberg extraction config ----
+## Passed verbatim as JSON to xberg_extraction_config_from_json.
+## Xberg rejects unknown fields — a typo here fails at startup.
+xberg:
+  use_cache: false                             # MUST be false — never persist decrypted text to disk
+  extraction_timeout_secs: 30                  # max seconds per file
+  disable_ocr: false                           # OCR available when needed
+  ocr_strategy:
+    mode: auto                                 # xberg decides per-page
+  security_limits:
+    max_archive_size: 524288000                # 500 MB
+    max_compression_ratio: 1000                # DOCX archives routinely exceed 396:1
+    max_files_in_archive: 10000
+    max_nesting_depth: 16
+    max_content_size: 104857600                # 100 MB
+  pdf_options:
+    extract_tables: false                      # DLP needs text only, not table structure
+                                               # Text from tables is still in content — only
+                                               # structural metadata (cells/rows/columns) is skipped.
+                                               # Saves ~50% extraction time on PDFs.
+  ## NOTE: disk_processing_threshold_bytes (default 50 MB) is in xberg's
+  ## HeuristicsConfig, not ExtractionConfig — cannot be set here.
+  ## On tmpfs this doesn't matter: both paths (heap vs temp file) are RAM-speed.
+  concurrency:
+    max_threads: 2                             # threads inside one extraction (× workers)
+  output_format: plain                         # UTF-8 text
+  result_format: unified                       # one result per input
+
+## Logging goes under the demo root rather than /var/log/pfextractd so S2 starts
+## without root; the file sink fails hard if the directory is not writable.
+logging:
+  level: info                                  # trace|debug|info|warn|error|critical
+  directory: /tmp/pf-demo/logs                 # empty = stderr only
+  filename: pfextractd.log
+  max_file_size: 10485760                      # 10 MB per file
+  max_backup_files: 5                          # rotated files to keep
