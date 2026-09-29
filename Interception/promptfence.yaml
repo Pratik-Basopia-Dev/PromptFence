@@ -40,16 +40,16 @@ gateway:
 transport:
   mode: shared_memory
   shared_memory:
-    control_socket: "unix:///tmp/pf-demo/s1-control.sock"
-    data_path: "/tmp/pf-demo/pf-data"
+    control_socket: "unix:///promptfence-tmp/s1-control.sock"
+    data_path: "/promptfence-tmp/pf_input.shm"
     data_size: 268435456              # 256 MiB
-    status_path: "/tmp/pf-demo/pf-status"
+    status_path: "/promptfence-tmp/pf_status.shm"
 
     # Where S2 writes extracted text (<request_id>.txt). Must match S2's
     # output.directory. Setting this is what puts extraction in the loop:
     # S1 waits for S2's completion, then evaluates the extracted text.
     # Leave empty only to exercise S0<->S1 transport without S2.
-    output_path: "/tmp/pf-demo/output"
+    output_path: "/promptfence-tmp/output"
 
     # How many captures may be evaluated in parallel. This is the size of S0's
     # control-connection pool, and each connection carries one request at a time,

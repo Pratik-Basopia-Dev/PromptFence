@@ -64,12 +64,28 @@ void output_writer::build_path(char* buf, uint64_t id, const char* suffix) const
 
 // -- Atomic file write: .part → fwrite → fclose → rename ---------------------
 
+/// Open @p path for binary writing.
+///
+/// MSVC deprecates std::fopen and the build is /W4 /WX, so on Windows the
+/// sanctioned spelling is fopen_s.  Wrapped here rather than defining
+/// _CRT_SECURE_NO_WARNINGS, which would switch the same class of warning off for
+/// every other call in the translation unit.
+static std::FILE* open_for_write(const char* path) noexcept {
+#ifdef _MSC_VER
+    std::FILE* f = nullptr;
+    if (::fopen_s(&f, path, "wb") != 0) return nullptr;
+    return f;
+#else
+    return std::fopen(path, "wb");
+#endif
+}
+
 /// fclose() flushes, and reports a failed flush in its own return value, so the
 /// fflush that used to sit here distinguished nothing and has been removed.
 static bool write_file_atomic(const char* final_path,
                               const char* part_path,
                               std::string_view data) {
-    std::FILE* f = std::fopen(part_path, "wb");
+    std::FILE* f = open_for_write(part_path);
     if (!f) return false;
 
     bool ok = true;
@@ -139,7 +155,7 @@ std::FILE* output_writer::open_content(uint64_t request_id) {
     char part_path[kPathMax];
     build_path(part_path, request_id, ".txt.part");
 
-    std::FILE* f = std::fopen(part_path, "wb");
+    std::FILE* f = open_for_write(part_path);
     if (!f) return nullptr;
 
     // A setvbuf buffer has to outlive the FILE*, so a local array would dangle,

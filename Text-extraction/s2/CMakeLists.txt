@@ -223,6 +223,13 @@ if(S2_BUILD_TESTS)
 
     add_executable(s2_tests tests/test_s2.cpp)
     target_link_libraries(s2_tests PRIVATE pfextractd_lib gtest_main)
+    # The tests drive the C stdio API directly — fixed-size buffers, /dev/full,
+    # guard pages — and MSVC deprecates fopen et al under /W4 /WX. Scoped to the
+    # test target only: production code has no raw fopen (see open_for_write in
+    # output_writer.cpp), so the strict setting still covers what ships.
+    if(MSVC)
+        target_compile_definitions(s2_tests PRIVATE _CRT_SECURE_NO_WARNINGS)
+    endif()
     add_test(NAME s2_tests COMMAND s2_tests)
 
     # xberg.h is C-only (cbindgen emits an enum and a typedef of the same name,

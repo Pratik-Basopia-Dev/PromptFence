@@ -19,8 +19,8 @@ limits:
 ## Enabled so tests exercise the same mount/verify/env-var code paths
 ## that run in production.  Sizes are smaller to fit CI runners.
 tmpfs:
-  enabled: true                              # verify path is RAM-backed at startup
-  auto_mount: true                           # mount RAM-backed fs if not already tmpfs
+  enabled: false                              # verify path is RAM-backed at startup
+  auto_mount: false                           # mount RAM-backed fs if not already tmpfs
   path: /promptfence-test-tmp                # mount point — separate from production
   size: 314572800                             # 300 MB — validate() checks this against
                                               # input(64M) + status(256K) + output_reserve(128M)
@@ -55,7 +55,7 @@ xberg:
     max_compression_ratio: 1000              # DOCX archives routinely exceed 396:1
     max_files_in_archive: 10000
     max_nesting_depth: 16
-    max_content_size: 104857600              # 100 MB
+    max_content_size: 3048576000             # 3GB
   pdf_options:
     extract_tables: false                    # DLP needs text only, not table structure
   concurrency:

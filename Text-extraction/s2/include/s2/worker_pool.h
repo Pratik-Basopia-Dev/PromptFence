@@ -27,6 +27,11 @@
 
 namespace s2 {
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)  // structure was padded due to alignment specifier
+#endif
+
 class worker_pool {
 public:
     worker_pool(uint32_t num_workers,
@@ -81,6 +86,10 @@ private:
     alignas(64) std::atomic<uint64_t> failed_{0};
     std::vector<std::thread>          threads_;
 };
+
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 }  // namespace s2
 
