@@ -58,7 +58,12 @@ public:
         // Unmount if any test triggered ensure_tmpfs.
 #if !defined(_WIN32)
         if (std::system("umount -l /promptfence-tmp 2>/dev/null") != 0) { /* best-effort */ }
-        std::filesystem::remove_all("/promptfence-tmp");
+        // error_code, not the throwing overload. A throw from the global teardown
+        // aborts the run and suppresses the entire result summary, so a cleanup
+        // that cannot delete a directory it did not create loses every test result
+        // with it. The line below already treats cleanup as best-effort.
+        std::error_code tmpfs_ec;
+        std::filesystem::remove_all("/promptfence-tmp", tmpfs_ec);
 #endif
         // Remove everything under our test root.
         std::error_code ec;
@@ -68,6 +73,27 @@ public:
 
 static auto* g_env [[maybe_unused]] =
     ::testing::AddGlobalTestEnvironment(new S2TestEnvironment);
+
+/// Detaches any RAM-backed mount a test left behind, after every test.
+///
+/// mount_tmpfs tracks exactly one mount, so a test that mounts without unmounting
+/// orphans that device — hdiutil keeps it attached and nothing remembers its name.
+/// The suite mounts 47 times against 24 unmounts, which is why the macOS run
+/// climbed through /dev/disk8, /dev/disk9 and then failed assertions in tests that
+/// had nothing wrong with them.  Reaping centrally fixes all the unpaired sites at
+/// once and cannot drift the way 23 hand-written unmount calls would.
+///
+/// An empty path means "whatever this process mounted", so this is a no-op on the
+/// tests that already clean up after themselves.
+class TmpfsMountReaper : public ::testing::EmptyTestEventListener {
+public:
+    void OnTestEnd(const ::testing::TestInfo&) override { s2::unmount_tmpfs(""); }
+};
+
+static auto* g_reaper [[maybe_unused]] = [] {
+    ::testing::UnitTest::GetInstance()->listeners().Append(new TmpfsMountReaper);
+    return static_cast<void*>(nullptr);
+}();
 
 namespace {
 

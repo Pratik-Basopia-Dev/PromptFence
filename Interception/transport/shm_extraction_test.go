@@ -12,19 +12,25 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/promptfence/s0/config"
 	"github.com/promptfence/s0/model"
 	"github.com/promptfence/s0/pfstatus"
 )
 
-// fakeS2 stands in for pfextractd on the S2 -> S1 edge: it owns the status
-// ring and the output directory, and posts completions on demand. It writes
-// the same 64-byte layout as s2::completion_status.
+// fakeS2 stands in for pfextractd on the S2 -> S1 edge: it owns the status ring
+// and the output directory, and posts completions on demand. It writes the same
+// 64-byte layout as s2::completion_status.
+//
+// It publishes *through its own mapping of the ring*, which is what the real S2
+// does. The earlier version reopened the file and used WriteAt while S1 held it
+// mmap'd; that works on Linux only because the page cache is unified, and Windows
+// gives no coherence guarantee for mixing file I/O with mapped I/O on one file.
 type fakeS2 struct {
 	statusPath string
 	outputDir  string
-	buf        []byte
+	buf        []byte // the mapping, shared with S1's reader
 	slots      uint64
 }
 
@@ -32,6 +38,7 @@ const (
 	fs2HeaderSize     = 192
 	fs2CompletionSize = 64
 	fs2Slots          = 64
+	fs2RegionSize     = fs2HeaderSize + fs2Slots*fs2CompletionSize
 )
 
 func newFakeS2(t *testing.T, dir string) *fakeS2 {
@@ -39,23 +46,36 @@ func newFakeS2(t *testing.T, dir string) *fakeS2 {
 	f := &fakeS2{
 		statusPath: filepath.Join(dir, "pf-status"),
 		outputDir:  filepath.Join(dir, "output"),
-		buf:        make([]byte, fs2HeaderSize+fs2Slots*fs2CompletionSize),
 		slots:      fs2Slots,
 	}
 	if err := os.MkdirAll(f.outputDir, 0o700); err != nil {
 		t.Fatalf("fakeS2: mkdir output: %v", err)
 	}
-	// Header: write_pos@0, read_pos@64, capacity@128.
-	binary.LittleEndian.PutUint64(f.buf[128:], f.slots)
-	f.flush(t)
+	f.create(t)
 	return f
 }
 
-func (f *fakeS2) flush(t *testing.T) {
+// create sizes the ring file and maps it. Sizing happens before the mapping and
+// never again: Windows refuses to resize a file with an active mapped section.
+func (f *fakeS2) create(t *testing.T) {
 	t.Helper()
-	if err := os.WriteFile(f.statusPath, f.buf, 0o600); err != nil {
-		t.Fatalf("fakeS2: write status: %v", err)
+	fh, err := os.OpenFile(f.statusPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatalf("fakeS2: create status: %v", err)
 	}
+	defer fh.Close()
+	if err := fh.Truncate(fs2RegionSize); err != nil {
+		t.Fatalf("fakeS2: size status: %v", err)
+	}
+	buf, unmap, err := mmapTestFile(fh, fs2RegionSize)
+	if err != nil {
+		t.Fatalf("fakeS2: map status: %v", err)
+	}
+	t.Cleanup(func() { _ = unmap() })
+	f.buf = buf
+
+	// Header: write_pos@0, read_pos@64, capacity@128.
+	binary.LittleEndian.PutUint64(f.buf[128:], f.slots)
 }
 
 // extract writes the output file and posts a passed completion, mimicking S2
@@ -69,12 +89,14 @@ func (f *fakeS2) extract(t *testing.T, requestID uint64, text string) {
 	f.post(t, requestID, pfstatus.StatusPassed, uint64(len(text)), 0)
 }
 
-// post appends one completion record and publishes it by bumping write_pos.
-// S1 mmaps this file, so the record must be on disk before write_pos moves —
-// same ordering S2's release-store gives.
+// post writes one completion record and publishes it by bumping write_pos.
+//
+// The record is stored before write_pos advances, and write_pos advances with an
+// atomic store — the same release-publish ordering S2 uses, so a reader can never
+// see an index that advertises a slot it has not finished writing.
 func (f *fakeS2) post(t *testing.T, requestID uint64, status uint32, outputSize uint64, flags uint32) {
 	t.Helper()
-	wp := binary.LittleEndian.Uint64(f.buf[0:])
+	wp := atomic.LoadUint64((*uint64)(unsafe.Pointer(&f.buf[0])))
 	off := fs2HeaderSize + (wp%f.slots)*fs2CompletionSize
 	le := binary.LittleEndian
 	le.PutUint64(f.buf[off+0:], requestID)
@@ -82,23 +104,7 @@ func (f *fakeS2) post(t *testing.T, requestID uint64, status uint32, outputSize 
 	le.PutUint32(f.buf[off+12:], 0) // error_code
 	le.PutUint64(f.buf[off+16:], outputSize)
 	le.PutUint32(f.buf[off+24:], flags)
-	le.PutUint64(f.buf[0:], wp+1)
-
-	// S1 holds this file mmap'd MAP_SHARED, so rewriting the path would not be
-	// seen. Write through the same inode instead.
-	fh, err := os.OpenFile(f.statusPath, os.O_RDWR, 0o600)
-	if err != nil {
-		t.Fatalf("fakeS2: reopen status: %v", err)
-	}
-	defer fh.Close()
-	if _, err := fh.WriteAt(f.buf[off:off+fs2CompletionSize], int64(off)); err != nil {
-		t.Fatalf("fakeS2: write record: %v", err)
-	}
-	var hdr [8]byte
-	binary.LittleEndian.PutUint64(hdr[:], wp+1)
-	if _, err := fh.WriteAt(hdr[:], 0); err != nil {
-		t.Fatalf("fakeS2: publish write_pos: %v", err)
-	}
+	atomic.StoreUint64((*uint64)(unsafe.Pointer(&f.buf[0])), wp+1)
 }
 
 func itoa(v uint64) string {
@@ -609,11 +615,9 @@ func TestStatusHubMissingStatusFile(t *testing.T) {
 	f2 := &fakeS2{
 		statusPath: statusPath,
 		outputDir:  outputDir,
-		buf:        make([]byte, fs2HeaderSize+fs2Slots*fs2CompletionSize),
 		slots:      fs2Slots,
 	}
-	binary.LittleEndian.PutUint64(f2.buf[128:], f2.slots)
-	f2.flush(t)
+	f2.create(t)
 	f2.extract(t, 1, "late but present")
 
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
