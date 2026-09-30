@@ -3,10 +3,10 @@ name: Interception Build & Test
 on:
   push:
     branches: [develop, main]
-    paths: ['Interception/**']
+    paths: ['Interception/**', '.github/workflows/interception-build.yml']
   pull_request:
     branches: [develop, main]
-    paths: ['Interception/**']
+    paths: ['Interception/**', '.github/workflows/interception-build.yml']
 
 env:
   GO_VERSION: "1.26.0"
