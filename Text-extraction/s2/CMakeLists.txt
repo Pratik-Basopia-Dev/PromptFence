@@ -20,7 +20,7 @@ endif()
 
 # ---- Warnings ----
 if(MSVC)
-    add_compile_options(/W4 /WX /permissive- /utf-8)
+    add_compile_options(/W4 /WX /permissive- /utf-8 /Zc:preprocessor)
 else()
     add_compile_options(-Wall -Wextra -Wpedantic -Werror)
 endif()
