@@ -93,70 +93,64 @@ jobs:
             Text-extraction/libte-extract/build/libte-extract.a
 
   # ===========================================================================
-  # macOS ARM64 (Apple Silicon)
+  # macOS ARM64 — disabled until self-hosted macOS runner is available
   # ===========================================================================
-  macos-arm64:
-    runs-on: macos-14
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Clone 3p
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ env.TOOLING_REPO }}
-          ref: ${{ env.TOOLING_BRANCH }}
-          path: 3p
-          ssh-key: ${{ secrets.TOOLING_DEPLOY_KEY }}
-          lfs: true
-
-      - name: Extract xberg tarball
-        run: |
-          cd 3p/xberg
-          tar xzf xberg-ffi-macos-arm64.tar.gz
-
-      - name: Install Rust and build xberg-detect-ffi
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-      - run: |
-          cd 3p/xberg-detect-ffi
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
-          cargo build --release --target aarch64-apple-darwin
-          cargo build --release --target x86_64-apple-darwin
-          mkdir -p lib/macos-universal
-          lipo -create \
-            target/aarch64-apple-darwin/release/libxberg_detect_ffi.a \
-            target/x86_64-apple-darwin/release/libxberg_detect_ffi.a \
-            -output lib/macos-universal/libxberg_detect_ffi.a
-
-      - name: Build & test libte-detect
-        run: |
-          cd Text-extraction/libte-detect
-          cmake -S . -B build \
-                -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-macos-universal.cmake \
-                -DPF_3P_DIR=${{ github.workspace }}/3p
-          cmake --build build -j$(sysctl -n hw.ncpu)
-          ./build/te_detect_tests
-
-      - name: Build & test S2 daemon
-        run: |
-          cd Text-extraction/s2
-          cmake -S . -B build \
-                -DPF_3P_DIR=${{ github.workspace }}/3p \
-                -DTE_BUILD_TESTS=OFF -DS2_BUILD_TOOLS=OFF
-          cmake --build build -j$(sysctl -n hw.ncpu)
-          DYLD_LIBRARY_PATH=${{ github.workspace }}/3p/xberg/xberg-ffi-macos-arm64/lib \
-            ./build/s2_tests
-        env:
-          TMPDIR: ${{ runner.temp }}
-
-      - name: Upload macOS artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: te-macos-arm64
-          path: |
-            Text-extraction/s2/build/pfextractd
-            Text-extraction/libte-detect/build/libte-detect.a
+  # macos-arm64:
+  #   runs-on: macos-14
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #     - name: Clone 3p
+  #       uses: actions/checkout@v4
+  #       with:
+  #         repository: ${{ env.TOOLING_REPO }}
+  #         ref: ${{ env.TOOLING_BRANCH }}
+  #         path: 3p
+  #         ssh-key: ${{ secrets.TOOLING_DEPLOY_KEY }}
+  #         lfs: true
+  #     - name: Extract xberg tarball
+  #       run: |
+  #         cd 3p/xberg
+  #         tar xzf xberg-ffi-macos-arm64.tar.gz
+  #     - name: Install Rust and build xberg-detect-ffi
+  #       uses: dtolnay/rust-toolchain@master
+  #       with:
+  #         toolchain: ${{ env.RUST_VERSION }}
+  #     - run: |
+  #         cd 3p/xberg-detect-ffi
+  #         rustup target add aarch64-apple-darwin x86_64-apple-darwin
+  #         cargo build --release --target aarch64-apple-darwin
+  #         cargo build --release --target x86_64-apple-darwin
+  #         mkdir -p lib/macos-universal
+  #         lipo -create \
+  #           target/aarch64-apple-darwin/release/libxberg_detect_ffi.a \
+  #           target/x86_64-apple-darwin/release/libxberg_detect_ffi.a \
+  #           -output lib/macos-universal/libxberg_detect_ffi.a
+  #     - name: Build & test libte-detect
+  #       run: |
+  #         cd Text-extraction/libte-detect
+  #         cmake -S . -B build \
+  #               -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-macos-universal.cmake \
+  #               -DPF_3P_DIR=${{ github.workspace }}/3p
+  #         cmake --build build -j$(sysctl -n hw.ncpu)
+  #         ./build/te_detect_tests
+  #     - name: Build & test S2 daemon
+  #       run: |
+  #         cd Text-extraction/s2
+  #         cmake -S . -B build \
+  #               -DPF_3P_DIR=${{ github.workspace }}/3p \
+  #               -DTE_BUILD_TESTS=OFF -DS2_BUILD_TOOLS=OFF
+  #         cmake --build build -j$(sysctl -n hw.ncpu)
+  #         DYLD_LIBRARY_PATH=${{ github.workspace }}/3p/xberg/xberg-ffi-macos-arm64/lib \
+  #           ./build/s2_tests
+  #       env:
+  #         TMPDIR: ${{ runner.temp }}
+  #     - name: Upload macOS artifacts
+  #       uses: actions/upload-artifact@v4
+  #       with:
+  #         name: te-macos-arm64
+  #         path: |
+  #           Text-extraction/s2/build/pfextractd
+  #           Text-extraction/libte-detect/build/libte-detect.a
 
   # ===========================================================================
   # Windows x86_64 (MSVC)

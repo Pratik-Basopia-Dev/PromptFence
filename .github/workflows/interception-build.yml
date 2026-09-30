@@ -54,39 +54,34 @@ jobs:
           path: Interception/pfcapture
 
   # ===========================================================================
-  # macOS ARM64 (Apple Silicon)
+  # macOS ARM64 — disabled until self-hosted macOS runner is available
   # ===========================================================================
-  macos-arm64:
-    runs-on: macos-14
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache-dependency-path: Interception/go.sum
-
-      - name: Build
-        run: |
-          cd Interception
-          go build ./...
-
-      - name: Test
-        run: |
-          cd Interception
-          go test -v -race -count=1 ./...
-
-      - name: Build pfcapture binary
-        run: |
-          cd Interception
-          go build -o pfcapture ./cmd/pfcapture
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: interception-macos-arm64
-          path: Interception/pfcapture
+  # macos-arm64:
+  #   runs-on: macos-14
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #     - name: Set up Go
+  #       uses: actions/setup-go@v5
+  #       with:
+  #         go-version: ${{ env.GO_VERSION }}
+  #         cache-dependency-path: Interception/go.sum
+  #     - name: Build
+  #       run: |
+  #         cd Interception
+  #         go build ./...
+  #     - name: Test
+  #       run: |
+  #         cd Interception
+  #         go test -v -race -count=1 ./...
+  #     - name: Build pfcapture binary
+  #       run: |
+  #         cd Interception
+  #         go build -o pfcapture ./cmd/pfcapture
+  #     - name: Upload artifacts
+  #       uses: actions/upload-artifact@v4
+  #       with:
+  #         name: interception-macos-arm64
+  #         path: Interception/pfcapture
 
   # ===========================================================================
   # Windows x86_64
