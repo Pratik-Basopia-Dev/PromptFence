@@ -296,28 +296,35 @@ std::string mount_tmpfs(const std::string& path, std::size_t size) {
         return path;
     }
 
-    // Step 3: Mount at the requested path (not at /Volumes/<name>).
-    // diskutil erasevolume auto-mounts at /Volumes/<vol_name>. Unmount it first,
-    // then re-mount at the requested path.
+    // Step 3: Symlink our config path to the auto-mount point.
+    // diskutil erasevolume auto-mounts at /Volumes/<vol_name>. We do NOT
+    // unmount+remount — macOS CI ejects the RAM disk device on unmount,
+    // making remount impossible. Instead, symlink our path to /Volumes/.
     const std::string auto_mount = "/Volumes/" + vol_name;
-    const char* unmount_argv[] = {"diskutil", "unmount", auto_mount.c_str(), nullptr};
-    spawn_run(unmount_argv);
 
-    const char* mount_argv[] = {"diskutil", "mount", "-mountPoint", path.c_str(),
-                                device.c_str(), nullptr};
-    rc = spawn_run(mount_argv);
-    if (rc != 0) {
-        TE_LOG_WARN("tmpfs: diskutil mount -mountPoint {} failed. "
-                    "Continuing on regular disk.", path);
-        const char* detach_argv[] = {"hdiutil", "detach", device.c_str(), nullptr};
-        spawn_run(detach_argv);
-        return path;
+    if (path != auto_mount) {
+        std::filesystem::create_directories(
+            std::filesystem::path(path).parent_path(), ec);
+        // Remove existing empty dir/file to create the symlink.
+        if (std::filesystem::exists(path, ec))
+            std::filesystem::remove(path, ec);
+        std::filesystem::create_directory_symlink(auto_mount, path, ec);
+        if (ec) {
+            TE_LOG_WARN("tmpfs: could not symlink {} -> {}: {}. "
+                        "Using {} directly.", path, auto_mount, ec.message(), auto_mount);
+            g_mounted_device = device;
+            g_mounted_path = auto_mount;
+            write_marker(auto_mount);
+            TE_LOG_INFO("tmpfs: macOS RAM disk {} at '{}' size={}", device, auto_mount, size);
+            return auto_mount;
+        }
     }
 
     g_mounted_device = device;
     g_mounted_path = path;
     write_marker(path);
-    TE_LOG_INFO("tmpfs: macOS RAM disk {} mounted at '{}' size={}", device, path, size);
+    TE_LOG_INFO("tmpfs: macOS RAM disk {} mounted, {} -> {}, size={}",
+                device, path, auto_mount, size);
     return path;
 }
 
