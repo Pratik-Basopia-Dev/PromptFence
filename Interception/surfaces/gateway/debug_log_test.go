@@ -18,7 +18,13 @@ import (
 func runAtLevel(t *testing.T, level, body string) string {
 	t.Helper()
 	up, _ := upstreamSpy(t)
-	path := filepath.Join(t.TempDir(), "pf.log")
+	// Use os.MkdirTemp instead of t.TempDir() — on Windows the logger holds
+	// the file handle open and t.TempDir's RemoveAll hits a sharing violation.
+	dir, err := os.MkdirTemp("", "pf-gwlog-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "pf.log")
 	log, err := logger.Init(logger.Config{Level: level, FilePath: path})
 	if err != nil {
 		t.Fatal(err)
@@ -39,6 +45,7 @@ func runAtLevel(t *testing.T, level, body string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	_ = os.RemoveAll(dir)
 	return string(b)
 }
 

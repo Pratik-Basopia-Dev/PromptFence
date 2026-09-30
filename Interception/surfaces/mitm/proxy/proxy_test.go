@@ -442,14 +442,20 @@ func TestConcurrentMixedRequests(t *testing.T) {
 
 func TestLoggerNeverLeaksSecret(t *testing.T) {
 	const secret = "SUPERSECRETTOKEN"
-	logPath := t.TempDir() + "/proxy.log"
+	// Use os.MkdirTemp instead of t.TempDir() so we control cleanup order.
+	// On Windows, t.TempDir() runs RemoveAll after the test, but the logger
+	// still holds the file handle open — causing a sharing violation.
+	dir, err := os.MkdirTemp("", "pf-logtest-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	logPath := dir + "/proxy.log"
 	cfg := logger.DefaultConfig()
 	cfg.FilePath = logPath
 	log, err := logger.Init(cfg)
 	if err != nil {
 		t.Fatalf("logger.Init: %v", err)
 	}
-	defer log.Sync()
 
 	body := openaiBody("my " + secret + " leaked?")
 	off := strings.Index(body, secret)
@@ -475,6 +481,8 @@ func TestLoggerNeverLeaksSecret(t *testing.T) {
 	if strings.Contains(string(data), "leaked?") {
 		t.Fatalf("log leaked raw body content")
 	}
+	// Best-effort cleanup; on Windows the logger may still hold the handle.
+	_ = os.RemoveAll(dir)
 }
 
 func TestNewValidatesArgs(t *testing.T) {
