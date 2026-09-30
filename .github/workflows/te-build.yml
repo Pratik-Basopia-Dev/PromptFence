@@ -184,15 +184,10 @@ jobs:
         with:
           arch: x64
 
-      - name: Install Rust
+      - name: Set up Rust
         run: |
-          if not exist "%USERPROFILE%\.rustup" (
-            curl -sSf -o rustup-init.exe https://win.rustup.rs/x86_64
-            rustup-init.exe -y --default-toolchain %RUST_VERSION% --default-host x86_64-pc-windows-msvc
-            del rustup-init.exe
-          ) else (
-            rustup default %RUST_VERSION%
-          )
+          set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
+          rustup default %RUST_VERSION%
           echo %USERPROFILE%\.cargo\bin>> %GITHUB_PATH%
         shell: cmd
 
