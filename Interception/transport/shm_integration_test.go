@@ -2,7 +2,7 @@ package transport
 
 import (
 	"context"
-	"net"
+
 	"path/filepath"
 	"sync"
 	"testing"
@@ -163,8 +163,12 @@ func TestSHMDirtyConnNotRecycled(t *testing.T) {
 // replies does not hang newSHMClient forever.
 func TestSHMHandshakeStallTimesOut(t *testing.T) {
 	dir := shortTempDir(t)
-	sock := filepath.Join(dir, "stall.sock")
-	ln, err := net.Listen("unix", sock)
+	addr := testControlSocket(t, dir)
+	network, sockPath, err := config.ParseAddress(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := listenControl(network, sockPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +184,7 @@ func TestSHMHandshakeStallTimesOut(t *testing.T) {
 	}()
 
 	cfg := config.SharedMemoryConfig{
-		ControlSocket: "unix://" + sock,
+		ControlSocket: addr,
 		DataPath:      filepath.Join(dir, "pf-data"),
 		DataSize:      1 << 20,
 		DialTimeoutMS: 300, CallTimeoutMS: 2000,
