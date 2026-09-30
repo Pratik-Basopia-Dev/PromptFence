@@ -19,6 +19,8 @@ jobs:
   # ===========================================================================
   linux-x64:
     runs-on: [self-hosted, Linux]
+    env:
+      PF_3P: /opt/PromptFence-3p
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,36 +31,63 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y g++-11 cmake lcov git-lfs
 
-      - name: Clone 3p (PromptFence-Tooling)
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ env.TOOLING_REPO }}
-          ref: ${{ env.TOOLING_BRANCH }}
-          path: 3p
-          ssh-key: ${{ secrets.TOOLING_DEPLOY_KEY }}
-          lfs: true
-
-      - name: Extract xberg tarball
+      - name: Prepare 3p (cached)
+        env:
+          TOOLING_DEPLOY_KEY: ${{ secrets.TOOLING_DEPLOY_KEY }}
         run: |
-          cd 3p/xberg
-          tar xzf xberg-ffi-linux-x86_64.tar.gz
+          set -e
+          REMOTE_SHA=$(git ls-remote --heads \
+            "git@github.com:${TOOLING_REPO}.git" "${TOOLING_BRANCH}" | cut -f1)
+          CACHE_FILE="${PF_3P}/.cache/tooling.cache"
+          CACHED_SHA=""
+          if [ -f "$CACHE_FILE" ]; then
+            CACHED_SHA=$(grep ',promptfence-tooling$' "$CACHE_FILE" | cut -d, -f1)
+          fi
+          if [ "$REMOTE_SHA" = "$CACHED_SHA" ] && [ -n "$CACHED_SHA" ]; then
+            echo "✓ 3p cache hit ($CACHED_SHA)"
+          else
+            echo "✗ 3p cache miss — cloning Tooling ($REMOTE_SHA)"
+            # Set up SSH for Tooling clone
+            mkdir -p ~/.ssh
+            echo "$TOOLING_DEPLOY_KEY" > ~/.ssh/tooling_key
+            chmod 600 ~/.ssh/tooling_key
+            export GIT_SSH_COMMAND="ssh -i ~/.ssh/tooling_key -o StrictHostKeyChecking=no"
 
-      - name: Install Rust and build xberg-detect-ffi
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-      - run: |
-          cd 3p/xberg-detect-ffi
-          cargo build --release --target x86_64-unknown-linux-gnu
-          mkdir -p lib/linux-x86_64
-          cp target/x86_64-unknown-linux-gnu/release/libxberg_detect_ffi.a lib/linux-x86_64/
+            rm -rf "${PF_3P:?}"
+            mkdir -p "${PF_3P}/.cache"
+            git clone --depth 1 --branch "${TOOLING_BRANCH}" \
+              "git@github.com:${TOOLING_REPO}.git" "${PF_3P}"
+
+            # Pull LFS objects
+            cd "${PF_3P}"
+            git lfs install --local
+            git lfs pull
+
+            # Extract xberg tarball
+            cd "${PF_3P}/xberg"
+            tar xzf xberg-ffi-linux-x86_64.tar.gz
+
+            # Build xberg-detect-ffi
+            cd "${PF_3P}/xberg-detect-ffi"
+            export PATH="$HOME/.cargo/bin:$PATH"
+            rustup default ${RUST_VERSION}
+            cargo build --release --target x86_64-unknown-linux-gnu
+            mkdir -p lib/linux-x86_64
+            cp target/x86_64-unknown-linux-gnu/release/libxberg_detect_ffi.a lib/linux-x86_64/
+
+            # Write cache marker
+            mkdir -p "${PF_3P}/.cache"
+            echo "${REMOTE_SHA},promptfence-tooling" > "$CACHE_FILE"
+            rm -f ~/.ssh/tooling_key
+            echo "✓ 3p cached ($REMOTE_SHA)"
+          fi
 
       - name: Build & test libte-detect
         run: |
           cd Text-extraction/libte-detect
           cmake -S . -B build -DCMAKE_CXX_COMPILER=g++-11 \
                 -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-linux.cmake \
-                -DPF_3P_DIR=${{ github.workspace }}/3p
+                -DPF_3P_DIR=${PF_3P}
           cmake --build build -j$(nproc)
           ./build/te_detect_tests
 
@@ -67,19 +96,19 @@ jobs:
           cd Text-extraction/libte-extract
           cmake -S . -B build -DCMAKE_CXX_COMPILER=g++-11 \
                 -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-linux.cmake \
-                -DPF_3P_DIR=${{ github.workspace }}/3p
+                -DPF_3P_DIR=${PF_3P}
           cmake --build build -j$(nproc)
-          LD_LIBRARY_PATH=${{ github.workspace }}/3p/xberg/xberg-ffi-linux-x86_64/lib \
+          LD_LIBRARY_PATH=${PF_3P}/xberg/xberg-ffi-linux-x86_64/lib \
             ./build/te_extract_tests
 
       - name: Build & test S2 daemon
         run: |
           cd Text-extraction/s2
           cmake -S . -B build -DCMAKE_CXX_COMPILER=g++-11 \
-                -DPF_3P_DIR=${{ github.workspace }}/3p \
+                -DPF_3P_DIR=${PF_3P} \
                 -DTE_BUILD_TESTS=OFF -DS2_BUILD_TOOLS=OFF
           cmake --build build -j$(nproc)
-          LD_LIBRARY_PATH=${{ github.workspace }}/3p/xberg/xberg-ffi-linux-x86_64/lib \
+          LD_LIBRARY_PATH=${PF_3P}/xberg/xberg-ffi-linux-x86_64/lib \
             ./build/s2_tests
           ./build/s2_xberg_abi
         env:
@@ -95,54 +124,77 @@ jobs:
             Text-extraction/libte-extract/build/libte-extract.a
 
   # ===========================================================================
-  # macOS ARM64 — disabled until self-hosted macOS runner is available
+  # macOS ARM64 — uncomment when self-hosted macOS runner is available
   # ===========================================================================
   # macos-arm64:
-  #   runs-on: macos-14
+  #   runs-on: [self-hosted, macOS]
+  #   env:
+  #     PF_3P: /opt/PromptFence-3p
   #   steps:
   #     - uses: actions/checkout@v4
-  #     - name: Clone 3p
-  #       uses: actions/checkout@v4
   #       with:
-  #         repository: ${{ env.TOOLING_REPO }}
-  #         ref: ${{ env.TOOLING_BRANCH }}
-  #         path: 3p
-  #         ssh-key: ${{ secrets.TOOLING_DEPLOY_KEY }}
-  #         lfs: true
-  #     - name: Extract xberg tarball
+  #         ssh-key: ${{ secrets.DEPLOY_KEY }}
+  #     - name: Prepare 3p (cached)
+  #       env:
+  #         TOOLING_DEPLOY_KEY: ${{ secrets.TOOLING_DEPLOY_KEY }}
   #       run: |
-  #         cd 3p/xberg
-  #         tar xzf xberg-ffi-macos-arm64.tar.gz
-  #     - name: Install Rust and build xberg-detect-ffi
-  #       uses: dtolnay/rust-toolchain@master
-  #       with:
-  #         toolchain: ${{ env.RUST_VERSION }}
-  #     - run: |
-  #         cd 3p/xberg-detect-ffi
-  #         rustup target add aarch64-apple-darwin x86_64-apple-darwin
-  #         cargo build --release --target aarch64-apple-darwin
-  #         cargo build --release --target x86_64-apple-darwin
-  #         mkdir -p lib/macos-universal
-  #         lipo -create \
-  #           target/aarch64-apple-darwin/release/libxberg_detect_ffi.a \
-  #           target/x86_64-apple-darwin/release/libxberg_detect_ffi.a \
-  #           -output lib/macos-universal/libxberg_detect_ffi.a
+  #         set -e
+  #         REMOTE_SHA=$(git ls-remote --heads \
+  #           "git@github.com:${TOOLING_REPO}.git" "${TOOLING_BRANCH}" | cut -f1)
+  #         CACHE_FILE="${PF_3P}/.cache/tooling.cache"
+  #         CACHED_SHA=""
+  #         if [ -f "$CACHE_FILE" ]; then
+  #           CACHED_SHA=$(grep ',promptfence-tooling$' "$CACHE_FILE" | cut -d, -f1)
+  #         fi
+  #         if [ "$REMOTE_SHA" = "$CACHED_SHA" ] && [ -n "$CACHED_SHA" ]; then
+  #           echo "✓ 3p cache hit ($CACHED_SHA)"
+  #         else
+  #           echo "✗ 3p cache miss — cloning Tooling ($REMOTE_SHA)"
+  #           mkdir -p ~/.ssh
+  #           echo "$TOOLING_DEPLOY_KEY" > ~/.ssh/tooling_key
+  #           chmod 600 ~/.ssh/tooling_key
+  #           export GIT_SSH_COMMAND="ssh -i ~/.ssh/tooling_key -o StrictHostKeyChecking=no"
+  #           rm -rf "${PF_3P:?}"
+  #           mkdir -p "${PF_3P}/.cache"
+  #           git clone --depth 1 --branch "${TOOLING_BRANCH}" \
+  #             "git@github.com:${TOOLING_REPO}.git" "${PF_3P}"
+  #           cd "${PF_3P}"
+  #           git lfs install --local
+  #           git lfs pull
+  #           cd "${PF_3P}/xberg"
+  #           tar xzf xberg-ffi-macos-arm64.tar.gz
+  #           cd "${PF_3P}/xberg-detect-ffi"
+  #           export PATH="$HOME/.cargo/bin:$PATH"
+  #           rustup default ${RUST_VERSION}
+  #           rustup target add aarch64-apple-darwin x86_64-apple-darwin
+  #           cargo build --release --target aarch64-apple-darwin
+  #           cargo build --release --target x86_64-apple-darwin
+  #           mkdir -p lib/macos-universal
+  #           lipo -create \
+  #             target/aarch64-apple-darwin/release/libxberg_detect_ffi.a \
+  #             target/x86_64-apple-darwin/release/libxberg_detect_ffi.a \
+  #             -output lib/macos-universal/libxberg_detect_ffi.a
+  #           mkdir -p "${PF_3P}/.cache"
+  #           echo "${REMOTE_SHA},promptfence-tooling" > "$CACHE_FILE"
+  #           rm -f ~/.ssh/tooling_key
+  #           echo "✓ 3p cached ($REMOTE_SHA)"
+  #         fi
   #     - name: Build & test libte-detect
   #       run: |
   #         cd Text-extraction/libte-detect
   #         cmake -S . -B build \
   #               -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-macos-universal.cmake \
-  #               -DPF_3P_DIR=${{ github.workspace }}/3p
+  #               -DPF_3P_DIR=${PF_3P}
   #         cmake --build build -j$(sysctl -n hw.ncpu)
   #         ./build/te_detect_tests
   #     - name: Build & test S2 daemon
   #       run: |
   #         cd Text-extraction/s2
   #         cmake -S . -B build \
-  #               -DPF_3P_DIR=${{ github.workspace }}/3p \
+  #               -DPF_3P_DIR=${PF_3P} \
   #               -DTE_BUILD_TESTS=OFF -DS2_BUILD_TOOLS=OFF
   #         cmake --build build -j$(sysctl -n hw.ncpu)
-  #         DYLD_LIBRARY_PATH=${{ github.workspace }}/3p/xberg/xberg-ffi-macos-arm64/lib \
+  #         DYLD_LIBRARY_PATH=${PF_3P}/xberg/xberg-ffi-macos-arm64/lib \
   #           ./build/s2_tests
   #       env:
   #         TMPDIR: ${{ runner.temp }}
@@ -159,49 +211,66 @@ jobs:
   # ===========================================================================
   windows-x64:
     runs-on: [self-hosted, Windows]
+    env:
+      PF_3P: C:\PromptFence-3p
     steps:
       - uses: actions/checkout@v4
         with:
           ssh-key: ${{ secrets.DEPLOY_KEY }}
-
-      - name: Clone 3p
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ env.TOOLING_REPO }}
-          ref: ${{ env.TOOLING_BRANCH }}
-          path: 3p
-          ssh-key: ${{ secrets.TOOLING_DEPLOY_KEY }}
-          lfs: true
-
-      - name: Extract xberg tarball
-        run: |
-          cd 3p\xberg
-          tar xzf xberg-ffi-windows-x86_64.tar.gz
-        shell: cmd
 
       - name: Set up MSVC environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
-      - name: Set up Rust
+      - name: Prepare 3p (cached)
+        env:
+          TOOLING_DEPLOY_KEY: ${{ secrets.TOOLING_DEPLOY_KEY }}
         run: |
           set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
-          rustup default %RUST_VERSION%
           echo %USERPROFILE%\.cargo\bin>> %GITHUB_PATH%
-        shell: cmd
 
-      - name: Build xberg-detect-ffi
-        run: |
-          cd 3p\xberg-detect-ffi
+          REM Get remote SHA
+          for /f "tokens=1" %%a in ('git ls-remote --heads "git@github.com:%TOOLING_REPO%.git" "%TOOLING_BRANCH%"') do set "REMOTE_SHA=%%a"
+
+          REM Read cached SHA
+          set "CACHED_SHA="
+          set "CACHE_FILE=%PF_3P%\.cache\tooling.cache"
+          if exist "%CACHE_FILE%" (
+            for /f "tokens=1 delims=," %%a in ('findstr "promptfence-tooling" "%CACHE_FILE%"') do set "CACHED_SHA=%%a"
+          )
+
+          REM Compare
+          if "%REMOTE_SHA%"=="%CACHED_SHA%" if not "%CACHED_SHA%"=="" (
+            echo [CACHE HIT] 3p up to date (%CACHED_SHA%)
+            goto :done
+          )
+
+          echo [CACHE MISS] Cloning Tooling (%REMOTE_SHA%)
+          if exist "%PF_3P%" rmdir /s /q "%PF_3P%"
+          mkdir "%PF_3P%\.cache"
+
+          REM Clone with deploy key
+          set "GIT_SSH_COMMAND=ssh -i %USERPROFILE%\.ssh\tooling_key -o StrictHostKeyChecking=no"
+          echo %TOOLING_DEPLOY_KEY%> "%USERPROFILE%\.ssh\tooling_key"
+          git clone --depth 1 --branch %TOOLING_BRANCH% "git@github.com:%TOOLING_REPO%.git" "%PF_3P%"
+          cd /d "%PF_3P%"
+          git lfs install --local
+          git lfs pull
+
+          REM Extract xberg
+          cd /d "%PF_3P%\xberg"
+          tar xzf xberg-ffi-windows-x86_64.tar.gz
+
+          REM Build xberg-detect-ffi
+          cd /d "%PF_3P%\xberg-detect-ffi"
+          rustup default %RUST_VERSION%
           cargo build --release --target x86_64-pc-windows-msvc
           if not exist lib\windows-x86_64 mkdir lib\windows-x86_64
           copy target\x86_64-pc-windows-msvc\release\xberg_detect_ffi.lib lib\windows-x86_64\
-        shell: cmd
 
-      - name: Generate xberg import library
-        run: |
-          cd 3p\xberg\xberg-ffi-windows-x86_64\lib
+          REM Generate xberg import library
+          cd /d "%PF_3P%\xberg\xberg-ffi-windows-x86_64\lib"
           dumpbin /exports xberg_ffi.dll | findstr /r "^ *[0-9]" > exports.tmp
           echo LIBRARY xberg_ffi > xberg_ffi.def
           echo EXPORTS >> xberg_ffi.def
@@ -209,7 +278,13 @@ jobs:
           del exports.tmp
           lib /def:xberg_ffi.def /out:xberg_ffi.lib /machine:x64
           del xberg_ffi.def xberg_ffi.exp 2>nul
-          dir xberg_ffi.lib
+
+          REM Write cache marker
+          echo %REMOTE_SHA%,promptfence-tooling> "%CACHE_FILE%"
+          echo [CACHED] 3p ready (%REMOTE_SHA%)
+          del "%USERPROFILE%\.ssh\tooling_key" 2>nul
+
+          :done
         shell: cmd
 
       - name: Build & test libte-detect
@@ -219,7 +294,7 @@ jobs:
                 -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl ^
                 -DCMAKE_BUILD_TYPE=Release ^
                 -DCMAKE_TOOLCHAIN_FILE=cmake\toolchain-windows-msvc.cmake ^
-                -DPF_3P_DIR=${{ github.workspace }}\3p
+                -DPF_3P_DIR=%PF_3P%
           cmake --build build -j %NUMBER_OF_PROCESSORS%
           build\te_detect_tests.exe
         shell: cmd
@@ -230,10 +305,10 @@ jobs:
           cmake -S . -B build -G Ninja ^
                 -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl ^
                 -DCMAKE_BUILD_TYPE=Release ^
-                -DPF_3P_DIR=${{ github.workspace }}\3p ^
+                -DPF_3P_DIR=%PF_3P% ^
                 -DTE_BUILD_TESTS=OFF -DS2_BUILD_TOOLS=OFF
           cmake --build build -j %NUMBER_OF_PROCESSORS%
-          set PATH=%cd%\..\..\3p\xberg\xberg-ffi-windows-x86_64\lib;%PATH%
+          set PATH=%PF_3P%\xberg\xberg-ffi-windows-x86_64\lib;%PATH%
           build\s2_tests.exe
         shell: cmd
         env:

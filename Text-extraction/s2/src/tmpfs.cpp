@@ -366,8 +366,7 @@ std::string mount_tmpfs(const std::string& path, std::size_t size) {
         return path;
     }
 
-    std::error_code ec;
-    std::filesystem::create_directories(path, ec);
+    { std::error_code ec; std::filesystem::create_directories(path, ec); }
 
     const char drive = find_free_drive();
     if (drive == '\0') {
