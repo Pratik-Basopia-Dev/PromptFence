@@ -556,6 +556,37 @@ transport:
 - **Control** (request_id, verdict) → UDS (< 100 bytes per request).
 - **Output** (extracted text) → files on tmpfs, read directly by S3.
 
+### 9.1 RAM-backed storage (tmpfs) — cross-platform path resolution
+
+All shared-memory regions, extracted output, and xberg temp files live under a
+single RAM-backed mount point configured in `s2.yaml` (e.g. `/promptfence-tmp`).
+The mount mechanism and path resolution differ per platform; the application code
+uses the configured path unchanged on all three.
+
+| | Linux | macOS | Windows |
+|---|---|---|---|
+| **Mechanism** | `mount -t tmpfs` | `hdiutil` RAM disk + HFS+ format | Page-file-backed VHDX via `CreateVirtualDisk` |
+| **Privilege** | `CAP_SYS_ADMIN` (root) | User-level (no root) | Administrator |
+| **Mount target** | Directly on the configured path | `/Volumes/PF_<pid>` | Free drive letter (e.g. `R:\`) |
+| **Path mapping** | Config path = mount point (direct) | Symlink: config path → `/Volumes/PF_<pid>` | Symlink: config path → `R:\` |
+| **Resulting I/O** | `/promptfence-tmp/output/1.txt` → tmpfs | `/promptfence-tmp/output/1.txt` → symlink → `/Volumes/PF_123/output/1.txt` (RAM disk) | `C:\promptfence-tmp\output\1.txt` → symlink → `R:\output\1.txt` (VHD) |
+| **Fallback (no privilege)** | `create_directories` on regular disk + WARN log | Same | Same |
+| **Teardown** | `umount` | `hdiutil detach` | `DetachVirtualDisk` |
+| **Marker file** | `.pf_ramdisk` written after mount; `is_tmpfs` checks `statfs` TMPFS_MAGIC **or** marker | Marker only (RAM disks report as HFS, not tmpfs) | Marker only (VHD reports `DRIVE_FIXED`) |
+
+**Key points:**
+
+- The symlink approach (macOS/Windows) means all config paths, shared-memory
+  file names, and output directories remain Unix-style in the yaml — the platform
+  layer resolves them transparently.
+- On Windows, `/promptfence-tmp` resolves to `C:\promptfence-tmp` (drive-root-relative).
+  The symlink points this to the RAM drive letter.
+- `boost::interprocess::file_mapping` (used for `pf_input.shm` and `pf_status.shm`)
+  follows symlinks, so shared-memory files also land on the RAM drive.
+- If the mount fails (no privileges, CI runners), all paths fall back to regular
+  disk with a WARN log. Performance relies on page cache; security guarantee
+  (decrypted text never on physical media) is lost.
+
 ---
 
 ## 10. Enforcement (S0)

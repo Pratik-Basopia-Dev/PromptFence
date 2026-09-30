@@ -689,7 +689,7 @@ TEST(StatusWriter, RejectsRegionTooSmallForOneSlot) {
 // ==========================================================================
 
 TEST(OutputWriter, DiskModeWritesOnePublishedFilePerRequest) {
-    auto dir = std::filesystem::path(test_root()) / uniq("disk");
+    auto dir = std::filesystem::path(uniq("disk"));
     std::filesystem::remove_all(dir);
 
     s2::output_writer w(s2::output_config{dir.string()});
@@ -700,9 +700,7 @@ TEST(OutputWriter, DiskModeWritesOnePublishedFilePerRequest) {
 
     const auto path = dir / "123.txt";
     ASSERT_TRUE(std::filesystem::exists(path));
-    std::ifstream in(path, std::ios::binary);
-    std::string content((std::istreambuf_iterator<char>(in)), {});
-    EXPECT_EQ(content, "hello world");
+    EXPECT_EQ(slurp(path), "hello world");
 
     // No .part file may survive a successful publish.
     EXPECT_FALSE(std::filesystem::exists(dir / "123.txt.part"));
@@ -710,7 +708,7 @@ TEST(OutputWriter, DiskModeWritesOnePublishedFilePerRequest) {
 }
 
 TEST(OutputWriter, DiskModeHandlesEmptyAndBinaryContent) {
-    auto dir = std::filesystem::path(test_root()) / uniq("diskbin");
+    auto dir = std::filesystem::path(uniq("diskbin"));
     s2::output_writer w(s2::output_config{dir.string()});
 
     EXPECT_TRUE(w.write(1, "", "{}").ok());
@@ -719,14 +717,14 @@ TEST(OutputWriter, DiskModeHandlesEmptyAndBinaryContent) {
 
     const std::string bin("a\0b\nc", 5);
     ASSERT_TRUE(w.write(2, bin, "{}").ok());
-    std::ifstream in(dir / "2.txt", std::ios::binary);
-    std::string got((std::istreambuf_iterator<char>(in)), {});
-    EXPECT_EQ(got, bin);
+    EXPECT_EQ(slurp(dir / "2.txt"), bin);
     std::filesystem::remove_all(dir);
 }
 
 TEST(OutputWriter, DiskModeFailsWhenDirectoryIsNotWritable) {
-    // Reported as a startup failure, not a silent no-op.
+#ifdef _WIN32
+    GTEST_SKIP() << "POSIX permission semantics";
+#endif
     EXPECT_THROW((s2::output_writer{s2::output_config{"/proc/s2-cannot-create-this"}}), std::runtime_error);
 }
 
@@ -745,9 +743,7 @@ TEST(OutputWriter, StreamingUnescapeToFile) {
     std::fclose(f);
 
     EXPECT_GT(written, 0u);
-    std::ifstream in(p, std::ios::binary);
-    std::string content((std::istreambuf_iterator<char>(in)), {});
-    EXPECT_EQ(content, "line one\nline \"two\"\ttab");
+    EXPECT_EQ(slurp(p), "line one\nline \"two\"\ttab");
     std::filesystem::remove(p);
 }
 
@@ -798,9 +794,7 @@ TEST(OutputWriter, StreamingUnescapeUnicode) {
     std::fclose(f);
 
     EXPECT_GT(written, 0u);
-    std::ifstream in(p, std::ios::binary);
-    std::string content((std::istreambuf_iterator<char>(in)), {});
-    EXPECT_EQ(content, "\xF0\x9F\x98\x80\xC3\xA9\xE2\x82\xAC\n\t");
+    EXPECT_EQ(slurp(p), "\xF0\x9F\x98\x80\xC3\xA9\xE2\x82\xAC\n\t");
     std::filesystem::remove(p);
 }
 
@@ -823,9 +817,7 @@ TEST(OutputWriter, StreamingParseFirstResultToFile) {
     ASSERT_TRUE(ok);
     EXPECT_GT(content_size, 0u);
 
-    std::ifstream in(p, std::ios::binary);
-    std::string content((std::istreambuf_iterator<char>(in)), {});
-    EXPECT_EQ(content, "hello\nworld");
+    EXPECT_EQ(slurp(p), "hello\nworld");
     std::filesystem::remove(p);
 }
 
@@ -844,14 +836,12 @@ TEST(OutputWriter, ExtractToFileProducesCorrectOutput) {
     ASSERT_TRUE(r.ok());
     EXPECT_GT(r.content_size, 0u);
 
-    std::ifstream in(p, std::ios::binary);
-    std::string content((std::istreambuf_iterator<char>(in)), {});
-    EXPECT_NE(content.find("extraction test"), std::string::npos);
+    EXPECT_NE(slurp(p).find("extraction test"), std::string::npos);
     std::filesystem::remove(p);
 }
 
 TEST(OutputWriter, OpenContentAndCommit) {
-    auto dir = std::filesystem::path(test_root()) / uniq("open_commit");
+    auto dir = std::filesystem::path(uniq("open_commit"));
     s2::output_writer w(s2::output_config{dir.string()});
 
     std::FILE* f = w.open_content(456);
@@ -866,15 +856,13 @@ TEST(OutputWriter, OpenContentAndCommit) {
 
     const auto path = dir / "456.txt";
     ASSERT_TRUE(std::filesystem::exists(path));
-    std::ifstream in(path, std::ios::binary);
-    std::string got((std::istreambuf_iterator<char>(in)), {});
-    EXPECT_EQ(got, content);
+    EXPECT_EQ(slurp(path), content);
 
     std::filesystem::remove_all(dir);
 }
 
 TEST(OutputWriter, CommitContentPublishesMetadataCompanion) {
-    auto dir = std::filesystem::path(test_root()) / uniq("commit_meta");
+    auto dir = std::filesystem::path(uniq("commit_meta"));
     s2::output_writer w(s2::output_config{dir.string()});
 
     std::FILE* f = w.open_content(789);
@@ -899,7 +887,7 @@ TEST(OutputWriter, CommitContentPublishesMetadataCompanion) {
 }
 
 TEST(OutputWriter, CommitContentAtomicNoPartFileRemains) {
-    auto dir = std::filesystem::path(test_root()) / uniq("commit_nopart");
+    auto dir = std::filesystem::path(uniq("commit_nopart"));
     s2::output_writer w(s2::output_config{dir.string()});
 
     std::FILE* f = w.open_content(999);
@@ -916,11 +904,13 @@ TEST(OutputWriter, CommitContentAtomicNoPartFileRemains) {
 }
 
 TEST(OutputWriter, OpenContentFailsOnReadOnlyDir) {
-#if defined(__linux__)
+#ifdef _WIN32
+    GTEST_SKIP() << "POSIX permission semantics";
+#elif defined(__linux__)
     if (::geteuid() == 0)
         GTEST_SKIP() << "Root ignores file permissions — skip";
 #endif
-    auto dir = std::filesystem::path(test_root()) / uniq("ro_open");
+    auto dir = std::filesystem::path(uniq("ro_open"));
     std::filesystem::create_directories(dir);
     std::filesystem::permissions(dir, std::filesystem::perms::owner_read |
                                       std::filesystem::perms::owner_exec);
@@ -1044,9 +1034,7 @@ TEST(Streaming, UnescapeMultipleFlushes) {
     EXPECT_FALSE(uf.partial);
     EXPECT_EQ(uf.bytes_written, 102400u);
 
-    std::ifstream in(p, std::ios::binary);
-    std::string content((std::istreambuf_iterator<char>(in)), {});
-    EXPECT_EQ(content, data);
+    EXPECT_EQ(slurp(p), data);
     std::filesystem::remove(p);
 }
 
@@ -1063,10 +1051,11 @@ TEST(Streaming, UnescapeEscapeAtBufferBoundary) {
     std::fclose(f);
 
     EXPECT_FALSE(uf.partial);
-    std::ifstream in(p, std::ios::binary);
-    std::string content((std::istreambuf_iterator<char>(in)), {});
-    EXPECT_EQ(content.back(), 'r');  // "after" ends with 'r'
-    EXPECT_NE(content.find('\n'), std::string::npos);  // \n was unescaped
+    {
+        auto content = slurp(p);
+        EXPECT_EQ(content.back(), 'r');
+        EXPECT_NE(content.find('\n'), std::string::npos);
+    }
     std::filesystem::remove(p);
 }
 
@@ -1080,9 +1069,7 @@ TEST(Streaming, UnescapeSurrogatePairToFile) {
 
     EXPECT_FALSE(uf.partial);
     EXPECT_EQ(uf.bytes_written, 4u);
-    std::ifstream in(p, std::ios::binary);
-    std::string content((std::istreambuf_iterator<char>(in)), {});
-    EXPECT_EQ(content, "\xF0\x9F\x98\x80");
+    EXPECT_EQ(slurp(p), "\xF0\x9F\x98\x80");
     std::filesystem::remove(p);
 }
 
@@ -1095,9 +1082,7 @@ TEST(Streaming, UnescapeLoneSurrogateToFile) {
     std::fclose(f);
 
     EXPECT_FALSE(uf.partial);
-    std::ifstream in(p, std::ios::binary);
-    std::string content((std::istreambuf_iterator<char>(in)), {});
-    EXPECT_EQ(content, "\xEF\xBF\xBD");
+    EXPECT_EQ(slurp(p), "\xEF\xBF\xBD");
     std::filesystem::remove(p);
 }
 
@@ -1109,9 +1094,7 @@ TEST(Streaming, UnescapeAllEscapeTypesToFile) {
     std::fclose(f);
 
     EXPECT_FALSE(uf.partial);
-    std::ifstream in(p, std::ios::binary);
-    std::string content((std::istreambuf_iterator<char>(in)), {});
-    EXPECT_EQ(content, "\"\\/\b\f\n\r\t");
+    EXPECT_EQ(slurp(p), "\"\\/\b\f\n\r\t");
     std::filesystem::remove(p);
 }
 
@@ -1123,9 +1106,7 @@ TEST(Streaming, UnescapeTruncatedEscapeAtEnd) {
     std::fclose(f);
 
     EXPECT_FALSE(uf.partial);
-    std::ifstream in(p, std::ios::binary);
-    std::string content((std::istreambuf_iterator<char>(in)), {});
-    EXPECT_EQ(content, "abc");  // truncated escape dropped
+    EXPECT_EQ(slurp(p), "abc");
     std::filesystem::remove(p);
 }
 
@@ -1137,9 +1118,7 @@ TEST(Streaming, UnescapeInvalidHexToFile) {
     std::fclose(f);
 
     EXPECT_FALSE(uf.partial);
-    std::ifstream in(p, std::ios::binary);
-    std::string content((std::istreambuf_iterator<char>(in)), {});
-    EXPECT_EQ(content, "aZZZZb");
+    EXPECT_EQ(slurp(p), "aZZZZb");
     std::filesystem::remove(p);
 }
 
@@ -1160,13 +1139,14 @@ TEST(Streaming, UnescapeContentWithEmbeddedNullBytes) {
     std::fclose(f);
 
     EXPECT_FALSE(uf.partial);
-    EXPECT_EQ(uf.bytes_written, 3u);  // 'a' + NUL + 'b'
-    std::ifstream in(p, std::ios::binary);
-    std::string content((std::istreambuf_iterator<char>(in)), {});
-    EXPECT_EQ(content.size(), 3u);
-    EXPECT_EQ(content[0], 'a');
-    EXPECT_EQ(content[1], '\0');
-    EXPECT_EQ(content[2], 'b');
+    EXPECT_EQ(uf.bytes_written, 3u);
+    {
+        auto content = slurp(p);
+        EXPECT_EQ(content.size(), 3u);
+        EXPECT_EQ(content[0], 'a');
+        EXPECT_EQ(content[1], '\0');
+        EXPECT_EQ(content[2], 'b');
+    }
     std::filesystem::remove(p);
 }
 
@@ -1196,10 +1176,7 @@ TEST(Streaming, UnescapeConsistentWithStringVersion) {
         std::fclose(f);
 
         EXPECT_FALSE(uf.partial) << "input: " << input.substr(0, 40);
-
-        std::ifstream in(p, std::ios::binary);
-        std::string got((std::istreambuf_iterator<char>(in)), {});
-        EXPECT_EQ(got, expected) << "input: " << input.substr(0, 40);
+        EXPECT_EQ(slurp(p), expected) << "input: " << input.substr(0, 40);
         std::filesystem::remove(p);
     }
 }
@@ -1372,7 +1349,7 @@ TEST(Xberg, RejectsEmptyInputAndMime) {
 TEST(Xberg, ArchiveMembersAreCombinedByXberg) {
     // Container handling belongs to Xberg; S2 must contain no ZIP logic of its
     // own. This asserts the members arrive in the one combined output.
-    auto dir = std::filesystem::path(test_root()) / uniq("zip");
+    auto dir = std::filesystem::path(uniq("zip"));
     std::filesystem::create_directories(dir);
     const auto zip = dir / "a.zip";
     {
@@ -1445,7 +1422,7 @@ struct pipeline {
     s2::shm_reader           reader;
 
     pipeline(uint32_t nworkers, uint64_t max_input = 0, uint64_t slots = 64)
-        : dir(std::filesystem::path(test_root()) / uniq("pipe")),
+        : dir(std::filesystem::path(uniq("pipe"))),
           arena(uniq("pin"), slots, 1 << 20),
           status_guard(uniq("pst")),
           status(status_guard.name,
@@ -1843,7 +1820,7 @@ TEST(ShmReader, RefusesRegionSmallerThanHeader) {
 // ==========================================================================
 
 TEST(ConfigCoverage, YamlSequenceConvertsToJsonArray) {
-    auto p = std::filesystem::path(test_root()) / uniq("cfg_seq");
+    auto p = std::filesystem::path(uniq("cfg_seq"));
     {
         std::ofstream f(p);
         f << "server:\n  workers: 1\n"
@@ -1863,7 +1840,7 @@ TEST(ConfigCoverage, YamlSequenceConvertsToJsonArray) {
 }
 
 TEST(ConfigCoverage, YamlEscapeCharsInStrings) {
-    auto p = std::filesystem::path(test_root()) / uniq("cfg_esc");
+    auto p = std::filesystem::path(uniq("cfg_esc"));
     {
         std::ofstream f(p);
         f << "server:\n  workers: 1\n"
@@ -2035,11 +2012,13 @@ TEST(XbergCoverage, SessionBuildsSuccessfully) {
 // ==========================================================================
 
 TEST(OutputCoverage, DiskWriteToReadOnlyDirFails) {
-#if defined(__linux__)
+#ifdef _WIN32
+    GTEST_SKIP() << "POSIX permission semantics";
+#elif defined(__linux__)
     if (::geteuid() == 0)
         GTEST_SKIP() << "Root ignores file permissions — skip";
 #endif
-    auto dir = std::filesystem::path(test_root()) / uniq("ro_out");
+    auto dir = std::filesystem::path(uniq("ro_out"));
     std::filesystem::create_directories(dir);
     std::filesystem::permissions(dir, std::filesystem::perms::owner_read |
                                       std::filesystem::perms::owner_exec);
@@ -2058,7 +2037,7 @@ TEST(WorkerCoverage, MimeDetectionFailureOnGarbage) {
     // Binary garbage that xberg can't detect — exercises the MIME-fail path.
     const auto in_name = uniq("mimefail_in");
     const auto st_name = uniq("mimefail_st");
-    const auto out_dir = std::filesystem::path(test_root()) / uniq("mimefail_out");
+    const auto out_dir = std::filesystem::path(uniq("mimefail_out"));
     std::filesystem::create_directories(out_dir);
 
     input_arena arena(in_name, 16, 65536);
@@ -2182,7 +2161,7 @@ TEST(ParseResult, MetadataIsCapturedVerbatimForS3) {
     // The streaming path is the production one, and it must hand the metadata
     // object back byte-for-byte: S3 parses it, so re-serialising it here would be
     // a second chance to corrupt it.
-    const auto p = std::filesystem::path(test_root()) / uniq("metacap");
+    const auto p = std::filesystem::path(uniq("metacap"));
     std::filesystem::create_directories(p.parent_path());
     std::FILE* f = std::fopen(p.string().c_str(), "wb");
     ASSERT_NE(f, nullptr);
@@ -2203,7 +2182,7 @@ TEST(ParseResult, MetadataIsCapturedVerbatimForS3) {
 TEST(ParseResult, MissingMetadataYieldsEmptyNotStale) {
     // A result with no metadata key must clear the out-param.  Leaving a previous
     // value in place would publish one request's structure under another's id.
-    const auto p = std::filesystem::path(test_root()) / uniq("metanone");
+    const auto p = std::filesystem::path(uniq("metanone"));
     std::filesystem::create_directories(p.parent_path());
     std::FILE* f = std::fopen(p.string().c_str(), "wb");
     ASSERT_NE(f, nullptr);
@@ -2457,7 +2436,7 @@ TEST(Config, YamlFloatBecomesJsonNumber) {
 // ---- output_writer additional coverage ----
 
 TEST(OutputWriter, DiskModeWritesTheMetadataCompanion) {
-    auto dir = std::filesystem::path(test_root()) / uniq("diskmeta");
+    auto dir = std::filesystem::path(uniq("diskmeta"));
     s2::output_writer w(s2::output_config{dir.string()});
 
     auto r = w.write(42, "content text", R"({"lang":"en"})");
@@ -2700,7 +2679,7 @@ TEST(Config, XbergValidationCatchesBadJsonAtStartup) {
 
 TEST(Config, JsonEscapeControlCharactersInXbergConfig) {
     // Gap 1: json_escape must produce \u00XX for bytes < 0x20.
-    auto p = std::filesystem::path(test_root()) / uniq("cfg_ctrl");
+    auto p = std::filesystem::path(uniq("cfg_ctrl"));
     {
         std::ofstream f(p);
         f << minimal_yaml();
@@ -2755,7 +2734,7 @@ TEST(Pipeline, ShutdownWhileQueueFullPostsShutdownStatus) {
     // Small queue so it fills up fast.
     const auto in_name = uniq("qfull_in");
     const auto st_name = uniq("qfull_st");
-    const auto out_dir = std::filesystem::path(test_root()) / uniq("qfull_out");
+    const auto out_dir = std::filesystem::path(uniq("qfull_out"));
     std::filesystem::create_directories(out_dir);
 
     input_arena arena(in_name, 512, 1 << 20);
@@ -2793,7 +2772,7 @@ TEST(Pipeline, ShutdownWhileQueueFullPostsShutdownStatus) {
 }
 
 TEST(OutputWriter, DiskModeWriteDoesNotLeavePartFile) {
-    auto dir = std::filesystem::path(test_root()) / uniq("disknopart");
+    auto dir = std::filesystem::path(uniq("disknopart"));
     s2::output_writer w(s2::output_config{dir.string()});
 
     auto r = w.write(99, "content", "{}");
@@ -2808,7 +2787,7 @@ TEST(OutputWriter, DiskModeWriteDoesNotLeavePartFile) {
 }
 
 TEST(OutputWriter, DiskModeMultipleRequestsProduceDistinctFiles) {
-    auto dir = std::filesystem::path(test_root()) / uniq("diskmulti");
+    auto dir = std::filesystem::path(uniq("diskmulti"));
     s2::output_writer w(s2::output_config{dir.string()});
 
     for (uint64_t i = 1; i <= 10; ++i) {
@@ -2828,7 +2807,7 @@ TEST(WorkerPool, BadXbergJsonDoesNotCrash) {
     // They should log CRITICAL and return without processing anything.
     const auto in_name = uniq("badxberg_in");
     const auto st_name = uniq("badxberg_st");
-    const auto out_dir = std::filesystem::path(test_root()) / uniq("badxberg_out");
+    const auto out_dir = std::filesystem::path(uniq("badxberg_out"));
     std::filesystem::create_directories(out_dir);
 
     input_arena arena(in_name, 16, 65536);
@@ -3264,21 +3243,25 @@ TEST(Config, TmpfsDoesNotAffectShmRegionNames) {
 // ---- TMPDIR/TEMP env var override ----
 
 TEST(Tmpfs, SetenvTmpdirRedirectsTempDir) {
-    // Verify that setting TMPDIR actually changes what temp_dir resolves to.
-    const auto orig = std::getenv("TMPDIR");
     const auto p = uniq("tmpfs_env");
     std::filesystem::create_directories(p);
 
 #ifdef _WIN32
-    SetEnvironmentVariableA("TEMP", p.c_str());
-    SetEnvironmentVariableA("TMP", p.c_str());
+    // Save the real TEMP/TMP values for restore.
+    const auto orig_temp = std::getenv("TEMP");
+    const auto orig_tmp  = std::getenv("TMP");
+    // GetTempPathA resolves to absolute, so canonicalize our path first.
+    auto abs_p = std::filesystem::canonical(p).string();
+    if (abs_p.back() != '\\') abs_p += '\\';
+    SetEnvironmentVariableA("TEMP", abs_p.c_str());
+    SetEnvironmentVariableA("TMP",  abs_p.c_str());
     char buf[MAX_PATH];
     GetTempPathA(MAX_PATH, buf);
-    EXPECT_EQ(std::string(buf).substr(0, p.size()), p);
-    // Restore.
-    SetEnvironmentVariableA("TEMP", orig);
-    SetEnvironmentVariableA("TMP", orig);
+    EXPECT_EQ(std::string(buf), abs_p);
+    SetEnvironmentVariableA("TEMP", orig_temp);
+    SetEnvironmentVariableA("TMP",  orig_tmp);
 #else
+    const auto orig = std::getenv("TMPDIR");
     ::setenv("TMPDIR", p.c_str(), 1);
     // Verify: Rust's temp_dir reads TMPDIR.
     const char* val = std::getenv("TMPDIR");
@@ -3680,7 +3663,7 @@ TEST(OutputWriter, StreamingFileGetsALargeStdioBuffer) {
     // — and a 200 KB fwrite goes straight through to the kernel.  With a 256 KB
     // buffer nothing has reached the file yet, which is the same property that
     // turns 3,072 write(2) calls on a 12 MB extraction into ~48.
-    auto dir = std::filesystem::path(test_root()) / uniq("vbuf");
+    auto dir = std::filesystem::path(uniq("vbuf"));
     s2::output_writer w(s2::output_config{dir.string()});
 
     std::FILE* f = w.open_content(7);
@@ -3720,11 +3703,9 @@ TEST(Streaming, UnescapeRunsStraddleTheStreamingBufferBoundary) {
         std::fclose(f);
 
         const std::string expected = s2::detail::json_unescape(input);
-        std::ifstream in(p, std::ios::binary);
-        std::string got((std::istreambuf_iterator<char>(in)), {});
         EXPECT_FALSE(uf.partial) << "n=" << n;
         EXPECT_EQ(uf.bytes_written, expected.size()) << "n=" << n;
-        EXPECT_EQ(got, expected) << "n=" << n;
+        EXPECT_EQ(slurp(p), expected) << "n=" << n;
         std::filesystem::remove(p);
     }
 }
@@ -3879,7 +3860,7 @@ TEST(Logging, FileSinkDeploymentDoesNotAlsoWriteToStderr) {
     // asked for — and a slow stderr reader could back the async queue up behind
     // the extraction threads.  init() is call_once, so this is the only test in
     // the suite that may call it.
-    const auto dir = std::filesystem::path(test_root()) / uniq("logdir");
+    const auto dir = std::filesystem::path(uniq("logdir"));
     te::log::config cfg;
     cfg.log_dir = dir.string();
     te::log::init(cfg);

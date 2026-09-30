@@ -366,6 +366,9 @@ std::string mount_tmpfs(const std::string& path, std::size_t size) {
         return path;
     }
 
+    std::error_code ec;
+    std::filesystem::create_directories(path, ec);
+
     const char drive = find_free_drive();
     if (drive == '\0') {
         TE_LOG_WARN("tmpfs: no free drive letter. Continuing on regular disk.");

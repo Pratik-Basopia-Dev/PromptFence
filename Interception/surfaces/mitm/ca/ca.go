@@ -16,6 +16,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -241,6 +242,11 @@ func persistKey(path string, key any, mode os.FileMode) error {
 // It only clears bits (never grants them), so a deliberately owner-restricted
 // dir (e.g. no owner-write) keeps its owner bits.
 func tightenDir(dir string) error {
+	// NTFS has no POSIX permission bits; os.Stat always reports 0777 and
+	// os.Chmod is a no-op, so this check is meaningless on Windows.
+	if runtime.GOOS == "windows" {
+		return nil
+	}
 	info, err := os.Stat(dir)
 	if err != nil {
 		return fmt.Errorf("stat ca dir: %w", err)
@@ -257,6 +263,9 @@ func tightenDir(dir string) error {
 // A group/world-readable signing key lets any local user mint leaf certs the
 // system trusts, defeating the MITM CA's isolation.
 func enforceKeyPerms(keyPath string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
 	info, err := os.Stat(keyPath)
 	if err != nil {
 		return fmt.Errorf("stat ca key %s: %w", keyPath, err)

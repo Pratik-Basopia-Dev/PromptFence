@@ -446,6 +446,7 @@ func TestSHMClientReadAckEOF(t *testing.T) {
 		ControlSocket: url,
 		DataPath:      filepath.Join(shortTempDir(t), "pf-data"),
 		DataSize:      1 << 20,
+		DialTimeoutMS: 1000,
 	}
 	if _, err := newSHMClient(cfg); err == nil {
 		t.Fatal("expected error when readAck hits EOF")
@@ -461,6 +462,7 @@ func TestSHMClientHandshakeRejectedVersionMismatch(t *testing.T) {
 		ControlSocket: url,
 		DataPath:      filepath.Join(shortTempDir(t), "pf-data"),
 		DataSize:      1 << 20,
+		DialTimeoutMS: 1000,
 	}
 	if _, err := newSHMClient(cfg); err == nil {
 		t.Fatal("expected error for version mismatch status")
@@ -495,6 +497,7 @@ func TestSHMClientEvaluateWriteSubmitError(t *testing.T) {
 		ControlSocket: url,
 		DataPath:      dataPath,
 		DataSize:      1 << 20,
+		DialTimeoutMS: 1000,
 	}
 	old := poolSize
 	poolSize = 1
@@ -525,6 +528,7 @@ func TestSHMClientEvaluateReadVerdictEOF(t *testing.T) {
 		ControlSocket: url,
 		DataPath:      dataPath,
 		DataSize:      1 << 20,
+		DialTimeoutMS: 1000,
 	}
 	old := poolSize
 	poolSize = 1
