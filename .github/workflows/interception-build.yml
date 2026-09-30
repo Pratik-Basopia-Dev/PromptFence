@@ -16,7 +16,7 @@ jobs:
   # Linux x86_64
   # ===========================================================================
   linux-x64:
-    runs-on: self-hosted
+    runs-on: [self-hosted, Linux]
     steps:
       - uses: actions/checkout@v4
 
@@ -57,7 +57,7 @@ jobs:
   # macOS ARM64 (Apple Silicon)
   # ===========================================================================
   macos-arm64:
-    runs-on: self-hosted
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
 
@@ -92,7 +92,7 @@ jobs:
   # Windows x86_64
   # ===========================================================================
   windows-x64:
-    runs-on: self-hosted
+    runs-on: [self-hosted, Windows]
     steps:
       - uses: actions/checkout@v4
 
