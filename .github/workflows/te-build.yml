@@ -36,6 +36,11 @@ jobs:
           TOOLING_DEPLOY_KEY: ${{ secrets.TOOLING_DEPLOY_KEY }}
         run: |
           set -e
+          mkdir -p ~/.ssh
+          echo "$TOOLING_DEPLOY_KEY" > ~/.ssh/tooling_key
+          chmod 600 ~/.ssh/tooling_key
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/tooling_key -o StrictHostKeyChecking=no"
+
           REMOTE_SHA=$(git ls-remote --heads \
             "git@github.com:${TOOLING_REPO}.git" "${TOOLING_BRANCH}" | cut -f1)
           CACHE_FILE="${PF_3P}/.cache/tooling.cache"
@@ -47,27 +52,17 @@ jobs:
             echo "✓ 3p cache hit ($CACHED_SHA)"
           else
             echo "✗ 3p cache miss — cloning Tooling ($REMOTE_SHA)"
-            # Set up SSH for Tooling clone
-            mkdir -p ~/.ssh
-            echo "$TOOLING_DEPLOY_KEY" > ~/.ssh/tooling_key
-            chmod 600 ~/.ssh/tooling_key
-            export GIT_SSH_COMMAND="ssh -i ~/.ssh/tooling_key -o StrictHostKeyChecking=no"
-
             rm -rf "${PF_3P:?}"
             mkdir -p "${PF_3P}/.cache"
             git clone --depth 1 --branch "${TOOLING_BRANCH}" \
               "git@github.com:${TOOLING_REPO}.git" "${PF_3P}"
-
-            # Pull LFS objects
             cd "${PF_3P}"
             git lfs install --local
             git lfs pull
 
-            # Extract xberg tarball
             cd "${PF_3P}/xberg"
             tar xzf xberg-ffi-linux-x86_64.tar.gz
 
-            # Build xberg-detect-ffi
             cd "${PF_3P}/xberg-detect-ffi"
             export PATH="$HOME/.cargo/bin:$PATH"
             rustup default ${RUST_VERSION}
@@ -75,12 +70,11 @@ jobs:
             mkdir -p lib/linux-x86_64
             cp target/x86_64-unknown-linux-gnu/release/libxberg_detect_ffi.a lib/linux-x86_64/
 
-            # Write cache marker
             mkdir -p "${PF_3P}/.cache"
             echo "${REMOTE_SHA},promptfence-tooling" > "$CACHE_FILE"
-            rm -f ~/.ssh/tooling_key
             echo "✓ 3p cached ($REMOTE_SHA)"
           fi
+          rm -f ~/.ssh/tooling_key
 
       - name: Build & test libte-detect
         run: |
@@ -223,69 +217,65 @@ jobs:
         with:
           arch: x64
 
+      - name: Set up Rust
+        run: |
+          set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
+          rustup default %RUST_VERSION%
+          echo %USERPROFILE%\.cargo\bin>> %GITHUB_PATH%
+        shell: cmd
+
       - name: Prepare 3p (cached)
         env:
           TOOLING_DEPLOY_KEY: ${{ secrets.TOOLING_DEPLOY_KEY }}
+        shell: pwsh
         run: |
-          set "PATH=%USERPROFILE%\.cargo\bin;%PATH%"
-          echo %USERPROFILE%\.cargo\bin>> %GITHUB_PATH%
+          $keyFile = "$env:USERPROFILE\.ssh\tooling_key"
+          New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.ssh" | Out-Null
+          Set-Content -Path $keyFile -Value $env:TOOLING_DEPLOY_KEY -NoNewline
+          $env:GIT_SSH_COMMAND = "ssh -i $keyFile -o StrictHostKeyChecking=no"
 
-          REM Get remote SHA
-          for /f "tokens=1" %%a in ('git ls-remote --heads "git@github.com:%TOOLING_REPO%.git" "%TOOLING_BRANCH%"') do set "REMOTE_SHA=%%a"
+          $remoteSha = (git ls-remote --heads "git@github.com:$env:TOOLING_REPO.git" "$env:TOOLING_BRANCH") -split "`t" | Select-Object -First 1
+          $cacheFile = "$env:PF_3P\.cache\tooling.cache"
+          $cachedSha = ""
+          if (Test-Path $cacheFile) {
+            $line = Select-String -Path $cacheFile -Pattern "promptfence-tooling" | Select-Object -First 1
+            if ($line) { $cachedSha = ($line.Line -split ",")[0] }
+          }
 
-          REM Read cached SHA
-          set "CACHED_SHA="
-          set "CACHE_FILE=%PF_3P%\.cache\tooling.cache"
-          if exist "%CACHE_FILE%" (
-            for /f "tokens=1 delims=," %%a in ('findstr "promptfence-tooling" "%CACHE_FILE%"') do set "CACHED_SHA=%%a"
-          )
+          if ($remoteSha -eq $cachedSha -and $cachedSha -ne "") {
+            Write-Host "[CACHE HIT] 3p up to date ($cachedSha)"
+          } else {
+            Write-Host "[CACHE MISS] Cloning Tooling ($remoteSha)"
+            if (Test-Path $env:PF_3P) { Remove-Item -Recurse -Force $env:PF_3P }
+            New-Item -ItemType Directory -Force -Path "$env:PF_3P\.cache" | Out-Null
 
-          REM Compare
-          if "%REMOTE_SHA%"=="%CACHED_SHA%" if not "%CACHED_SHA%"=="" (
-            echo [CACHE HIT] 3p up to date (%CACHED_SHA%)
-            goto :done
-          )
+            git clone --depth 1 --branch $env:TOOLING_BRANCH "git@github.com:$env:TOOLING_REPO.git" $env:PF_3P
+            Push-Location $env:PF_3P
+            git lfs install --local
+            git lfs pull
+            Pop-Location
 
-          echo [CACHE MISS] Cloning Tooling (%REMOTE_SHA%)
-          if exist "%PF_3P%" rmdir /s /q "%PF_3P%"
-          mkdir "%PF_3P%\.cache"
+            Push-Location "$env:PF_3P\xberg"
+            tar xzf xberg-ffi-windows-x86_64.tar.gz
+            Pop-Location
 
-          REM Clone with deploy key
-          set "GIT_SSH_COMMAND=ssh -i %USERPROFILE%\.ssh\tooling_key -o StrictHostKeyChecking=no"
-          echo %TOOLING_DEPLOY_KEY%> "%USERPROFILE%\.ssh\tooling_key"
-          git clone --depth 1 --branch %TOOLING_BRANCH% "git@github.com:%TOOLING_REPO%.git" "%PF_3P%"
-          cd /d "%PF_3P%"
-          git lfs install --local
-          git lfs pull
+            Push-Location "$env:PF_3P\xberg-detect-ffi"
+            cargo build --release --target x86_64-pc-windows-msvc
+            New-Item -ItemType Directory -Force -Path lib\windows-x86_64 | Out-Null
+            Copy-Item target\x86_64-pc-windows-msvc\release\xberg_detect_ffi.lib lib\windows-x86_64\
+            Pop-Location
 
-          REM Extract xberg
-          cd /d "%PF_3P%\xberg"
-          tar xzf xberg-ffi-windows-x86_64.tar.gz
+            Push-Location "$env:PF_3P\xberg\xberg-ffi-windows-x86_64\lib"
+            $exports = dumpbin /exports xberg_ffi.dll | Select-String "^\s+\d+" | ForEach-Object { ($_ -split "\s+")[4] }
+            @("LIBRARY xberg_ffi", "EXPORTS") + ($exports | ForEach-Object { "  $_" }) | Set-Content xberg_ffi.def
+            lib /def:xberg_ffi.def /out:xberg_ffi.lib /machine:x64
+            Remove-Item xberg_ffi.def, xberg_ffi.exp -ErrorAction SilentlyContinue
+            Pop-Location
 
-          REM Build xberg-detect-ffi
-          cd /d "%PF_3P%\xberg-detect-ffi"
-          rustup default %RUST_VERSION%
-          cargo build --release --target x86_64-pc-windows-msvc
-          if not exist lib\windows-x86_64 mkdir lib\windows-x86_64
-          copy target\x86_64-pc-windows-msvc\release\xberg_detect_ffi.lib lib\windows-x86_64\
-
-          REM Generate xberg import library
-          cd /d "%PF_3P%\xberg\xberg-ffi-windows-x86_64\lib"
-          dumpbin /exports xberg_ffi.dll | findstr /r "^ *[0-9]" > exports.tmp
-          echo LIBRARY xberg_ffi > xberg_ffi.def
-          echo EXPORTS >> xberg_ffi.def
-          for /f "tokens=4" %%a in (exports.tmp) do echo   %%a >> xberg_ffi.def
-          del exports.tmp
-          lib /def:xberg_ffi.def /out:xberg_ffi.lib /machine:x64
-          del xberg_ffi.def xberg_ffi.exp 2>nul
-
-          REM Write cache marker
-          echo %REMOTE_SHA%,promptfence-tooling> "%CACHE_FILE%"
-          echo [CACHED] 3p ready (%REMOTE_SHA%)
-          del "%USERPROFILE%\.ssh\tooling_key" 2>nul
-
-          :done
-        shell: cmd
+            Set-Content -Path $cacheFile -Value "$remoteSha,promptfence-tooling"
+            Write-Host "[CACHED] 3p ready ($remoteSha)"
+          }
+          Remove-Item $keyFile -ErrorAction SilentlyContinue
 
       - name: Build & test libte-detect
         run: |
